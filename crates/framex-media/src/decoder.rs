@@ -164,6 +164,10 @@ struct VideoStreamDecoder {
     hw_frame_decoded: bool,
     sws: Option<SwsContext>,
     sws_key: (i32, i32, ffi::AVPixelFormat),
+    // Recycled RGBA buffers eliminate repeated 31.6 MB Linux mmap/munmap page-fault storms on 4K nested video
+    idle_rgba_bufs: Vec<Vec<u8>>,
+    in_flight_rgba: Vec<Arc<Vec<u8>>>,
+    buffer_allocs: usize,
     last_frame: Option<DecodedRgbaFrame>,
     eof: bool,
 }
@@ -233,9 +237,33 @@ impl VideoStreamDecoder {
             hw_frame_decoded: false,
             sws: None,
             sws_key: (0, 0, ffi::AV_PIX_FMT_NONE),
+            idle_rgba_bufs: Vec::new(),
+            in_flight_rgba: Vec::new(),
+            buffer_allocs: 0,
             last_frame: None,
             eof: false,
         })
+    }
+
+    /// Reclaims any previously returned RGBA buffer whose caller & Skia references have dropped (strong_count == 1).
+    fn acquire_rgba_buf(&mut self, needed: usize) -> Vec<u8> {
+        let mut i = self.in_flight_rgba.len();
+        while i > 0 {
+            i -= 1;
+            if Arc::strong_count(&self.in_flight_rgba[i]) == 1 {
+                let arc = self.in_flight_rgba.swap_remove(i);
+                if let Ok(buf) = Arc::try_unwrap(arc) {
+                    if buf.len() == needed && self.idle_rgba_bufs.len() < 4 {
+                        self.idle_rgba_bufs.push(buf);
+                    }
+                }
+            }
+        }
+        if let Some(pos) = self.idle_rgba_bufs.iter().position(|b| b.len() == needed) {
+            return self.idle_rgba_bufs.swap_remove(pos);
+        }
+        self.buffer_allocs += 1;
+        vec![0u8; needed]
     }
 
     fn fallback_to_software(&mut self) -> Result<(), MediaError> {
@@ -294,7 +322,7 @@ impl VideoStreamDecoder {
     ) -> Result<Vec<u8>, MediaError> {
         let w = cpu_frame.width as u32;
         let h = cpu_frame.height as u32;
-        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba = self.acquire_rgba_buf((w as usize) * (h as usize) * 4);
 
         // Fast SIMD path for standard 8-bit 4:2:0 decoded frames (NV12 from VideoToolbox/NVDEC or YUV420P from software)
         if try_convert_frame_to_rgba_simd(cpu_frame, colorspace, color_range, &mut rgba)? {
@@ -409,11 +437,15 @@ impl VideoStreamDecoder {
                     };
 
                     let rgba = self.frame_to_rgba(cpu_frame, eff_cs, eff_range)?;
+                    let rgba_arc = Arc::new(rgba);
+                    if self.in_flight_rgba.len() < 8 {
+                        self.in_flight_rgba.push(Arc::clone(&rgba_arc));
+                    }
                     let decoded = DecodedRgbaFrame {
                         width: w,
                         height: h,
                         pts_sec,
-                        rgba: Arc::new(rgba),
+                        rgba: rgba_arc,
                     };
                     self.last_frame = Some(decoded.clone());
                     return Ok(Some(decoded));
@@ -574,5 +606,10 @@ impl VideoDecoderPool {
     /// once at least one hardware surface frame has been decoded for `asset_id`.
     pub fn active_hw_decoder(&self, asset_id: &str) -> Option<&'static str> {
         self.decoders.get(asset_id).and_then(|d| d.active_hw_decoder())
+    }
+
+    /// Returns how many full RGBA buffers have been heap-allocated for `asset_id` (proves zero-mmap reuse).
+    pub fn buffer_alloc_count(&self, asset_id: &str) -> usize {
+        self.decoders.get(asset_id).map(|d| d.buffer_allocs).unwrap_or(0)
     }
 }

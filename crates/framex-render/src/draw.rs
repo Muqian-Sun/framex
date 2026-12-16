@@ -17,7 +17,7 @@ use skia_safe::{
     Size, TileMode,
 };
 
-use crate::assets::{AssetPool, DecodedVideoFrame, SharedRgbaImage, StoredImageAsset};
+use crate::assets::{ArcBytes, AssetPool, DecodedVideoFrame, SharedRgbaImage, StoredImageAsset};
 
 /// Per-thread Skia resource cache (non-Send Skia handles derived from the Arc-shared AssetPool).
 pub struct ThreadDrawState {
@@ -612,7 +612,7 @@ fn draw_layer_uncached(
                     AlphaType::Premul,
                     None,
                 );
-                let data = Data::new_copy(&vf.rgba);
+                let data = Data::new_with_owner(ArcBytes(Arc::clone(&vf.rgba)));
                 if let Some(img) = skia_safe::images::raster_from_data(&info, data, (vf.width as usize) * 4) {
                     canvas.save();
                     let rect = Rect::from_wh(*width, *height);

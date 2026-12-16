@@ -10,7 +10,7 @@ pub mod probe;
 
 pub use audio::{mix_audio_tracks, MixedAudio};
 pub use concat::concat_and_mux;
-pub use convert::{convert_rgba_to_packed_yuv, packed_yuv_buffer_size, DirectYuvFormat};
+pub use convert::{convert_rgba_to_packed_yuv, packed_yuv_buffer_size, DirectYuvFormat, DirectYuvFrame};
 pub use decoder::{DecodedRgbaFrame, VideoDecoderPool};
 pub use encoder::{EncodedOutputInfo, VideoStreamEncoder};
 pub use probe::{has_encoder, probe_media_capabilities, resolve_encoder, HostMediaCapabilities, MediaError, ResolvedEncoder};
@@ -356,5 +356,84 @@ mod tests {
                 assert!(d0 <= 12 && d7 <= 12, "{tag} hw vs sw drift ch={ch}: d0={d0} d7={d7}");
             }
         }
+
+        // 2. Verify zero-copy DirectYuvFrame + repeat_last_frame + zero-mmap VideoDecoderPool buffer reuse!
+        let zc_mp4 = dir.path().join("zero_copy_avframe.mp4");
+        let zc_spec = OutputSpec {
+            output_path: zc_mp4.to_string_lossy().into(),
+            codec: VideoCodec::H264,
+            encoder: EncoderPreference::Auto,
+            alpha: false,
+            width: None,
+            height: None,
+            crop: None,
+            bitrate: Some(3_000_000),
+            crf: None,
+            gop: Some(15),
+            preset: Some("ultrafast".into()),
+            audio_bitrate: None,
+            audio_sample_rate: None,
+        };
+        let mut zc_enc = VideoStreamEncoder::open(&zc_spec, w, h, 30.0, 2, false, false, false).unwrap();
+        let zc_fmt = zc_enc.direct_yuv_format(w, h).unwrap();
+        let mut ring = [
+            DirectYuvFrame::new(w, h, zc_fmt).unwrap(),
+            DirectYuvFrame::new(w, h, zc_fmt).unwrap(),
+            DirectYuvFrame::new(w, h, zc_fmt).unwrap(),
+            DirectYuvFrame::new(w, h, zc_fmt).unwrap(),
+        ];
+        let green = solid_rgba(w, h, 40, 210, 90, 255);
+        let purple = solid_rgba(w, h, 180, 60, 210, 255);
+        for f in 0..16 {
+            let slot = &mut ring[f % 4];
+            let src = if f < 8 { &green } else { &purple };
+            slot.fill_from_rgba(src, w, h).unwrap();
+            zc_enc.encode_direct_frame(f as i64, slot).unwrap();
+        }
+        // Repeat last frame (purple) for 4 frames via retained atomic AVBufferRef
+        for f in 16..20 {
+            zc_enc.repeat_last_frame(f).unwrap();
+        }
+        let zc_info = zc_enc.finish(None).unwrap();
+        assert!(zc_info.bytes > 1000);
+
+        // Sequentially decode all 20 frames (dropping each returned frame before fetching next)
+        // and assert VideoDecoderPool reuses <= 3 buffers instead of allocating 20 fresh buffers!
+        let zc_assets = vec![VideoAsset {
+            id: "zc".into(),
+            path: zc_mp4.to_string_lossy().into(),
+        }];
+        let mut pool = VideoDecoderPool::new(&zc_assets);
+        let center = ((h as usize / 2) * (w as usize) + (w as usize / 2)) * 4;
+        for f in 0..20 {
+            let df = pool
+                .fetch_frame("zc", (f as f64) / 30.0, VideoOverflow::Hold)
+                .unwrap()
+                .unwrap();
+            if f == 2 {
+                assert!(
+                    df.rgba[center + 1] > 170 && df.rgba[center] < 90,
+                    "expected green at frame 2, got ({},{},{})",
+                    df.rgba[center],
+                    df.rgba[center + 1],
+                    df.rgba[center + 2]
+                );
+            }
+            if f == 19 {
+                assert!(
+                    df.rgba[center] > 140 && df.rgba[center + 2] > 170 && df.rgba[center + 1] < 100,
+                    "expected repeated purple at frame 19, got ({},{},{})",
+                    df.rgba[center],
+                    df.rgba[center + 1],
+                    df.rgba[center + 2]
+                );
+            }
+            drop(df);
+        }
+        let allocs = pool.buffer_alloc_count("zc");
+        assert!(
+            allocs >= 1 && allocs <= 3,
+            "expected VideoDecoderPool to reuse buffers (<= 3 allocs across 20 frames), got {allocs}"
+        );
     }
 }

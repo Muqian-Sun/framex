@@ -9,6 +9,9 @@ use framex_engine::{probe_host, render_grid, render_still, render_video, validat
 use framex_ir::{decode_request, Diagnostic, RuntimeCommand};
 use serde::Serialize;
 
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum RuntimeEvent<T: Serialize> {

@@ -13,7 +13,7 @@ use rsmpeg::ffi;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{AudioStreamWriter, MixedAudio};
-use crate::convert::{copy_packed_yuv_to_frame, DirectYuvFormat, FrameConverter};
+use crate::convert::{copy_packed_yuv_to_frame, DirectYuvFormat, DirectYuvFrame, FrameConverter};
 use crate::probe::{resolve_encoder, MediaError, ResolvedEncoder};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +188,49 @@ impl VideoStreamEncoder {
             return None;
         }
         DirectYuvFormat::from_pix_fmt(self.pix_fmt)
+    }
+
+    /// Zero-copy fast path: submits a worker-populated `DirectYuvFrame` directly to `avcodec_send_frame`
+    /// with zero intermediate pixel memcpy, while retaining an atomic `AVBufferRef` reference for `repeat_last_frame`.
+    pub fn encode_direct_frame(
+        &mut self,
+        pts: i64,
+        frame: &mut DirectYuvFrame,
+    ) -> Result<(), MediaError> {
+        if frame.width() != self.width
+            || frame.height() != self.height
+            || frame.format().to_pix_fmt() != self.pix_fmt
+        {
+            return Err(MediaError::Convert(format!(
+                "DirectYuvFrame mismatch: encoder expects {}x{} fmt={}, got {}x{} fmt={}",
+                self.width,
+                self.height,
+                self.pix_fmt,
+                frame.width(),
+                frame.height(),
+                frame.format().to_pix_fmt()
+            )));
+        }
+        frame.inner.set_pts(pts);
+        self.video_ctx
+            .send_frame(Some(&frame.inner))
+            .map_err(|e| MediaError::Ffmpeg {
+                context: "video send_frame (zero-copy AVFrame)",
+                detail: e.to_string(),
+            })?;
+        // Retain a zero-copy atomic AVBufferRef in `self.video_frame` so `repeat_last_frame` works seamlessly.
+        unsafe {
+            ffi::av_frame_unref(self.video_frame.as_mut_ptr());
+            let rc = ffi::av_frame_ref(self.video_frame.as_mut_ptr(), frame.inner.as_ptr());
+            if rc < 0 {
+                return Err(MediaError::Ffmpeg {
+                    context: "av_frame_ref (retain last frame)",
+                    detail: format!("FFmpeg error code {rc}"),
+                });
+            }
+        }
+        self.has_encoded_frame = true;
+        self.drain_video_packets()
     }
 
     /// Fast path: encodes a tightly packed NV12 or YUV420P buffer already converted via SIMD on a worker thread.

@@ -13,8 +13,8 @@ use framex_ir::*;
 use framex_media::{
     concat_and_mux, convert_rgba_to_packed_yuv, init_ffmpeg_logging, mix_audio_tracks,
     packed_yuv_buffer_size, probe_media_capabilities, resolve_encoder, DirectYuvFormat,
-    EncodedOutputInfo, HostMediaCapabilities, MediaError, MixedAudio, VideoDecoderPool,
-    VideoStreamEncoder,
+    DirectYuvFrame, EncodedOutputInfo, HostMediaCapabilities, MediaError, MixedAudio,
+    VideoDecoderPool, VideoStreamEncoder,
 };
 use framex_render::{
     compose_grid_png, encode_rgba_png, probe_gpu, ActiveBackend, AssetPool, DecodedVideoFrame,
@@ -318,6 +318,101 @@ fn choose_default_workers(cpu_cores: usize, any_hw_encoder: bool) -> usize {
     }
 }
 
+/// Balances multi-chunk CPU thread budget so total Skia workers + x264 encoder threads stay near `cpu_cores`
+/// instead of oversubscribing L3 cache on headless Linux/Windows servers.
+fn choose_chunk_thread_budget(
+    cpu_cores: usize,
+    requested_workers: Option<usize>,
+    effective_chunks: usize,
+) -> (usize, i32) {
+    let cores_per_chunk = ((cpu_cores + effective_chunks - 1) / effective_chunks).max(2);
+    let workers_per_chunk = match requested_workers {
+        Some(w) => (w / effective_chunks).max(1),
+        None => (cores_per_chunk / 2).clamp(1, 3),
+    };
+    let threads_per_chunk = cores_per_chunk as i32;
+    (workers_per_chunk, threads_per_chunk)
+}
+
+/// Partitions `[start_frame, start_frame + frame_count)` into `effective_chunks` contiguous ranges balanced by
+/// render weight (unique frames = 10, dedup frames = 1) and aligned onto unique keyframes so clustered `frameKey`
+/// holds (e.g. static intro/outro/slides) speed up wall-clock rendering instead of skewing one chunk.
+fn partition_chunks_weighted(
+    is_dedup: &[bool],
+    start_frame: u32,
+    effective_chunks: usize,
+) -> Vec<(usize, u32, u32)> {
+    let n = is_dedup.len();
+    if effective_chunks <= 1 || n <= 1 {
+        return vec![(0, start_frame, n as u32)];
+    }
+
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0u64);
+    for &dedup in is_dedup {
+        let w = if dedup { 1u64 } else { 10u64 };
+        prefix.push(prefix[prefix.len() - 1] + w);
+    }
+    let total_w = prefix[n];
+    let min_chunk = (n / effective_chunks).min(15).max(1);
+
+    let mut ranges = Vec::with_capacity(effective_chunks);
+    let mut cursor = 0usize;
+    for c in 0..effective_chunks {
+        if c == effective_chunks - 1 {
+            ranges.push((c, start_frame + (cursor as u32), (n - cursor) as u32));
+            break;
+        }
+        let rem = effective_chunks - 1 - c;
+        let lo = cursor + min_chunk;
+        let hi = n - rem * min_chunk;
+        let target_w = total_w * ((c + 1) as u64) / (effective_chunks as u64);
+
+        let mut cut = lo;
+        let mut best_diff = prefix[lo].abs_diff(target_w);
+        for cand in (lo + 1)..=hi {
+            let diff = prefix[cand].abs_diff(target_w);
+            if diff < best_diff {
+                best_diff = diff;
+                cut = cand;
+            }
+        }
+
+        // Avoid cutting in the middle of a dedup run so the next chunk begins on a real rendered keyframe
+        // and preserves the maximum number of dedup hits.
+        if is_dedup[cut] {
+            let mut snapped: Option<(u64, usize)> = None;
+            let max_step = (cut - lo).max(hi - cut);
+            for d in 1..=max_step {
+                if cut + d <= hi && !is_dedup[cut + d] {
+                    let cand = cut + d;
+                    let diff = prefix[cand].abs_diff(target_w);
+                    if snapped.map(|s| diff < s.0).unwrap_or(true) {
+                        snapped = Some((diff, cand));
+                    }
+                }
+                if cut >= lo + d && !is_dedup[cut - d] {
+                    let cand = cut - d;
+                    let diff = prefix[cand].abs_diff(target_w);
+                    if snapped.map(|s| diff < s.0).unwrap_or(true) {
+                        snapped = Some((diff, cand));
+                    }
+                }
+                if snapped.is_some() {
+                    break;
+                }
+            }
+            if let Some((_, cand)) = snapped {
+                cut = cand;
+            }
+        }
+
+        ranges.push((c, start_frame + (cursor as u32), (cut - cursor) as u32));
+        cursor = cut;
+    }
+    ranges
+}
+
 pub fn render_video<F>(
     scene: &SceneDocument,
     options: &RenderOptions,
@@ -410,20 +505,11 @@ where
     } else {
         // Multi-chunk parallel encoding + lossless packet concat + continuous audio mux
         let tmp = tempdir()?;
-        let base_len = frame_count / (effective_chunks as u32);
-        let mut ranges = Vec::with_capacity(effective_chunks);
-        for c in 0..effective_chunks {
-            let s = start_frame + (c as u32) * base_len;
-            let len = if c == effective_chunks - 1 {
-                (start_frame + frame_count) - s
-            } else {
-                base_len
-            };
-            ranges.push((c, s, len));
-        }
+        let (global_dedup, _) = build_dedup_plan(scene, start_frame, frame_count);
+        let ranges = partition_chunks_weighted(&global_dedup, start_frame, effective_chunks);
 
-        let threads_per_chunk = ((cpu_cores + effective_chunks - 1) / effective_chunks).max(1) as i32;
-        let workers_per_chunk = (total_workers / effective_chunks).max(1);
+        let (workers_per_chunk, threads_per_chunk) =
+            choose_chunk_thread_budget(cpu_cores, options.workers, effective_chunks);
         let global_done = Arc::new(AtomicU32::new(0));
         let chunk_frame_counts: Vec<u32> = ranges.iter().map(|r| r.2).collect();
 
@@ -584,9 +670,9 @@ where
 
     // Determine whether we'll try GPU or CPU so we choose optimal thread topology without sending !Send SkSurface across threads.
     let will_try_gpu = backend_pref != BackendPreference::Cpu && probe_gpu().available;
-    let any_open_hw_encoder = encoders.iter().any(|e| e.is_hardware());
-    let use_overlapped =
-        render_offsets.len() >= 6 && (workers > 1 || will_try_gpu || any_open_hw_encoder);
+    // Always overlap render producer(s) with encoder consumer once there are >= 6 unique frames,
+    // even when workers == 1 (hides x264/NVENC/VideoToolbox latency behind Skia rendering).
+    let use_overlapped = render_offsets.len() >= 6;
 
     let (active_backend_str, fallback_reason) = if !use_overlapped {
         let mut session =
@@ -632,7 +718,15 @@ where
         }
         (active_backend_str, fallback_reason)
     } else {
-        // Overlapped Producer(s) -> Recycled Buffer Pool -> Ordered Encoder Consumer.
+        enum FrameSlot {
+            /// True zero-copy path: Worker writes SIMD NV12/YUV420P straight into aligned FFmpeg `AVFrame`
+            /// planes and consumer calls `avcodec_send_frame` with ZERO intermediate memcpy.
+            DirectFrame(DirectYuvFrame),
+            /// Compact packed YUV or RGBA byte buffer (used for multi-output, crop, scale, or alpha).
+            Bytes(Vec<u8>),
+        }
+
+        // Overlapped Producer(s) -> Recycled Pool -> Ordered Encoder Consumer.
         // Each producer constructs its own thread-affine RenderSession (Metal/Vulkan GPU or CPU).
         let producer_count = if will_try_gpu {
             1
@@ -640,10 +734,9 @@ where
             workers.min(render_offsets.len()).max(1)
         };
 
-        // Direct in-worker SIMD YUV fast path: when all active outputs share the same 4:2:0 YUV format
-        // without crop/scale/alpha, each producer thread converts Skia RGBA -> packed NV12/YUV420P in parallel!
-        // Cuts channel buffer size & memory bandwidth by 62.5% (31.6 MB -> 11.9 MB at 4K) and eliminates
-        // serial SIMD conversion on the single encoder consumer thread.
+        // Direct in-worker SIMD YUV fast path:
+        // - Single 1:1 non-alpha 4:2:0 output: TRUE ZERO-COPY `DirectYuvFrame` ring pool (0 memcpy!)
+        // - Multi-output sharing the same 4:2:0 format: packed YUV byte buffer (62.5% smaller than RGBA)
         let direct_yuv_fmt: Option<DirectYuvFormat> = if !needs_unpremul && !encoders.is_empty() {
             encoders[0]
                 .direct_yuv_format(pixel_w, pixel_h)
@@ -656,18 +749,28 @@ where
         } else {
             None
         };
+        let use_zero_copy_avframe = encoders.len() == 1 && direct_yuv_fmt.is_some();
 
         let frame_bytes = if direct_yuv_fmt.is_some() {
             packed_yuv_buffer_size(pixel_w, pixel_h)
         } else {
             (pixel_w as usize) * (pixel_h as usize) * 4
         };
-        let pool_size = (producer_count * 2 + 2).min(12);
+        let pool_size = (producer_count * 2 + 4).min(12);
 
-        let (free_tx, free_rx) = bounded::<Vec<u8>>(pool_size);
-        let (done_tx, done_rx) = bounded::<Result<(u32, Vec<u8>), EngineError>>(pool_size);
+        let (free_tx, free_rx) = bounded::<FrameSlot>(pool_size);
+        let (done_tx, done_rx) = bounded::<Result<(u32, FrameSlot), EngineError>>(pool_size);
         for _ in 0..pool_size {
-            let _ = free_tx.send(vec![0u8; frame_bytes]);
+            let slot = if use_zero_copy_avframe {
+                FrameSlot::DirectFrame(DirectYuvFrame::new(
+                    pixel_w,
+                    pixel_h,
+                    direct_yuv_fmt.unwrap(),
+                )?)
+            } else {
+                FrameSlot::Bytes(vec![0u8; frame_bytes])
+            };
+            let _ = free_tx.send(slot);
         }
 
         let next_idx = AtomicU32::new(0);
@@ -718,7 +821,7 @@ where
                             break;
                         }
                         let offset = render_offsets[k];
-                        let Ok(mut buf) = free_rx.recv() else {
+                        let Ok(mut slot) = free_rx.recv() else {
                             break;
                         };
                         let eval = evaluate_frame(scene, start_frame + offset);
@@ -732,16 +835,21 @@ where
                         };
                         let render_res: Result<Result<(), MediaError>, RenderError> =
                             session.render_and_consume(&eval, &vframes, needs_unpremul, |px, w, h| {
-                                if let Some(yuv_fmt) = direct_yuv_fmt {
-                                    convert_rgba_to_packed_yuv(px, w, h, yuv_fmt, &mut buf)
-                                } else {
-                                    buf.copy_from_slice(px);
-                                    Ok(())
+                                match &mut slot {
+                                    FrameSlot::DirectFrame(frame) => frame.fill_from_rgba(px, w, h),
+                                    FrameSlot::Bytes(buf) => {
+                                        if let Some(yuv_fmt) = direct_yuv_fmt {
+                                            convert_rgba_to_packed_yuv(px, w, h, yuv_fmt, buf)
+                                        } else {
+                                            buf.copy_from_slice(px);
+                                            Ok(())
+                                        }
+                                    }
                                 }
                             });
                         match render_res {
                             Ok(Ok(())) => {
-                                if done_tx.send(Ok((offset, buf))).is_err() {
+                                if done_tx.send(Ok((offset, slot))).is_err() {
                                     break;
                                 }
                             }
@@ -761,30 +869,37 @@ where
             }
             drop(done_tx);
 
-            let mut pending: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+            let mut pending: BTreeMap<u32, FrameSlot> = BTreeMap::new();
             let mut next_write: u32 = 0;
 
             while next_write < frame_count {
                 match done_rx.recv() {
-                    Ok(Ok((offset, buf))) => {
-                        pending.insert(offset, buf);
-                        while let Some(buf) = pending.remove(&next_write) {
-                            let enc_res: Result<(), MediaError> = if direct_yuv_fmt.is_some() {
-                                if encoders.len() == 1 {
-                                    encoders[0].encode_prebuilt_yuv(next_write as i64, &buf)
-                                } else {
-                                    encoders
-                                        .par_iter_mut()
-                                        .try_for_each(|enc| enc.encode_prebuilt_yuv(next_write as i64, &buf))
+                    Ok(Ok((offset, slot))) => {
+                        pending.insert(offset, slot);
+                        while let Some(mut slot) = pending.remove(&next_write) {
+                            let enc_res: Result<(), MediaError> = match &mut slot {
+                                FrameSlot::DirectFrame(frame) => {
+                                    encoders[0].encode_direct_frame(next_write as i64, frame)
                                 }
-                            } else if encoders.len() == 1 {
-                                encoders[0].encode_rgba(next_write as i64, &buf, pixel_w, pixel_h)
-                            } else {
-                                encoders
-                                    .par_iter_mut()
-                                    .try_for_each(|enc| enc.encode_rgba(next_write as i64, &buf, pixel_w, pixel_h))
+                                FrameSlot::Bytes(buf) => {
+                                    if direct_yuv_fmt.is_some() {
+                                        if encoders.len() == 1 {
+                                            encoders[0].encode_prebuilt_yuv(next_write as i64, buf)
+                                        } else {
+                                            encoders
+                                                .par_iter_mut()
+                                                .try_for_each(|enc| enc.encode_prebuilt_yuv(next_write as i64, buf))
+                                        }
+                                    } else if encoders.len() == 1 {
+                                        encoders[0].encode_rgba(next_write as i64, buf, pixel_w, pixel_h)
+                                    } else {
+                                        encoders
+                                            .par_iter_mut()
+                                            .try_for_each(|enc| enc.encode_rgba(next_write as i64, buf, pixel_w, pixel_h))
+                                    }
+                                }
                             };
-                            let _ = free_tx.send(buf);
+                            let _ = free_tx.send(slot);
                             if let Err(e) = enc_res {
                                 aborted.store(true, Ordering::Relaxed);
                                 return Err(e.into());
@@ -1115,5 +1230,28 @@ mod tests {
             "expected videotoolbox hw decoder on macOS, got {:?}",
             report.media.available_hardware_decoders
         );
+
+        // Verify weighted chunk partitioning balances clustered dedup holds (e.g. 20% static outro)
+        let mut dedup_180 = vec![false; 180];
+        for i in 145..180 {
+            dedup_180[i] = true;
+        }
+        let ranges = partition_chunks_weighted(&dedup_180, 0, 2);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].1, 0);
+        assert_eq!(ranges[0].2 + ranges[1].2, 180);
+        // Chunk 0 must take fewer total frames (< 82) so unique frames are balanced (~74 vs ~71)
+        assert!(
+            ranges[0].2 <= 80 && ranges[0].2 >= 68,
+            "expected balanced unique-frame split near 74, got {:?}",
+            ranges
+        );
+        // Chunk 1 must start on a unique keyframe, never inside the dedup run
+        assert!(!dedup_180[ranges[1].1 as usize]);
+
+        // Verify chunk thread budget avoids 18-thread oversubscription on 8-core hosts
+        let (w_per_chunk, t_per_chunk) = choose_chunk_thread_budget(8, None, 2);
+        assert_eq!(w_per_chunk, 2);
+        assert_eq!(t_per_chunk, 4);
     }
 }

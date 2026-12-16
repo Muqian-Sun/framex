@@ -41,20 +41,37 @@ pub struct SharedRgbaImage {
     pub pixels: Vec<u8>,
 }
 
+/// Zero-copy `AsRef<[u8]> + Send + 'static` adapter so Skia `Data::new_with_owner` can share
+/// `Arc<Vec<u8>>` pixel buffers across CPU/Metal/Vulkan without duplicating 31.6 MB 4K frames.
+pub(crate) struct ArcBytes(pub Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for ArcBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+struct ArcSharedImage(Arc<SharedRgbaImage>);
+
+impl AsRef<[u8]> for ArcSharedImage {
+    fn as_ref(&self) -> &[u8] {
+        self.0.pixels.as_slice()
+    }
+}
+
 impl SharedRgbaImage {
     pub fn byte_len(&self) -> usize {
         self.pixels.len()
     }
 
-    pub fn to_skia_image(&self) -> Option<Image> {
+    pub fn to_skia_image(self: &Arc<Self>) -> Option<Image> {
         let info = ImageInfo::new(
             (self.width as i32, self.height as i32),
             ColorType::RGBA8888,
             AlphaType::Premul,
             None,
         );
-        // SAFETY: Data::new_copy copies into Skia's immutable ref-counted buffer, safe across contexts.
-        let data = Data::new_copy(&self.pixels);
+        let data = Data::new_with_owner(ArcSharedImage(Arc::clone(self)));
         skia_safe::images::raster_from_data(&info, data, (self.width as usize) * 4)
     }
 }

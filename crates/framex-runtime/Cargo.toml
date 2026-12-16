@@ -7,5 +7,6 @@ license.workspace = true
 [dependencies]
 framex-ir.workspace = true
 framex-engine.workspace = true
+mimalloc = "0.1"
 serde.workspace = true
 serde_json.workspace = true

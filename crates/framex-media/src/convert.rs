@@ -38,6 +38,101 @@ impl DirectYuvFormat {
     }
 }
 
+fn configure_bt709_frame(frame: &mut AVFrame, width: u32, height: u32, pix_fmt: ffi::AVPixelFormat) {
+    frame.set_width(width as i32);
+    frame.set_height(height as i32);
+    frame.set_format(pix_fmt);
+    unsafe {
+        let f = frame.as_mut_ptr();
+        (*f).colorspace = ffi::AVCOL_SPC_BT709;
+        (*f).color_primaries = ffi::AVCOL_PRI_BT709;
+        (*f).color_trc = ffi::AVCOL_TRC_BT709;
+        (*f).color_range = ffi::AVCOL_RANGE_MPEG;
+    }
+}
+
+/// Reusable, thread-transferable `AVFrame` backing a 4:2:0 (`NV12` / `YUV420P`) frame.
+/// Render workers write SIMD-converted pixels directly into its aligned FFmpeg plane buffers,
+/// and the encoder consumer submits it via `avcodec_send_frame` with ZERO intermediate memcpy.
+pub struct DirectYuvFrame {
+    pub(crate) inner: AVFrame,
+    width: u32,
+    height: u32,
+    fmt: DirectYuvFormat,
+}
+
+// SAFETY: `DirectYuvFrame` has exclusive ownership of its `AVFrame` handle; moving it sequentially
+// through a bounded channel (producer -> consumer -> producer) never shares `&mut` access concurrently,
+// and FFmpeg's internal `AVBufferRef` reference counting is atomic.
+unsafe impl Send for DirectYuvFrame {}
+
+impl DirectYuvFrame {
+    pub fn new(width: u32, height: u32, fmt: DirectYuvFormat) -> Result<Self, MediaError> {
+        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+            return Err(MediaError::Convert(format!(
+                "DirectYuvFrame requires even non-zero dimensions, got {width}x{height}"
+            )));
+        }
+        let mut inner = AVFrame::new();
+        configure_bt709_frame(&mut inner, width, height, fmt.to_pix_fmt());
+        inner.alloc_buffer().map_err(|e| MediaError::Ffmpeg {
+            context: "DirectYuvFrame::alloc_buffer",
+            detail: e.to_string(),
+        })?;
+        Ok(Self {
+            inner,
+            width,
+            height,
+            fmt,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn format(&self) -> DirectYuvFormat {
+        self.fmt
+    }
+
+    /// Converts RGBA8888 via NEON/AVX2 SIMD directly into this `AVFrame`'s plane buffers.
+    /// If the encoder still retains a reference (e.g. x264 lookahead), unrefs and allocates fresh
+    /// buffers without `av_frame_make_writable`'s redundant memcpy of the previous frame's pixels.
+    pub fn fill_from_rgba(&mut self, rgba: &[u8], src_w: u32, src_h: u32) -> Result<(), MediaError> {
+        if src_w != self.width || src_h != self.height {
+            return Err(MediaError::Convert(format!(
+                "DirectYuvFrame dimension mismatch: frame is {}x{}, got {}x{}",
+                self.width, self.height, src_w, src_h
+            )));
+        }
+        let rgba_needed = (src_w as usize) * (src_h as usize) * 4;
+        if rgba.len() < rgba_needed {
+            return Err(MediaError::Convert(format!(
+                "RGBA input too small: got {}, need {rgba_needed}",
+                rgba.len()
+            )));
+        }
+        if !self.inner.is_writable().unwrap_or(false) {
+            unsafe {
+                ffi::av_frame_unref(self.inner.as_mut_ptr());
+            }
+            configure_bt709_frame(&mut self.inner, self.width, self.height, self.fmt.to_pix_fmt());
+            self.inner.alloc_buffer().map_err(|e| MediaError::Ffmpeg {
+                context: "DirectYuvFrame::realloc_buffer",
+                detail: e.to_string(),
+            })?;
+        }
+        match self.fmt {
+            DirectYuvFormat::Nv12 => convert_simd_nv12(&rgba[..rgba_needed], src_w, src_h, &mut self.inner),
+            DirectYuvFormat::Yuv420p => convert_simd_yuv420p(&rgba[..rgba_needed], src_w, src_h, &mut self.inner),
+        }
+    }
+}
+
 /// Exact packed byte length for a 4:2:0 frame (`w * h * 3 / 2`).
 pub fn packed_yuv_buffer_size(w: u32, h: u32) -> usize {
     (w as usize) * (h as usize) * 3 / 2
