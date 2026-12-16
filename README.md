@@ -5,7 +5,7 @@
 - **SDK-Only 契约**：对外仅允许通过官方 **TypeScript SDK (`@framex/sdk`)** 与 **Python SDK (`framex`)** 调用；私有引擎二进制 `framex-runtime` 由 SDK 自动拉起并经 `FRMX` 协议握手 + MessagePack 二进制通信，拒绝裸命令行直调。
 - **零 Chromium · 进程内 FFmpeg 8 FFI**：基于 `skia-safe` + `yuvutils-rs`（ARM NEON / x86 AVX2 SIMD）+ `rsmpeg` 进程内直连 `libavcodec` / `libavformat` / `libswscale` / `libswresample`，彻底消除浏览器与跨进程管道瓶颈。
 - **有 GPU 吃满 GPU，无 GPU 吃满全核 CPU**：
-  - **有 GPU**：macOS Metal / Linux & Windows Vulkan 硬件 GPU 离屏光栅化（自动过滤 `llvmpipe` 等软 Vulkan）+ VideoToolbox / NVENC / VAAPI / QSV / MediaFoundation 硬件编码（原生 NV12 布局）+ VideoToolbox / CUDA NVDEC / VAAPI / D3D11VA / QSV 硬件解码；驱动异常自动无感降级 CPU。
+  - **有 GPU**：macOS Metal / Linux **Vulkan → Headless EGL（零 X11/Wayland，自动发现容器 NVIDIA GLVND）** / Windows Vulkan 硬件 GPU 离屏光栅化（自动过滤 `llvmpipe` 等软光栅）+ VideoToolbox / NVENC / VAAPI / QSV / MediaFoundation 硬件编码（原生 NV12 布局）+ VideoToolbox / CUDA NVDEC / VAAPI / D3D11VA / QSV 硬件解码；驱动异常自动无感降级 CPU。
   - **无 GPU**：`Arc` 全局共享素材与有界 LRU `cacheLayer` + `peek_pixels()` 零拷贝读取 + Worker 线程内 SIMD 直写零拷贝 `AVFrame` 环形池（0 中间拷贝）+ 全局 `mimalloc` 分配器 + 去重加权均衡分片 `libx264` 与进程内无损合流。
 - **完整多媒体能力**：画风零耦合的 Skia 2D 特效（高斯模糊、阴影、混合模式、SVG、CJK 富文本）、外部视频素材嵌套（硬件解码 + 零 `mmap` 缓冲复用 + Skia `Data::new_with_owner` 零拷贝 + 多轨 48 kHz 立体声混音）、单遍多规格并发输出、透明通道视频（**WebM VP9 `yuva420p`** + **ProRes 4444 `.mov`**）。
 
@@ -30,12 +30,13 @@
 | **Linux Colab**（8 vCPU Xeon，纯 CPU，180 帧） | `x264 fast + 20% dedup` | **7.15 s** | **25.19 fps** | ~2.0 min | 去重加权均衡分片生效（优化前 `7.60s`） |
 | **Linux Colab**（8 vCPU Xeon，同 Remotion 画质，180 帧） | `x264 slow` (`auto chunks=2`) | **7.99 s** | **22.52 fps** | ~2.2 min | 较同款 Xeon 上 Remotion (`3.6 fps`) 快 **6.26×** |
 | **Linux Colab**（8 vCPU Xeon，6 帧） | `grid` 审图拼图（SDK 端到端） | **0.26 s** | — | — | 内核 `243 ms` |
-| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **HEVC NVENC** (零拷贝 NV12) | **3.10–3.11 s** | **57.86–58.13 fps** | ~52 s | 接近 **2× 实时 4K@30fps**，体积仅 `0.69 MB` |
-| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **4K 嵌套画中画** (CUDA NVDEC + HEVC NVENC) | **11.10 s** | **16.22 fps** | ~3.1 min | 零 `mmap` 复用 + 零拷贝 `SkData` 提速 **+31.7%**（原 `14.62s`） |
-| **Linux CI**（4 vCPU Ubuntu 24.04 裸机无 GPU，90 帧） | `x264 fast` (`chunks=2, 4w`) | **3.55 s** | **25.36 fps** | ~2.0 min | 优化前 `4.39s (20.48 fps)`，提速 **+23.8%** |
+| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **HEVC NVENC** (CPU-4w / **Headless EGL GPU**) | **3.10 s / 3.35 s** | **58.13 / 53.72 fps** | ~52–56 s | 轻量矢量达近 **2× 实时 4K@30fps**，HEVC 体积仅 `0.69–0.71 MB` |
+| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **4K 重度模糊光效** (CPU-4w vs **Headless EGL GPU**) | 11.92 s → **4.26 s** | 15.10 → **42.22 fps** | ~71 s | **Headless EGL 真 GPU 点亮，较 4 核 CPU 暴涨 2.80×** |
+| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **4K 嵌套画中画** (`CUDA NVDEC` + **EGL GPU** + `HEVC NVENC`) | 11.62 s → **8.14 s** | 15.49 → **22.10 fps** | ~2.3 min | **全链路 NVIDIA GPU（NVDEC + EGL + NVENC）较 CPU 再快 42.7%** |
+| **Linux CI**（4 vCPU Ubuntu 24.04 裸机无 GPU，90 帧） | `x264 fast` (`chunks=2, 4w`) | **3.53 s** | **25.50 fps** | ~2.0 min | 实测自动过滤 Mesa `llvmpipe` 软光栅，保持多核 CPU 满速 |
 | **Windows CI**（4 vCPU Server x64 MSVC 无 GPU，90 帧） | `x264 fast` (`chunks=2, 4w`) | **2.85 s** | **31.52 fps** | ~1.6 min | 无 GPU 4 核 Windows 超越实时 4K@30fps |
 
-> 注：Google Colab 容器仅挂载了 NVIDIA CUDA / NVENC / NVDEC / GLX 库，未暴露完整 NVIDIA Vulkan ICD，因此上述 Colab GPU 实测中 `framex` 自动触发 Vulkan 降级路径（无报错平滑回退多核 CPU Skia + 零拷贝 NV12 + NVENC `58.13 fps`）。完整 Linux/Windows Vulkan 离屏 GPU 压测需在装有完整 NVIDIA/AMD Vulkan 驱动的宿主机/容器中执行。
+> 注：Linux 端按 `Vulkan → Headless EGL → CPU` 自动探测。在 Google Colab / NVIDIA Docker 等未挂载完整 Vulkan ICD 且缺失 `10_nvidia.json` 的容器里，`framex` 自动发现 `/usr/lib64-nvidia/libEGL_nvidia.so.0` 并零配置点亮 **Headless EGL GPU**（实测识别 `Tesla T4/PCIe/SSE2`，无 X11/Wayland 需求）。
 
 ## 构建内核
 

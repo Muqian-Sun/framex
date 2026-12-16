@@ -7,6 +7,7 @@
 
 /// Returns `true` if a `GL_RENDERER` string belongs to a CPU software rasterizer that must be rejected
 /// so `framex` stays on its faster multi-core Skia CPU pipeline instead of slow software GL.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn is_software_gl_renderer(renderer: &str) -> bool {
     let lower = renderer.to_ascii_lowercase();
     lower.is_empty()
@@ -20,12 +21,57 @@ pub(crate) fn is_software_gl_renderer(renderer: &str) -> bool {
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use std::ffi::{c_char, c_void, CStr};
+    use std::path::Path;
+    use std::sync::Once;
 
     use khronos_egl as egl;
     use skia_safe::{AlphaType, ColorType, ImageInfo, Surface};
 
     use super::is_software_gl_renderer;
     use crate::assets::RenderError;
+
+    static GLVND_INIT: Once = Once::new();
+
+    const NVIDIA_EGL_VENDOR_LIBS: &[&str] = &[
+        "/usr/lib64-nvidia/libEGL_nvidia.so.0",
+        "/usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0",
+        "/usr/lib/aarch64-linux-gnu/libEGL_nvidia.so.0",
+    ];
+
+    /// On minimal NVIDIA GPU containers (e.g. Google Colab, Docker) `libEGL_nvidia.so.0` is mounted
+    /// without `/usr/share/glvnd/egl_vendor.d/10_nvidia.json`, causing libglvnd to only see Mesa `llvmpipe`.
+    /// When no vendor manifest is present and `__EGL_VENDOR_LIBRARY_FILENAMES` is unset, write a standard
+    /// GLVND JSON manifest in the system temp dir and point libglvnd to it before EGL initializes.
+    fn ensure_nvidia_glvnd_vendor_manifest() {
+        GLVND_INIT.call_once(|| {
+            if std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_some() {
+                return;
+            }
+            if Path::new("/usr/share/glvnd/egl_vendor.d/10_nvidia.json").is_file()
+                || Path::new("/etc/glvnd/egl_vendor.d/10_nvidia.json").is_file()
+            {
+                return;
+            }
+            let Some(nv_lib) = NVIDIA_EGL_VENDOR_LIBS.iter().copied().find(|p| Path::new(p).exists()) else {
+                return;
+            };
+            let manifest_path = std::env::temp_dir().join("framex_10_nvidia_egl.json");
+            let content = format!(
+                "{{\n  \"file_format_version\": \"1.0.0\",\n  \"ICD\": {{\n    \"library_path\": \"{nv_lib}\"\n  }}\n}}\n"
+            );
+            let needs_write = std::fs::read_to_string(&manifest_path)
+                .map(|existing| existing != content)
+                .unwrap_or(true);
+            if needs_write && std::fs::write(&manifest_path, &content).is_err() {
+                return;
+            }
+            // SAFETY: Called via `Once` during `probe_gpu()` / session init on the main thread before
+            // libglvnd initializes or worker threads read environment variables.
+            unsafe {
+                std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", &manifest_path);
+            }
+        });
+    }
 
     const EGL_PLATFORM_DEVICE_EXT: egl::Enum = 0x313F;
     const EGL_PLATFORM_SURFACELESS_MESA: egl::Enum = 0x31DD;
@@ -306,6 +352,7 @@ mod linux_impl {
 
     impl EglGpuContext {
         pub(crate) fn new() -> Result<Self, RenderError> {
+            ensure_nvidia_glvnd_vendor_manifest();
             let mut errors: Vec<String> = Vec::new();
 
             for &lib_name in EGL_LIB_CANDIDATES {
