@@ -16,7 +16,7 @@ use rsmpeg::ffi;
 use rsmpeg::swscale::SwsContext;
 
 use crate::convert::try_convert_frame_to_rgba_simd;
-use crate::probe::MediaError;
+use crate::probe::{hw_device_prerequisites_met, MediaError};
 
 #[derive(Debug, Clone)]
 pub struct DecodedRgbaFrame {
@@ -119,6 +119,9 @@ fn try_open_hardware_decoder(
         return None;
     }
     for &(hw_name, hw_type) in platform_hw_decode_candidates() {
+        if !hw_device_prerequisites_met(hw_type) {
+            continue;
+        }
         let Some(hw_pix_fmt) = find_codec_hw_pix_fmt(dec_codec, hw_type) else {
             continue;
         };

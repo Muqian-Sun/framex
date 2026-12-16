@@ -60,8 +60,66 @@ pub fn has_encoder(name: &str) -> bool {
         .is_some()
 }
 
+#[cfg(target_os = "linux")]
+fn linux_shared_lib_loadable(soname: &std::ffi::CStr) -> bool {
+    const RTLD_LAZY: std::ffi::c_int = 1;
+    unsafe extern "C" {
+        fn dlopen(
+            filename: *const std::ffi::c_char,
+            flags: std::ffi::c_int,
+        ) -> *mut std::ffi::c_void;
+        fn dlclose(handle: *mut std::ffi::c_void) -> std::ffi::c_int;
+    }
+    unsafe {
+        let handle = dlopen(soname.as_ptr(), RTLD_LAZY);
+        if handle.is_null() {
+            false
+        } else {
+            let _ = dlclose(handle);
+            true
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_drm_render_node() -> bool {
+    std::fs::read_dir("/dev/dri")
+        .ok()
+        .map(|entries| {
+            entries.filter_map(|e| e.ok()).any(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.starts_with("renderD"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Checks OS-level runtime prerequisites before invoking FFmpeg's `av_hwdevice_ctx_create`.
+/// On bare headless Linux servers without VAAPI/CUDA driver libraries, BtbN FFmpeg's `implib-gen`
+/// lazy stubs can abort the process (`SIGABRT`) if `libva-drm.so.2` is missing.
+pub(crate) fn hw_device_prerequisites_met(dev_type: ffi::AVHWDeviceType) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if dev_type == ffi::AV_HWDEVICE_TYPE_CUDA {
+            return linux_shared_lib_loadable(c"libcuda.so.1");
+        }
+        if dev_type == ffi::AV_HWDEVICE_TYPE_VAAPI || dev_type == ffi::AV_HWDEVICE_TYPE_QSV {
+            return linux_has_drm_render_node()
+                && linux_shared_lib_loadable(c"libva.so.2")
+                && linux_shared_lib_loadable(c"libva-drm.so.2");
+        }
+    }
+    let _ = dev_type;
+    true
+}
+
 /// Checks if a hardware device type actually initializes on this host (not just compiled into FFmpeg).
 fn hw_device_usable(dev_type: ffi::AVHWDeviceType) -> bool {
+    if !hw_device_prerequisites_met(dev_type) {
+        return false;
+    }
     unsafe {
         let mut ctx: *mut ffi::AVBufferRef = std::ptr::null_mut();
         let ret = ffi::av_hwdevice_ctx_create(&mut ctx, dev_type, std::ptr::null(), std::ptr::null_mut(), 0);
