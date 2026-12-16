@@ -6,34 +6,36 @@
 - **零 Chromium · 进程内 FFmpeg 8 FFI**：基于 `skia-safe` + `yuvutils-rs`（ARM NEON / x86 AVX2 SIMD）+ `rsmpeg` 进程内直连 `libavcodec` / `libavformat` / `libswscale` / `libswresample`，彻底消除浏览器与跨进程管道瓶颈。
 - **有 GPU 吃满 GPU，无 GPU 吃满全核 CPU**：
   - **有 GPU**：macOS Metal / Linux & Windows Vulkan 硬件 GPU 离屏光栅化（自动过滤 `llvmpipe` 等软 Vulkan）+ VideoToolbox / NVENC / VAAPI / QSV / MediaFoundation 硬件编码（原生 NV12 布局）+ VideoToolbox / CUDA NVDEC / VAAPI / D3D11VA / QSV 硬件解码；驱动异常自动无感降级 CPU。
-  - **无 GPU**：`Arc` 全局共享素材与有界 LRU `cacheLayer` + `peek_pixels()` 零拷贝读取 + Worker 线程内并行 SIMD 直出紧凑 YUV（4K 通道体积直降 62.5%：31.6 MB → 11.9 MB）+ 全核分片并行 `libx264` 与进程内无损合流。
-- **完整多媒体能力**：画风零耦合的 Skia 2D 特效（高斯模糊、阴影、混合模式、SVG、CJK 富文本）、外部视频素材嵌套（硬件解码 + SIMD NV12/YUV420P 转 RGBA + 画中画 + 多轨 48 kHz 立体声混音）、单遍多规格并发输出、透明通道视频（**WebM VP9 `yuva420p`** + **ProRes 4444 `.mov`**）。
+  - **无 GPU**：`Arc` 全局共享素材与有界 LRU `cacheLayer` + `peek_pixels()` 零拷贝读取 + Worker 线程内 SIMD 直写零拷贝 `AVFrame` 环形池（0 中间拷贝）+ 全局 `mimalloc` 分配器 + 去重加权均衡分片 `libx264` 与进程内无损合流。
+- **完整多媒体能力**：画风零耦合的 Skia 2D 特效（高斯模糊、阴影、混合模式、SVG、CJK 富文本）、外部视频素材嵌套（硬件解码 + 零 `mmap` 缓冲复用 + Skia `Data::new_with_owner` 零拷贝 + 多轨 48 kHz 立体声混音）、单遍多规格并发输出、透明通道视频（**WebM VP9 `yuva420p`** + **ProRes 4444 `.mov`**）。
 
-## 4K (`3840×2160`, 180 帧) 多端实测性能
+## 4K (`3840×2160`) 多端实测性能
 
-### macOS（本机 Apple M2 · 8 核 / 16GB RAM）
+### macOS（本机 Apple M2 · 8 核 / 16GB RAM · 180 帧）
 
 | 模式 | 180 帧耗时（实测） | 吞吐（实测） | 推算 3000 帧（100s） | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| **无 GPU 纯 CPU** (`libx264 fast`, `chunks=2`, 4w，空闲负载) | **4.23 s** | **42.56 fps** | ~70 s | 全程零 GPU，进程内 SIMD YUV + 分片无损拼接 |
-| **CPU-4w + H.264 VideoToolbox** (Worker 内 NV12 SIMD) | **3.54 s** | **50.83 fps** | ~59 s | 达 M2 H.264 硬件上限 (`51.7 fps`) 的 98.3% |
-| **CPU-4w / Metal GPU + HEVC VideoToolbox** (Worker 内 NV12 SIMD) | **2.46–2.48 s** | **72.5–73.2 fps** | ~41 s | 达 M2 HEVC 硬件上限 (`74.0 fps`) 的 99% |
+| **无 GPU 纯 CPU** (`libx264 fast`, `chunks=2`, 空闲负载) | **4.23 s** | **42.56–43.99 fps** | ~70 s | 零拷贝 `AVFrame` + 分片无损拼接 |
+| **CPU-4w + H.264 VideoToolbox** (零拷贝 NV12) | **3.54 s** | **50.83 fps** | ~59 s | 达 M2 H.264 硬件上限 (`51.7 fps`) 的 98.3% |
+| **CPU-4w / Metal GPU + HEVC VideoToolbox** (零拷贝 NV12) | **2.46–2.48 s** | **72.5–73.2 fps** | ~41 s | 达 M2 HEVC 硬件上限 (`74.0 fps`) 的 99% |
 | **单遍双路异构并发** (Metal GPU + 4K VT + 1080p x264) | **3.60 s** | **49.97 fps** | ~60 s | GPU + Media Engine + CPU 三路并行 |
-| **4K 嵌套画中画** (4K H.264 VT 硬解 + SIMD + Metal + 4K HEVC VT) | **12.80 s** | **14.07 fps** | ~3.5 min | 端到端 4K 硬解→合成→4K 硬编（高系统负载下实测） |
+| **4K 嵌套画中画** (4K H.264 VT 硬解 + SIMD + Metal + 4K HEVC VT) | **12.80 s** | **14.07 fps** | ~3.5 min | 端到端 4K 硬解→合成→4K 硬编（高负载下实测） |
 | **Agent 审图拼图 (`grid`, 6 帧 SDK 端到端)** | **0.31–0.56 s** | — | — | 内核耗时 `251–486 ms` |
 
-### Linux（Google Colab 云端实机 · Ubuntu 24.04 x86_64 + FFmpeg 8.1）
+### Linux & Windows 云端实机（FFmpeg 8.1 + `mimalloc` + 零拷贝 `AVFrame`）
 
-| 实例配置 | 模式 | 180 帧耗时（实测） | 吞吐（实测） | 推算 3000 帧 | 说明 |
+| 平台与实例配置 | 模式 | 耗时（实测） | 吞吐（实测） | 推算 3000 帧 | 说明 |
 | --- | --- | ---: | ---: | ---: | --- |
-| **Colab 8 vCPU Xeon**（纯 CPU，无 GPU 路径） | `x264 fast` (`auto chunks=2`) | **7.37 s** | **24.41 fps** | ~2.0 min | Worker 内 AVX2 SIMD YUV（较优化前 `8.45s` 再提速 14.6%） |
-| **Colab 8 vCPU Xeon**（纯 CPU，同 Remotion 画质） | `x264 slow` (`auto chunks=2`) | **8.23 s** | **21.88 fps** | ~2.3 min | 较同款 Xeon 上 Remotion (`3.6 fps`) 快 **6.1×** |
-| **Colab 8 vCPU Xeon** | `grid` 6 帧审图拼图 | **0.29 s** | — | — | 内核 `268 ms` |
-| **Colab T4 High-RAM**（8 vCPU + Tesla T4） | **H.264 / HEVC NVENC** (NV12 SIMD) | **3.11 s** | **57.93 fps** | ~52 s | 接近 **2× 实时 4K@30fps**；HEVC 体积仅 `0.69 MB` |
-| **Colab T4 High-RAM**（8 vCPU + Tesla T4） | **4K 嵌套画中画** (CUDA NVDEC + HEVC NVENC) | **14.62 s** | **12.32 fps** | ~4.1 min | 实测点亮 `cuda` 硬解 + AVX2 SIMD + `hevc_nvenc` |
-| **Colab T4 标准版**（仅 2 vCPU + Tesla T4，优化前基线） | 纯 CPU `x264 fast` vs HEVC NVENC | 29.72 s → 7.07 s | 6.06 → 25.47 fps | ~2.0 min | 低核场景自动启用 2-worker 重叠调度 |
+| **Linux Colab**（8 vCPU Xeon，纯 CPU，180 帧） | `x264 fast` (`auto chunks=2`) | **7.33 s** | **24.54 fps** | ~2.0 min | 零拷贝 `AVFrame` + AVX2 SIMD + `mimalloc` |
+| **Linux Colab**（8 vCPU Xeon，纯 CPU，180 帧） | `x264 fast + 20% dedup` | **7.15 s** | **25.19 fps** | ~2.0 min | 去重加权均衡分片生效（优化前 `7.60s`） |
+| **Linux Colab**（8 vCPU Xeon，同 Remotion 画质，180 帧） | `x264 slow` (`auto chunks=2`) | **7.99 s** | **22.52 fps** | ~2.2 min | 较同款 Xeon 上 Remotion (`3.6 fps`) 快 **6.26×** |
+| **Linux Colab**（8 vCPU Xeon，6 帧） | `grid` 审图拼图（SDK 端到端） | **0.26 s** | — | — | 内核 `243 ms` |
+| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **HEVC NVENC** (零拷贝 NV12) | **3.10–3.11 s** | **57.86–58.13 fps** | ~52 s | 接近 **2× 实时 4K@30fps**，体积仅 `0.69 MB` |
+| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **4K 嵌套画中画** (CUDA NVDEC + HEVC NVENC) | **11.10 s** | **16.22 fps** | ~3.1 min | 零 `mmap` 复用 + 零拷贝 `SkData` 提速 **+31.7%**（原 `14.62s`） |
+| **Linux CI**（4 vCPU Ubuntu 24.04 裸机无 GPU，90 帧） | `x264 fast` (`chunks=2, 4w`) | **3.55 s** | **25.36 fps** | ~2.0 min | 优化前 `4.39s (20.48 fps)`，提速 **+23.8%** |
+| **Windows CI**（4 vCPU Server x64 MSVC 无 GPU，90 帧） | `x264 fast` (`chunks=2, 4w`) | **2.85 s** | **31.52 fps** | ~1.6 min | 无 GPU 4 核 Windows 超越实时 4K@30fps |
 
-> 注：Google Colab 容器仅挂载了 NVIDIA CUDA / NVENC / NVDEC / GLX 库，未暴露完整 NVIDIA Vulkan ICD（`vk_icdGetInstanceProcAddr` 缺失），因此上述 Colab GPU 实测中 `framex` 自动验证了 Vulkan 降级路径（无报错平滑回退多核 CPU Skia + AVX2 SIMD + NVENC `57.93 fps`）。完整 Linux Vulkan 离屏 GPU 压测需在装有完整 NVIDIA/AMD Vulkan 驱动的裸机或容器环境中实测。
+> 注：Google Colab 容器仅挂载了 NVIDIA CUDA / NVENC / NVDEC / GLX 库，未暴露完整 NVIDIA Vulkan ICD，因此上述 Colab GPU 实测中 `framex` 自动触发 Vulkan 降级路径（无报错平滑回退多核 CPU Skia + 零拷贝 NV12 + NVENC `58.13 fps`）。完整 Linux/Windows Vulkan 离屏 GPU 压测需在装有完整 NVIDIA/AMD Vulkan 驱动的宿主机/容器中执行。
 
 ## 构建内核
 
