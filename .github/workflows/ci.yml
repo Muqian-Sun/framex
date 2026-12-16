@@ -1,0 +1,112 @@
+name: framex Cross-Platform CI (macOS / Linux / Windows)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple Silicon Metal + VideoToolbox)
+            os: macos-15
+            artifact: framex-runtime-macos-arm64
+          - name: Linux Headless (No GPU Pure CPU + x264)
+            os: ubuntu-24.04
+            artifact: framex-runtime-linux-x86_64
+          - name: Windows (MSVC + Vulkan/CPU fallback)
+            os: windows-latest
+            artifact: framex-runtime-windows-x86_64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install FFmpeg 8 & pkg-config (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg pkg-config
+
+      - name: Install FFmpeg 8.1 shared dev & system deps (Linux headless)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config clang libclang-dev libvulkan1 fonts-noto-cjk
+          curl -sL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
+          sudo mkdir -p /opt/ffmpeg8
+          sudo tar -xJf /tmp/ff8.tar.xz --strip-components=1 -C /opt/ffmpeg8
+          for pc in /opt/ffmpeg8/lib/pkgconfig/*.pc; do sudo sed -i 's|^prefix=.*|prefix=/opt/ffmpeg8|' "$pc"; done
+          echo "/opt/ffmpeg8/bin" >> $GITHUB_PATH
+          echo "PKG_CONFIG_PATH=/opt/ffmpeg8/lib/pkgconfig" >> $GITHUB_ENV
+          echo "LD_LIBRARY_PATH=/opt/ffmpeg8/lib" >> $GITHUB_ENV
+          echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,/opt/ffmpeg8/lib" >> $GITHUB_ENV
+
+      - name: Install FFmpeg 8.1 shared dev (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip"
+          Invoke-WebRequest -Uri $url -OutFile "C:\ff8.zip"
+          Expand-Archive -Path "C:\ff8.zip" -DestinationPath "C:\ff8_unpack" -Force
+          $inner = Get-ChildItem -Path "C:\ff8_unpack" -Directory | Select-Object -First 1
+          Move-Item -Path $inner.FullName -Destination "C:\ffmpeg8"
+          Remove-Item -Path "C:\ff8.zip", "C:\ff8_unpack" -Recurse -Force
+          Get-ChildItem "C:\ffmpeg8\lib" | Select-Object Name
+          "C:\ffmpeg8\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "FFMPEG_LIBS_DIR=C:\ffmpeg8\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FFMPEG_INCLUDE_DIR=C:\ffmpeg8\include" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FFMPEG_LINK_MODE=dynamic" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Verify FFmpeg toolchain
+        run: ffmpeg -version
+
+      - name: Build & test Rust workspace
+        run: |
+          cargo test --workspace -- --nocapture
+          cargo build --release -p framex-runtime
+
+      - name: Setup Node.js & test TypeScript SDK
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run TypeScript SDK tests
+        working-directory: sdks/typescript
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: Setup Python & test Python SDK
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Python SDK tests & 4K benchmark smoke
+        working-directory: sdks/python
+        run: |
+          python -m pip install -e .
+          python -W error -m unittest discover -s tests -v
+          python ../../scripts/ci_bench.py
+
+      - name: Upload framex-runtime binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            target/release/framex-runtime
+            target/release/framex-runtime.exe
+          if-no-files-found: error

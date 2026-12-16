@@ -1,0 +1,20 @@
+[package]
+name = "framex-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+framex-ir.workspace = true
+thiserror.workspace = true
+lru.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+skia-safe = { version = "0.159.0", features = ["ganesh", "metal", "svg", "textlayout", "webp"] }
+metal = "0.33.0"
+objc = "0.2.7"
+foreign-types-shared = "0.3.1"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+skia-safe = { version = "0.159.0", features = ["ganesh", "vulkan", "svg", "textlayout", "webp"] }
+ash = "0.38.0"

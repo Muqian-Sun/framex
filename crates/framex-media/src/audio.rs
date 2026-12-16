@@ -1,0 +1,378 @@
+//! In-process multi-track audio decoding, 48 kHz stereo resampling/mixing, and AAC/Opus/PCM stream encoding via rsmpeg.
+
+use std::ffi::CString;
+
+use framex_ir::{AudioTrack, VideoCodec};
+use rsmpeg::avcodec::{AVCodec, AVCodecContext};
+use rsmpeg::avformat::{AVFormatContextInput, AVFormatContextOutput};
+use rsmpeg::avutil::{AVChannelLayout, AVFrame, AVRational};
+use rsmpeg::error::RsmpegError;
+use rsmpeg::ffi;
+use rsmpeg::swresample::SwrContext;
+
+use crate::probe::MediaError;
+
+/// Pre-mixed continuous stereo PCM buffer (interleaved f32 L,R,L,R... at `sample_rate`).
+#[derive(Debug, Clone)]
+pub struct MixedAudio {
+    pub sample_rate: u32,
+    pub total_samples: usize,
+    /// Interleaved stereo samples (`length == total_samples * 2`).
+    pub interleaved_f32: Vec<f32>,
+}
+
+/// Decodes and mixes all active AudioTracks for `[start_frame, start_frame + frame_count)` into stereo PCM.
+pub fn mix_audio_tracks(
+    tracks: &[AudioTrack],
+    fps: f64,
+    start_frame: u32,
+    frame_count: u32,
+    sample_rate: u32,
+) -> Result<Option<MixedAudio>, MediaError> {
+    if tracks.is_empty() {
+        return Ok(None);
+    }
+    let slice_start_sec = (start_frame as f64) / fps;
+    let slice_dur_sec = (frame_count as f64) / fps;
+    let total_samples = ((slice_dur_sec * (sample_rate as f64)).round() as usize).max(1);
+    let mut mix = vec![0.0f32; total_samples * 2];
+    let mut any_audio = false;
+
+    for track in tracks {
+        let track_start_sec = (track.start_frame as f64) / fps;
+        let rel_start_sec = track_start_sec - slice_start_sec;
+        if rel_start_sec >= slice_dur_sec {
+            continue;
+        }
+        let seek_extra = if rel_start_sec < 0.0 { -rel_start_sec } else { 0.0 };
+        let src_start_sec = track.trim_start_sec + seek_extra;
+        let dst_offset_samples = if rel_start_sec > 0.0 {
+            (rel_start_sec * (sample_rate as f64)).round() as usize
+        } else {
+            0
+        };
+        if dst_offset_samples >= total_samples {
+            continue;
+        }
+        let max_dur_sec = match track.duration_sec {
+            Some(d) => {
+                let rem = d - seek_extra;
+                if rem <= 0.0 {
+                    continue;
+                }
+                rem.min(slice_dur_sec - rel_start_sec.max(0.0))
+            }
+            None => slice_dur_sec - rel_start_sec.max(0.0),
+        };
+        let max_samples = (max_dur_sec * (sample_rate as f64)).round() as usize;
+        if max_samples == 0 {
+            continue;
+        }
+
+        let decoded = decode_track_to_f32_stereo(&track.path, src_start_sec, max_samples, sample_rate)?;
+        if decoded.is_empty() {
+            continue;
+        }
+        any_audio = true;
+
+        let n_frames = (decoded.len() / 2).min(total_samples - dst_offset_samples);
+        let fade_in_n = (track.fade_in_sec * (sample_rate as f64)).round() as usize;
+        let fade_out_n = (track.fade_out_sec * (sample_rate as f64)).round() as usize;
+        let vol = track.volume as f32;
+
+        for i in 0..n_frames {
+            let mut g = vol;
+            if fade_in_n > 0 && i < fade_in_n {
+                g *= (i as f32) / (fade_in_n as f32);
+            }
+            if fade_out_n > 0 && i + fade_out_n >= n_frames {
+                g *= ((n_frames - i) as f32) / (fade_out_n as f32);
+            }
+            let d = (dst_offset_samples + i) * 2;
+            mix[d] += decoded[i * 2] * g;
+            mix[d + 1] += decoded[i * 2 + 1] * g;
+        }
+    }
+
+    if !any_audio {
+        return Ok(None);
+    }
+
+    // Clamp cleanly to [-1.0, 1.0] to prevent digital wraparound distortion
+    for s in &mut mix {
+        *s = s.clamp(-1.0, 1.0);
+    }
+
+    Ok(Some(MixedAudio {
+        sample_rate,
+        total_samples,
+        interleaved_f32: mix,
+    }))
+}
+
+fn decode_track_to_f32_stereo(
+    path: &str,
+    start_sec: f64,
+    max_samples: usize,
+    out_rate: u32,
+) -> Result<Vec<f32>, MediaError> {
+    let cpath = CString::new(path).map_err(|_| MediaError::Audio(format!("invalid path: {path}")))?;
+    let mut ictx = AVFormatContextInput::open(&cpath)
+        .map_err(|e| MediaError::Audio(format!("cannot open audio '{path}': {e}")))?;
+
+    let (stream_idx, dec_codec) = ictx
+        .find_best_stream(ffi::AVMEDIA_TYPE_AUDIO)
+        .map_err(|e| MediaError::Audio(format!("no audio stream in '{path}': {e}")))?
+        .ok_or_else(|| MediaError::Audio(format!("no audio stream in '{path}'")))?;
+
+    let (time_base, codecpar) = {
+        let st = &ictx.streams()[stream_idx];
+        (st.time_base, st.codecpar().clone())
+    };
+
+    let mut dctx = AVCodecContext::new(&dec_codec);
+    dctx.apply_codecpar(&codecpar)
+        .map_err(|e| MediaError::Audio(format!("apply_codecpar failed: {e}")))?;
+    dctx.open(None)
+        .map_err(|e| MediaError::Audio(format!("open audio decoder failed: {e}")))?;
+
+    if start_sec > 0.001 && time_base.num > 0 && time_base.den > 0 {
+        let ts = (start_sec * (time_base.den as f64) / (time_base.num as f64)).round() as i64;
+        let _ = ictx.seek(stream_idx as i32, ts, ffi::AVSEEK_FLAG_BACKWARD as i32);
+    }
+
+    let out_layout = AVChannelLayout::from_nb_channels(2);
+    let mut swr = SwrContext::new(
+        &out_layout,
+        ffi::AV_SAMPLE_FMT_FLT,
+        out_rate as i32,
+        &dctx.ch_layout,
+        dctx.sample_fmt,
+        dctx.sample_rate,
+    )
+    .map_err(|e| MediaError::Audio(format!("SwrContext::new failed: {e}")))?;
+    swr.init()
+        .map_err(|e| MediaError::Audio(format!("SwrContext::init failed: {e}")))?;
+
+    let mut out = Vec::with_capacity(max_samples * 2);
+    let skip_target_sec = start_sec;
+
+    let mut drain_frames = |dctx: &mut AVCodecContext, out: &mut Vec<f32>| -> Result<bool, MediaError> {
+        loop {
+            match dctx.receive_frame() {
+                Ok(frame) => {
+                    let frame_sec = if frame.pts != ffi::AV_NOPTS_VALUE && time_base.den > 0 {
+                        (frame.pts as f64) * (time_base.num as f64) / (time_base.den as f64)
+                    } else {
+                        skip_target_sec
+                    };
+                    let nb_in = frame.nb_samples as i64;
+                    let max_out_nb = unsafe {
+                        ffi::av_rescale_rnd(
+                            ffi::swr_get_delay(swr.as_mut_ptr(), dctx.sample_rate as i64) + nb_in,
+                            out_rate as i64,
+                            dctx.sample_rate as i64,
+                            ffi::AV_ROUND_UP,
+                        )
+                    } as usize;
+                    if max_out_nb == 0 {
+                        continue;
+                    }
+                    let mut tmp = vec![0.0f32; max_out_nb * 2];
+                    let converted = unsafe {
+                        let mut out_ptr = tmp.as_mut_ptr() as *mut u8;
+                        ffi::swr_convert(
+                            swr.as_mut_ptr(),
+                            &mut out_ptr,
+                            max_out_nb as i32,
+                            (*frame.as_ptr()).extended_data as *mut *const u8,
+                            frame.nb_samples,
+                        )
+                    };
+                    if converted <= 0 {
+                        continue;
+                    }
+                    let conv_n = converted as usize;
+                    // Trim samples earlier than exact `start_sec` after keyframe seek
+                    let frame_end_sec = frame_sec + (conv_n as f64) / (out_rate as f64);
+                    if frame_end_sec <= skip_target_sec {
+                        continue;
+                    }
+                    let skip_n = if frame_sec < skip_target_sec {
+                        ((skip_target_sec - frame_sec) * (out_rate as f64)).round() as usize
+                    } else {
+                        0
+                    }
+                    .min(conv_n);
+
+                    let take_n = (conv_n - skip_n).min(max_samples.saturating_sub(out.len() / 2));
+                    out.extend_from_slice(&tmp[skip_n * 2..(skip_n + take_n) * 2]);
+                    if out.len() / 2 >= max_samples {
+                        return Ok(true);
+                    }
+                }
+                Err(RsmpegError::DecoderDrainError) | Err(RsmpegError::DecoderFlushedError) => {
+                    return Ok(false);
+                }
+                Err(e) => return Err(MediaError::Audio(format!("audio receive_frame: {e}"))),
+            }
+        }
+    };
+
+    while let Some(pkt) = ictx
+        .read_packet()
+        .map_err(|e| MediaError::Audio(format!("read_packet: {e}")))?
+    {
+        if pkt.stream_index as usize != stream_idx {
+            continue;
+        }
+        dctx.send_packet(Some(&pkt))
+            .map_err(|e| MediaError::Audio(format!("send_packet: {e}")))?;
+        if drain_frames(&mut dctx, &mut out)? {
+            break;
+        }
+    }
+    let _ = dctx.send_packet(None);
+    let _ = drain_frames(&mut dctx, &mut out)?;
+
+    Ok(out)
+}
+
+pub struct AudioStreamWriter {
+    pub stream_index: usize,
+    pub codec_ctx: AVCodecContext,
+    sample_fmt: ffi::AVSampleFormat,
+    frame_size: usize,
+    sample_rate: u32,
+}
+
+impl AudioStreamWriter {
+    pub fn add_to_output(
+        octx: &mut AVFormatContextOutput,
+        video_codec: VideoCodec,
+        sample_rate: u32,
+        bitrate: u64,
+    ) -> Result<Self, MediaError> {
+        let (enc_name, target_fmt, eff_rate) = match video_codec {
+            VideoCodec::Vp9 => ("libopus", ffi::AV_SAMPLE_FMT_FLT, 48000),
+            VideoCodec::Prores4444 => ("pcm_s16le", ffi::AV_SAMPLE_FMT_S16, sample_rate),
+            VideoCodec::H264 | VideoCodec::H265 => ("aac", ffi::AV_SAMPLE_FMT_FLTP, sample_rate),
+        };
+        let cname = CString::new(enc_name).unwrap();
+        let codec = AVCodec::find_encoder_by_name(&cname)
+            .ok_or_else(|| MediaError::CodecUnavailable(enc_name.into()))?;
+
+        let mut ctx = AVCodecContext::new(&codec);
+        ctx.set_sample_rate(eff_rate as i32);
+        let layout = AVChannelLayout::from_nb_channels(2);
+        ctx.set_ch_layout(layout.into_inner());
+        ctx.set_sample_fmt(target_fmt);
+        ctx.set_time_base(AVRational { num: 1, den: eff_rate as i32 });
+        if enc_name != "pcm_s16le" {
+            ctx.set_bit_rate(bitrate as i64);
+        }
+        if (octx.oformat().flags & ffi::AVFMT_GLOBALHEADER as i32) != 0 {
+            ctx.set_flags(ctx.flags | ffi::AV_CODEC_FLAG_GLOBAL_HEADER as i32);
+        }
+        ctx.open(None)
+            .map_err(|e| MediaError::Audio(format!("open audio encoder '{enc_name}' failed: {e}")))?;
+
+        let frame_size = if ctx.frame_size > 0 {
+            ctx.frame_size as usize
+        } else {
+            1024
+        };
+
+        let mut st = octx.new_stream();
+        st.set_codecpar(ctx.extract_codecpar());
+        st.set_time_base(ctx.time_base);
+        let stream_index = st.index as usize;
+
+        Ok(Self {
+            stream_index,
+            codec_ctx: ctx,
+            sample_fmt: target_fmt,
+            frame_size,
+            sample_rate: eff_rate,
+        })
+    }
+
+    /// Encodes and writes the entire pre-mixed stereo PCM buffer to the output container.
+    pub fn write_all(
+        &mut self,
+        octx: &mut AVFormatContextOutput,
+        audio: &MixedAudio,
+    ) -> Result<(), MediaError> {
+        let total = audio.total_samples;
+        let mut cursor = 0usize;
+        let mut pts: i64 = 0;
+
+        while cursor < total {
+            let chunk = (total - cursor).min(self.frame_size);
+            let mut frame = AVFrame::new();
+            frame.set_nb_samples(chunk as i32);
+            frame.set_format(self.sample_fmt);
+            frame.set_sample_rate(self.sample_rate as i32);
+            let layout = AVChannelLayout::from_nb_channels(2);
+            frame.set_ch_layout(layout.into_inner());
+            frame
+                .alloc_buffer()
+                .map_err(|e| MediaError::Audio(format!("audio frame alloc_buffer: {e}")))?;
+            frame.set_pts(pts);
+
+            unsafe {
+                let f = frame.as_mut_ptr();
+                if self.sample_fmt == ffi::AV_SAMPLE_FMT_FLTP {
+                    let ch0 = std::slice::from_raw_parts_mut((*f).data[0] as *mut f32, chunk);
+                    let ch1 = std::slice::from_raw_parts_mut((*f).data[1] as *mut f32, chunk);
+                    for i in 0..chunk {
+                        ch0[i] = audio.interleaved_f32[(cursor + i) * 2];
+                        ch1[i] = audio.interleaved_f32[(cursor + i) * 2 + 1];
+                    }
+                } else if self.sample_fmt == ffi::AV_SAMPLE_FMT_FLT {
+                    let dst = std::slice::from_raw_parts_mut((*f).data[0] as *mut f32, chunk * 2);
+                    dst.copy_from_slice(&audio.interleaved_f32[cursor * 2..(cursor + chunk) * 2]);
+                } else if self.sample_fmt == ffi::AV_SAMPLE_FMT_S16 {
+                    let dst = std::slice::from_raw_parts_mut((*f).data[0] as *mut i16, chunk * 2);
+                    for i in 0..chunk * 2 {
+                        dst[i] = (audio.interleaved_f32[cursor * 2 + i] * 32767.0)
+                            .round()
+                            .clamp(-32768.0, 32767.0) as i16;
+                    }
+                }
+            }
+
+            self.codec_ctx
+                .send_frame(Some(&frame))
+                .map_err(|e| MediaError::Audio(format!("audio send_frame: {e}")))?;
+            self.drain_packets(octx)?;
+
+            cursor += chunk;
+            pts += chunk as i64;
+        }
+
+        self.codec_ctx
+            .send_frame(None)
+            .map_err(|e| MediaError::Audio(format!("audio flush: {e}")))?;
+        self.drain_packets(octx)?;
+        Ok(())
+    }
+
+    fn drain_packets(&mut self, octx: &mut AVFormatContextOutput) -> Result<(), MediaError> {
+        let enc_tb = self.codec_ctx.time_base;
+        let st_tb = octx.streams()[self.stream_index].time_base;
+        loop {
+            match self.codec_ctx.receive_packet() {
+                Ok(mut pkt) => {
+                    pkt.set_stream_index(self.stream_index as i32);
+                    pkt.rescale_ts(enc_tb, st_tb);
+                    octx.interleaved_write_frame(&mut pkt)
+                        .map_err(|e| MediaError::Audio(format!("interleaved_write_frame audio: {e}")))?;
+                }
+                Err(RsmpegError::EncoderDrainError) | Err(RsmpegError::EncoderFlushedError) => break,
+                Err(e) => return Err(MediaError::Audio(format!("audio receive_packet: {e}"))),
+            }
+        }
+        Ok(())
+    }
+}

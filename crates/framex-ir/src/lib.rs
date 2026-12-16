@@ -1,0 +1,190 @@
+//! framex-ir: Internal SDK <-> Runtime Scene IR schema, fail-closed validation, and deterministic frame evaluation.
+
+pub mod eval;
+pub mod motion;
+pub mod scene;
+pub mod validate;
+
+pub use eval::*;
+pub use motion::*;
+pub use scene::*;
+pub use validate::*;
+
+/// Encode a ProtocolRequest to compact MessagePack bytes (framed by FRMX magic header).
+pub fn encode_request(req: &ProtocolRequest) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+    let mut out = Vec::with_capacity(1024);
+    out.extend_from_slice(PROTOCOL_MAGIC);
+    rmp_serde::encode::write_named(&mut out, req)?;
+    Ok(out)
+}
+
+/// Decode a framed MessagePack ProtocolRequest (also accepts JSON when prefixed with `{` for diagnostics).
+pub fn decode_request(bytes: &[u8]) -> Result<ProtocolRequest, String> {
+    if bytes.starts_with(PROTOCOL_MAGIC) {
+        let req: ProtocolRequest = rmp_serde::from_slice(&bytes[PROTOCOL_MAGIC.len()..])
+            .map_err(|e| format!("failed to decode MessagePack request: {e}"))?;
+        if req.magic != "FRMX" || req.version != PROTOCOL_VERSION {
+            return Err(format!(
+                "unsupported protocol magic/version: {}/{} (expected FRMX/{})",
+                req.magic, req.version, PROTOCOL_VERSION
+            ));
+        }
+        return Ok(req);
+    }
+    if bytes.first() == Some(&b'{') {
+        let req: ProtocolRequest = serde_json::from_slice(bytes)
+            .map_err(|e| format!("failed to decode JSON request: {e}"))?;
+        if req.magic != "FRMX" || req.version != PROTOCOL_VERSION {
+            return Err(format!(
+                "unsupported protocol magic/version: {}/{} (expected FRMX/{})",
+                req.magic, req.version, PROTOCOL_VERSION
+            ));
+        }
+        return Ok(req);
+    }
+    Err("invalid framex-runtime payload: direct CLI invocation is disabled; invoke via official framex SDK".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpolate_and_spring_closed_form_are_deterministic() {
+        let v = interpolate(15.0, &[0.0, 30.0], &[100.0, 400.0], Easing::Linear, Extrapolation::Clamp, Extrapolation::Clamp).unwrap();
+        assert!((v - 250.0).abs() < 1e-6);
+
+        let clamped = interpolate(99.0, &[0.0, 30.0], &[0.0, 1.0], Easing::ExpoOut, Extrapolation::Clamp, Extrapolation::Clamp).unwrap();
+        assert_eq!(clamped, 1.0);
+
+        // Underdamped spring overshoots 1.0 and settles near 1.0
+        let peak = (0..60)
+            .map(|f| spring(f as f64, 30.0, 0.0, 1.0, 0.0, SpringConfig { damping: 10.0, stiffness: 180.0, mass: 1.0, overshoot_clamping: false }).unwrap())
+            .fold(0.0_f64, f64::max);
+        assert!(peak > 1.02, "underdamped spring should overshoot, got {peak}");
+
+        // Clamped spring never exceeds 1.0
+        let peak_clamped = (0..60)
+            .map(|f| spring(f as f64, 30.0, 0.0, 1.0, 0.0, SpringConfig { damping: 10.0, stiffness: 180.0, mass: 1.0, overshoot_clamping: true }).unwrap())
+            .fold(0.0_f64, f64::max);
+        assert!(peak_clamped <= 1.0);
+
+        // Critically damped & overdamped settle cleanly to 1.0
+        let crit = spring(120.0, 30.0, 0.0, 1.0, 0.0, SpringConfig { damping: 20.0, stiffness: 100.0, mass: 1.0, overshoot_clamping: false }).unwrap();
+        let over = spring(180.0, 30.0, 0.0, 1.0, 0.0, SpringConfig { damping: 30.0, stiffness: 100.0, mass: 1.0, overshoot_clamping: false }).unwrap();
+        assert!((crit - 1.0).abs() < 1e-3);
+        assert!((over - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn validation_fails_closed_on_odd_dims_bad_alpha_and_missing_assets() {
+        let scene = SceneDocument {
+            id: "bad".into(),
+            width: 1081,
+            height: 1920,
+            fps: 30.0,
+            total_frames: 30,
+            background: None,
+            fonts: vec![],
+            images: vec![],
+            videos: vec![],
+            audio_tracks: vec![],
+            frame_keys: Some(vec![None; 10]), // mismatch
+            layers: vec![
+                LayerNode {
+                    id: "img1".into(),
+                    from: 0,
+                    duration: 30,
+                    visible: true,
+                    cache_key: None,
+                    transform: TransformSpec::default(),
+                    blend_mode: BlendMode::SrcOver,
+                    filter: None,
+                    clip: None,
+                    kind: LayerKind::Image {
+                        asset_id: "missing_img".into(),
+                        width: AnimatedNumber::constant(100.0),
+                        height: AnimatedNumber::constant(100.0),
+                        fit: FitMode::Contain,
+                        radius: AnimatedNumber::constant(0.0),
+                    },
+                },
+                LayerNode {
+                    id: "vid1".into(),
+                    from: 0,
+                    duration: 30,
+                    visible: true,
+                    cache_key: None,
+                    transform: TransformSpec::default(),
+                    blend_mode: BlendMode::SrcOver,
+                    filter: None,
+                    clip: None,
+                    kind: LayerKind::Video {
+                        asset_id: "missing_vid".into(),
+                        width: AnimatedNumber::constant(100.0),
+                        height: AnimatedNumber::constant(100.0),
+                        fit: FitMode::Cover,
+                        radius: AnimatedNumber::constant(0.0),
+                        trim_start_sec: 0.0,
+                        playback_rate: 1.0,
+                        overflow: VideoOverflow::Hold,
+                        include_audio: false,
+                        audio_volume: 1.0,
+                    },
+                },
+            ],
+        };
+
+        let s_diags = validate_scene(&scene, false);
+        assert!(s_diags.iter().any(|d| d.code == "FRAME_KEYS_LENGTH_MISMATCH"));
+        assert!(s_diags.iter().any(|d| d.code == "UNKNOWN_IMAGE_ASSET"));
+        assert!(s_diags.iter().any(|d| d.code == "UNKNOWN_VIDEO_ASSET"));
+
+        let opts = RenderOptions {
+            scale: 1.0,
+            start_frame: None,
+            end_frame: None,
+            backend: BackendPreference::Auto,
+            workers: None,
+            chunks: None,
+            muted: false,
+            cache_budget_mb: None,
+            outputs: vec![
+                OutputSpec {
+                    output_path: "/tmp/out.mp4".into(),
+                    codec: VideoCodec::H264,
+                    encoder: EncoderPreference::Auto,
+                    alpha: true, // invalid alpha for H264
+                    width: None,
+                    height: None,
+                    crop: None,
+                    bitrate: Some(10_000_000),
+                    crf: Some(18), // conflict
+                    gop: None,
+                    preset: None,
+                    audio_bitrate: None,
+                    audio_sample_rate: None,
+                },
+            ],
+        };
+        let o_diags = validate_render_options(&scene, &opts);
+        assert!(o_diags.iter().any(|d| d.code == "ODD_OUTPUT_DIMENSIONS"));
+        assert!(o_diags.iter().any(|d| d.code == "CONFLICTING_QUALITY_FLAGS"));
+        assert!(o_diags.iter().any(|d| d.code == "UNSUPPORTED_ALPHA_CODEC"));
+    }
+
+    #[test]
+    fn msgpack_protocol_roundtrip_and_rejects_raw_payload() {
+        let req = ProtocolRequest {
+            magic: "FRMX".into(),
+            version: PROTOCOL_VERSION,
+            sdk_name: "framex-ts".into(),
+            sdk_version: "0.1.0".into(),
+            command: RuntimeCommand::Probe,
+        };
+        let bytes = encode_request(&req).unwrap();
+        let decoded = decode_request(&bytes).unwrap();
+        assert_eq!(decoded.sdk_name, "framex-ts");
+        assert!(decode_request(b"plain text cli junk").is_err());
+    }
+}

@@ -1,0 +1,159 @@
+"""End-to-end integration tests for the official Python framex SDK."""
+
+from __future__ import annotations
+
+import json
+import math
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from framex import Composition, Easing, FramexError, anim, probe, resolve_runtime_binary
+
+
+def write_sine_wav(path: Path, duration_sec: float = 1.0, sr: int = 44100) -> None:
+    n = round(duration_sec * sr)
+    data_bytes = n * 2
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_bytes,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        sr,
+        sr * 2,
+        2,
+        16,
+        b"data",
+        data_bytes,
+    )
+    samples = bytearray(data_bytes)
+    for i in range(n):
+        v = round(math.sin(2.0 * math.pi * 440.0 * i / sr) * 12000.0)
+        struct.pack_into("<h", samples, i * 2, v)
+    path.write_bytes(header + bytes(samples))
+
+
+class TestFramexPythonSdk(unittest.TestCase):
+    def test_private_runtime_rejects_direct_cli(self) -> None:
+        binary = resolve_runtime_binary()
+        proc = subprocess.run([str(binary), "probe"], capture_output=True, text=True, check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        data = json.loads(proc.stdout.strip())
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["code"], "SDK_ONLY_RUNTIME")
+
+    def test_full_closed_loop_probe_validate_still_grid_render(self) -> None:
+        host = probe()
+        self.assertEqual(host["protocol_version"], 1)
+        self.assertIn("libx264", host["media"]["available_video_encoders"])
+
+        with tempfile.TemporaryDirectory(prefix="framex-py-test-") as td:
+            tmp = Path(td)
+
+            # 1. Fail-closed validation check
+            bad = Composition("bad", 320, 180, 30, 10)
+            with bad.sequence(0, 10) as s:
+                s.video(asset_id="missing_vid", width=100, height=100)
+            with self.assertRaises(FramexError) as ctx:
+                bad.validate()
+            self.assertEqual(ctx.exception.code, "VALIDATION_FAILED")
+            self.assertTrue(any(d.code == "UNKNOWN_VIDEO_ASSET" for d in ctx.exception.diagnostics))
+
+            # 2. Render source clip (CPU chunked = 2)
+            wav_path = tmp / "tone.wav"
+            write_sine_wav(wav_path, 1.0)
+            clip_path = tmp / "clip.mp4"
+
+            src = Composition("SrcClip", 320, 180, 30, 30, background="#0F172A")
+            with src.sequence(0, 30) as s:
+                s.rect(
+                    x=anim.interpolate([0, 29], [10, 180], easing=Easing.expo_out),
+                    y=40,
+                    width=120,
+                    height=100,
+                    radius=16,
+                    fill="#38BDF8",
+                )
+            src.validate()
+            sres = src.render(
+                [{"path": clip_path, "codec": "h264", "encoder": "software", "preset": "ultrafast"}],
+                backend="cpu",
+                chunks=2,
+                workers=2,
+            )
+            self.assertEqual(sres["chunks"], 2)
+            self.assertEqual(sres["backend"], "cpu")
+
+            # 3. Main transparent composition with nested video + audio + sampled curve + dedup
+            main = (
+                Composition("PyMain", 640, 360, 30, 30, background=None)
+                .video("pip", clip_path)
+                .audio(wav_path, start_frame=0, volume=0.85, fade_in_sec=0.05)
+                .frame_keys(lambda f: "hold" if f >= 20 else None)
+            )
+            with main.sequence(0, 30) as s:
+                s.rect(
+                    cache_key="py-card",
+                    x=20,
+                    y=20,
+                    width=600,
+                    height=320,
+                    radius=20,
+                    fill={
+                        "linear": {
+                            "x0": 0,
+                            "y0": 0,
+                            "x1": 600,
+                            "y1": 320,
+                            "stops": [(0.0, "#090F1D"), (1.0, "#1E293B")],
+                        }
+                    },
+                )
+                s.video(asset_id="pip", x=40, y=70, width=260, height=150, radius=14, fit="cover")
+                s.text(
+                    text=lambda lf: f"Python SDK · 帧 {lf}",
+                    x=330,
+                    y=anim.spring(from_=140, to=90, damping=16, stiffness=180),
+                    font_size=30,
+                    font_weight=700,
+                    color="#F8FAFC",
+                    max_width=260,
+                )
+
+            still_png = tmp / "still.png"
+            st = main.still(still_png, frame=12)
+            self.assertEqual(st["width"], 640)
+            self.assertTrue(still_png.is_file() and st["bytes"] > 1000)
+
+            grid_png = tmp / "grid.png"
+            gr = main.grid(grid_png, [0, 10, 20, 29], cols=2)
+            self.assertEqual(gr["frames"], 4)
+            self.assertTrue(grid_png.is_file() and gr["bytes"] > 2000)
+
+            out_mp4 = tmp / "main.mp4"
+            out_webm = tmp / "alpha.webm"
+            events: list[dict] = []
+            rres = main.render(
+                [
+                    {"path": out_mp4, "codec": "h264", "bitrate": 3_000_000},
+                    {"path": out_webm, "codec": "vp9", "alpha": True, "bitrate": 1_500_000},
+                ],
+                backend="auto",
+                on_progress=events.append,
+            )
+            self.assertEqual(rres["frames_rendered"], 30)
+            self.assertEqual(rres["dedup_hits"], 9)
+            self.assertEqual(len(rres["outputs"]), 2)
+            self.assertTrue(len(events) >= 1)
+            self.assertTrue(out_mp4.is_file() and out_mp4.stat().st_size > 2000)
+            self.assertTrue(out_webm.is_file() and out_webm.stat().st_size > 1000)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,20 @@
+[package]
+name = "framex-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+framex-ir.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+yuvutils-rs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+rsmpeg = { version = "0.18.0", features = ["link_system_ffmpeg"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rsmpeg = { version = "0.18.0", features = ["link_vcpkg_ffmpeg"] }

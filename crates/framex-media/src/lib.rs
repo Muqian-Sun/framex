@@ -1,0 +1,360 @@
+//! framex-media: In-process FFmpeg 8 (rsmpeg) video/audio encoding, decoding, SIMD YUV conversion,
+//! transparent WebM VP9 & ProRes 4444 alpha output, and lossless packet concatenation.
+
+pub mod audio;
+pub mod concat;
+pub mod convert;
+pub mod decoder;
+pub mod encoder;
+pub mod probe;
+
+pub use audio::{mix_audio_tracks, MixedAudio};
+pub use concat::concat_and_mux;
+pub use convert::{convert_rgba_to_packed_yuv, packed_yuv_buffer_size, DirectYuvFormat};
+pub use decoder::{DecodedRgbaFrame, VideoDecoderPool};
+pub use encoder::{EncodedOutputInfo, VideoStreamEncoder};
+pub use probe::{has_encoder, probe_media_capabilities, resolve_encoder, HostMediaCapabilities, MediaError, ResolvedEncoder};
+
+/// Silences verbose FFmpeg C library info logs (keeps errors only) so SDK IPC streams stay clean.
+pub fn init_ffmpeg_logging() {
+    unsafe {
+        rsmpeg::ffi::av_log_set_level(rsmpeg::ffi::AV_LOG_ERROR as i32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use framex_ir::*;
+    use std::fs;
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    fn ffprobe_summary(path: &std::path::Path) -> String {
+        let out = Command::new("ffprobe")
+            .args([
+                "-v", "error",
+                "-show_entries", "stream=codec_type,codec_name,pix_fmt,width,height,nb_frames,sample_rate:stream_tags=alpha_mode",
+                "-of", "compact",
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("ffprobe must exist");
+        assert!(out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn write_sine_wav(path: &std::path::Path, duration_sec: f64, sr: u32) {
+        let n = (duration_sec * sr as f64).round() as usize;
+        let data_bytes = (n * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&sr.to_le_bytes());
+        buf.extend_from_slice(&(sr * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..n {
+            let s = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / (sr as f64)).sin() * 12000.0) as i16;
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(path, buf).unwrap();
+    }
+
+    fn solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in buf.chunks_exact_mut(4) {
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+            px[3] = a;
+        }
+        buf
+    }
+
+    #[test]
+    fn in_process_h264_audio_decode_alpha_and_lossless_concat_all_work() {
+        let caps = probe_media_capabilities();
+        assert!(caps.available_video_encoders.iter().any(|e| e == "libx264"));
+        assert!(caps.available_video_encoders.iter().any(|e| e == "libvpx-vp9"));
+        assert!(caps.available_video_encoders.iter().any(|e| e == "prores_ks"));
+
+        let dir = tempdir().unwrap();
+        let wav = dir.path().join("tone.wav");
+        write_sine_wav(&wav, 1.0, 44100);
+
+        let mixed = mix_audio_tracks(
+            &[AudioTrack {
+                path: wav.to_string_lossy().into(),
+                start_frame: 0,
+                volume: 0.8,
+                trim_start_sec: 0.0,
+                duration_sec: None,
+                fade_in_sec: 0.05,
+                fade_out_sec: 0.05,
+            }],
+            30.0,
+            0,
+            30,
+            48000,
+        )
+        .unwrap()
+        .expect("expected mixed audio");
+        assert_eq!(mixed.total_samples, 48000);
+
+        // 1. Encode H.264 MP4 + mixed AAC audio + frameKey repeat_last_frame
+        let mp4 = dir.path().join("h264.mp4");
+        let spec = OutputSpec {
+            output_path: mp4.to_string_lossy().into(),
+            codec: VideoCodec::H264,
+            encoder: EncoderPreference::Auto,
+            alpha: false,
+            width: None,
+            height: None,
+            crop: None,
+            bitrate: Some(2_000_000),
+            crf: None,
+            gop: Some(15),
+            preset: Some("ultrafast".into()),
+            audio_bitrate: Some(128_000),
+            audio_sample_rate: Some(48000),
+        };
+        let mut enc = VideoStreamEncoder::open(&spec, 320, 180, 30.0, 0, true, true, false).unwrap();
+        for f in 0..20 {
+            let frame = solid_rgba(320, 180, (f * 10) as u8, 80, 200, 255);
+            enc.encode_rgba(f, &frame, 320, 180).unwrap();
+        }
+        for f in 20..30 {
+            enc.repeat_last_frame(f).unwrap();
+        }
+        let info = enc.finish(Some(&mixed)).unwrap();
+        assert!(info.bytes > 2000);
+        let probe = ffprobe_summary(&mp4);
+        assert!(probe.contains("codec_name=h264"), "probe={probe}");
+        assert!(probe.contains("codec_name=aac"), "probe={probe}");
+        assert!(probe.contains("sample_rate=48000"), "probe={probe}");
+
+        // 2. Decode that H.264 MP4 back via VideoDecoderPool (1b)
+        let mut pool = VideoDecoderPool::new(&[VideoAsset {
+            id: "clip".into(),
+            path: mp4.to_string_lossy().into(),
+        }]);
+        let df0 = pool.fetch_frame("clip", 0.0, VideoOverflow::Hold).unwrap().unwrap();
+        let df15 = pool.fetch_frame("clip", 0.5, VideoOverflow::Hold).unwrap().unwrap();
+        assert_eq!((df0.width, df0.height), (320, 180));
+        // Frame 15 (r ~ 150) must be noticeably brighter in red than frame 0 (r ~ 0)
+        assert!(df15.rgba[0] > df0.rgba[0] + 60, "r0={} r15={}", df0.rgba[0], df15.rgba[0]);
+
+        // 3. Encode transparent WebM VP9 (yuva420p)
+        let webm = dir.path().join("alpha.webm");
+        let webm_spec = OutputSpec {
+            output_path: webm.to_string_lossy().into(),
+            codec: VideoCodec::Vp9,
+            encoder: EncoderPreference::Software,
+            alpha: true,
+            width: None,
+            height: None,
+            crop: None,
+            bitrate: Some(1_000_000),
+            crf: None,
+            gop: Some(15),
+            preset: None,
+            audio_bitrate: None,
+            audio_sample_rate: None,
+        };
+        let mut wenc = VideoStreamEncoder::open(&webm_spec, 160, 90, 30.0, 2, false, false, false).unwrap();
+        let half_alpha = solid_rgba(160, 90, 255, 0, 128, 128);
+        for f in 0..8 {
+            wenc.encode_rgba(f, &half_alpha, 160, 90).unwrap();
+        }
+        wenc.finish(None).unwrap();
+        let wp = ffprobe_summary(&webm);
+        assert!(
+            wp.contains("codec_name=vp9") && wp.to_ascii_lowercase().contains("alpha_mode=1"),
+            "webm probe={wp}"
+        );
+        // Verify WebM VP9 genuinely preserved semi-transparency (alpha ~ 128, not 0 or 255)
+        let mut wpool = VideoDecoderPool::new(&[VideoAsset {
+            id: "w".into(),
+            path: webm.to_string_lossy().into(),
+        }]);
+        let wf = wpool.fetch_frame("w", 0.0, VideoOverflow::Hold).unwrap().unwrap();
+        assert!(
+            wf.rgba[3] > 90 && wf.rgba[3] < 170,
+            "expected preserved VP9 alpha near 128, got {}",
+            wf.rgba[3]
+        );
+
+        // 4. Encode transparent ProRes 4444 (.mov, yuva444p10le/12le)
+        let mov = dir.path().join("alpha.mov");
+        let mov_spec = OutputSpec {
+            output_path: mov.to_string_lossy().into(),
+            codec: VideoCodec::Prores4444,
+            encoder: EncoderPreference::Software,
+            alpha: true,
+            width: None,
+            height: None,
+            crop: None,
+            bitrate: None,
+            crf: None,
+            gop: Some(15),
+            preset: None,
+            audio_bitrate: None,
+            audio_sample_rate: None,
+        };
+        let mut menc = VideoStreamEncoder::open(&mov_spec, 160, 90, 30.0, 2, false, false, false).unwrap();
+        for f in 0..6 {
+            menc.encode_rgba(f, &half_alpha, 160, 90).unwrap();
+        }
+        menc.finish(None).unwrap();
+        let mp = ffprobe_summary(&mov);
+        assert!(mp.contains("codec_name=prores") && mp.contains("yuva444p"), "mov probe={mp}");
+        let mut mpool = VideoDecoderPool::new(&[VideoAsset {
+            id: "m".into(),
+            path: mov.to_string_lossy().into(),
+        }]);
+        let mf = mpool.fetch_frame("m", 0.0, VideoOverflow::Hold).unwrap().unwrap();
+        assert!(
+            mf.rgba[3] > 100 && mf.rgba[3] < 160,
+            "expected preserved ProRes 4444 alpha near 128, got {}",
+            mf.rgba[3]
+        );
+
+        // 5. Lossless 2-chunk concat + continuous audio mux
+        let c0 = dir.path().join("c0.mp4");
+        let c1 = dir.path().join("c1.mp4");
+        let merged = dir.path().join("merged.mp4");
+        for (idx, cp) in [(&c0), (&c1)].iter().enumerate() {
+            let cs = OutputSpec {
+                output_path: cp.to_string_lossy().into(),
+                codec: VideoCodec::H264,
+                encoder: EncoderPreference::Software,
+                alpha: false,
+                width: None,
+                height: None,
+                crop: None,
+                bitrate: Some(2_000_000),
+                crf: None,
+                gop: Some(15),
+                preset: Some("ultrafast".into()),
+                audio_bitrate: None,
+                audio_sample_rate: None,
+            };
+            let mut ce = VideoStreamEncoder::open(&cs, 320, 180, 30.0, 2, false, false, true).unwrap();
+            let frame = solid_rgba(320, 180, if idx == 0 { 40 } else { 220 }, 100, 150, 255);
+            for f in 0..15 {
+                ce.encode_rgba(f, &frame, 320, 180).unwrap();
+            }
+            ce.finish(None).unwrap();
+        }
+        let merged_bytes = concat_and_mux(&[c0, c1], &merged, &spec, Some(&mixed), 30.0, &[15, 15]).unwrap();
+        assert!(merged_bytes > 2000);
+        let mgp = ffprobe_summary(&merged);
+        assert!(mgp.contains("nb_frames=30") && mgp.contains("codec_name=aac"), "merged probe={mgp}");
+    }
+
+    #[test]
+    fn direct_prebuilt_yuv_and_hardware_decode_preserve_pixel_fidelity() {
+        let dir = tempdir().unwrap();
+        let w = 320u32;
+        let h = 180u32;
+
+        // 1. Test BOTH DirectYuvFormat::Yuv420p (Software libx264) and Auto (NV12 on HW / YUV420P on SW)
+        for (tag, pref) in [("sw_yuv420p", EncoderPreference::Software), ("auto_hw", EncoderPreference::Auto)] {
+            let out_mp4 = dir.path().join(format!("direct_{tag}.mp4"));
+            let spec = OutputSpec {
+                output_path: out_mp4.to_string_lossy().into(),
+                codec: VideoCodec::H264,
+                encoder: pref,
+                alpha: false,
+                width: None,
+                height: None,
+                crop: None,
+                bitrate: Some(3_000_000),
+                crf: None,
+                gop: Some(15),
+                preset: Some("ultrafast".into()),
+                audio_bitrate: None,
+                audio_sample_rate: None,
+            };
+            let mut enc = VideoStreamEncoder::open(&spec, w, h, 30.0, 2, false, false, false).unwrap();
+            let direct_fmt = enc
+                .direct_yuv_format(w, h)
+                .expect("1:1 non-alpha H.264 encoder must accept direct packed YUV");
+            let mut yuv_buf = vec![0u8; packed_yuv_buffer_size(w, h)];
+
+            // Frame 0..5: strong vivid orange-red (220, 90, 40); Frame 5..10: vivid sky-blue (40, 170, 230)
+            let orange = solid_rgba(w, h, 220, 90, 40, 255);
+            let blue = solid_rgba(w, h, 40, 170, 230, 255);
+            for f in 0..10 {
+                let src = if f < 5 { &orange } else { &blue };
+                convert_rgba_to_packed_yuv(src, w, h, direct_fmt, &mut yuv_buf).unwrap();
+                enc.encode_prebuilt_yuv(f, &yuv_buf).unwrap();
+            }
+            let info = enc.finish(None).unwrap();
+            assert!(info.bytes > 1000, "{tag} encoded bytes too small");
+
+            // Decode with hardware acceleration enabled (Auto) AND with software decode forced
+            let asset = vec![VideoAsset {
+                id: "clip".into(),
+                path: out_mp4.to_string_lossy().into(),
+            }];
+            let mut hw_pool = VideoDecoderPool::new(&asset);
+            let mut sw_pool = VideoDecoderPool::new_with_hw(&asset, false);
+
+            let hw_f0 = hw_pool.fetch_frame("clip", 0.0, VideoOverflow::Hold).unwrap().unwrap();
+            let hw_f7 = hw_pool.fetch_frame("clip", 7.0 / 30.0, VideoOverflow::Hold).unwrap().unwrap();
+            let sw_f0 = sw_pool.fetch_frame("clip", 0.0, VideoOverflow::Hold).unwrap().unwrap();
+            let sw_f7 = sw_pool.fetch_frame("clip", 7.0 / 30.0, VideoOverflow::Hold).unwrap().unwrap();
+
+            // Software pool must report no hardware decoder
+            assert_eq!(sw_pool.active_hw_decoder("clip"), None);
+
+            // On hosts with usable VideoToolbox (macOS) or CUDA (Linux GPU), hardware decode must activate!
+            let caps = probe_media_capabilities();
+            if caps.available_hardware_decoders.iter().any(|d| d == "videotoolbox") {
+                assert_eq!(
+                    hw_pool.active_hw_decoder("clip"),
+                    Some("videotoolbox"),
+                    "macOS VideoToolbox hardware decode must activate for H.264"
+                );
+            } else if cfg!(target_os = "linux")
+                && caps.available_hardware_decoders.iter().any(|d| d == "cuda")
+            {
+                assert_eq!(
+                    hw_pool.active_hw_decoder("clip"),
+                    Some("cuda"),
+                    "Linux CUDA NVDEC hardware decode must activate for H.264"
+                );
+            }
+
+            // Check center pixel color fidelity against expected RGB (catches swapped U/V or broken Y plane!)
+            let center = ((h as usize / 2) * (w as usize) + (w as usize / 2)) * 4;
+            for (label, f0, f7) in [("hw", &hw_f0, &hw_f7), ("sw", &sw_f0, &sw_f7)] {
+                let (r0, g0, b0, a0) = (f0.rgba[center], f0.rgba[center + 1], f0.rgba[center + 2], f0.rgba[center + 3]);
+                let (r7, g7, b7, a7) = (f7.rgba[center], f7.rgba[center + 1], f7.rgba[center + 2], f7.rgba[center + 3]);
+                assert!(
+                    r0 > 180 && g0 > 55 && g0 < 130 && b0 < 85 && a0 == 255,
+                    "{tag}/{label} f0 orange mismatch: rgba=({r0},{g0},{b0},{a0})"
+                );
+                assert!(
+                    r7 < 85 && g7 > 130 && g7 < 210 && b7 > 190 && a7 == 255,
+                    "{tag}/{label} f7 blue mismatch: rgba=({r7},{g7},{b7},{a7})"
+                );
+            }
+
+            // Hardware and software decoded frames must agree closely on RGB channels
+            for ch in 0..3 {
+                let d0 = hw_f0.rgba[center + ch].abs_diff(sw_f0.rgba[center + ch]);
+                let d7 = hw_f7.rgba[center + ch].abs_diff(sw_f7.rgba[center + ch]);
+                assert!(d0 <= 12 && d7 <= 12, "{tag} hw vs sw drift ch={ch}: d0={d0} d7={d7}");
+            }
+        }
+    }
+}
