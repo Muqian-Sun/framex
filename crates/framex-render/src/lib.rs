@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod backend;
 pub mod draw;
+mod egl_headless;
 
 pub use assets::{AssetPool, DecodedVideoFrame, RenderError, SharedLayerCache, SharedRgbaImage};
 pub use backend::{probe_gpu, ActiveBackend, GpuProbeInfo, RenderSession};

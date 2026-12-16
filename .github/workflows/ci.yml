@@ -46,7 +46,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config clang libclang-dev libvulkan1 libfreetype-dev libfontconfig1-dev fonts-noto-cjk
+          sudo apt-get install -y pkg-config clang libclang-dev libvulkan1 libfreetype-dev libfontconfig1-dev libegl-dev libgl-dev libgles-dev libwayland-dev fonts-noto-cjk
           curl -sL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
           sudo mkdir -p /opt/ffmpeg8
           sudo tar -xJf /tmp/ff8.tar.xz --strip-components=1 -C /opt/ffmpeg8
@@ -54,7 +54,7 @@ jobs:
           echo "/opt/ffmpeg8/bin" >> $GITHUB_PATH
           echo "PKG_CONFIG_PATH=/opt/ffmpeg8/lib/pkgconfig" >> $GITHUB_ENV
           echo "LD_LIBRARY_PATH=/opt/ffmpeg8/lib" >> $GITHUB_ENV
-          echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,/opt/ffmpeg8/lib" >> $GITHUB_ENV
+          echo "RUSTFLAGS=-C link-arg=-Wl,--as-needed -C link-arg=-Wl,-rpath,/opt/ffmpeg8/lib" >> $GITHUB_ENV
 
       - name: Install FFmpeg 8.1 shared dev (Windows MSVC)
         if: runner.os == 'Windows'
@@ -82,6 +82,10 @@ jobs:
         run: |
           cargo test --workspace -- --nocapture
           cargo build --release -p framex-runtime
+
+      - name: Inspect Linux runtime shared library dependencies
+        if: runner.os == 'Linux'
+        run: ldd target/release/framex-runtime
 
       - name: Setup Node.js & test TypeScript SDK
         uses: actions/setup-node@v4

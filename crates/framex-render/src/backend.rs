@@ -14,6 +14,7 @@ pub enum ActiveBackend {
     Cpu,
     Metal,
     Vulkan,
+    Egl,
 }
 
 impl ActiveBackend {
@@ -22,6 +23,7 @@ impl ActiveBackend {
             ActiveBackend::Cpu => "cpu",
             ActiveBackend::Metal => "metal",
             ActiveBackend::Vulkan => "vulkan",
+            ActiveBackend::Egl => "egl",
         }
     }
 }
@@ -58,7 +60,20 @@ pub fn probe_gpu() -> GpuProbeInfo {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        probe_vulkan_headless()
+        let vk = probe_vulkan_headless();
+        if vk.available {
+            return vk;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((name, detail)) = crate::egl_headless::probe_egl_headless() {
+            return GpuProbeInfo {
+                available: true,
+                backend: ActiveBackend::Egl,
+                device_name: Some(name),
+                detail,
+            };
+        }
+        vk
     }
 }
 
@@ -325,6 +340,8 @@ pub struct RenderSession {
     metal_ctx: Option<MetalGpuContext>,
     #[cfg(not(target_os = "macos"))]
     vulkan_ctx: Option<VulkanGpuContext>,
+    #[cfg(target_os = "linux")]
+    egl_ctx: Option<crate::egl_headless::EglGpuContext>,
     readback_buf: Vec<u8>,
 }
 
@@ -372,7 +389,7 @@ impl RenderSession {
 
         #[cfg(not(target_os = "macos"))]
         if preference != BackendPreference::Cpu {
-            match VulkanGpuContext::new() {
+            let vk_err = match VulkanGpuContext::new() {
                 Ok(mut vctx) => match vctx.create_surface(pw, ph) {
                     Ok(surface) => {
                         return Ok(Self {
@@ -385,17 +402,61 @@ impl RenderSession {
                             state,
                             surface,
                             vulkan_ctx: Some(vctx),
+                            #[cfg(target_os = "linux")]
+                            egl_ctx: None,
                             readback_buf: vec![0u8; (pw as usize) * (ph as usize) * 4],
                         });
                     }
-                    Err(e) => {
-                        return Self::new_cpu(pw, ph, scale as f32, assets, state, Some(format!("Vulkan surface init failed: {e}")));
-                    }
+                    Err(e) => format!("Vulkan surface init failed: {e}"),
                 },
-                Err(e) => {
-                    return Self::new_cpu(pw, ph, scale as f32, assets, state, Some(format!("Vulkan init failed: {e}")));
+                Err(e) => format!("Vulkan init failed: {e}"),
+            };
+
+            #[cfg(target_os = "linux")]
+            {
+                match crate::egl_headless::EglGpuContext::new() {
+                    Ok(mut ectx) => match ectx.create_surface(pw, ph) {
+                        Ok(surface) => {
+                            return Ok(Self {
+                                width: pw,
+                                height: ph,
+                                scale: scale as f32,
+                                backend: ActiveBackend::Egl,
+                                fallback_reason: None,
+                                assets,
+                                state,
+                                surface,
+                                vulkan_ctx: None,
+                                egl_ctx: Some(ectx),
+                                readback_buf: vec![0u8; (pw as usize) * (ph as usize) * 4],
+                            });
+                        }
+                        Err(e) => {
+                            return Self::new_cpu(
+                                pw,
+                                ph,
+                                scale as f32,
+                                assets,
+                                state,
+                                Some(format!("{vk_err}; EGL surface init failed: {e}")),
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        return Self::new_cpu(
+                            pw,
+                            ph,
+                            scale as f32,
+                            assets,
+                            state,
+                            Some(format!("{vk_err}; EGL init failed: {e}")),
+                        );
+                    }
                 }
             }
+
+            #[cfg(not(target_os = "linux"))]
+            return Self::new_cpu(pw, ph, scale as f32, assets, state, Some(vk_err));
         }
 
         Self::new_cpu(pw, ph, scale as f32, assets, state, None)
@@ -430,6 +491,8 @@ impl RenderSession {
             metal_ctx: None,
             #[cfg(not(target_os = "macos"))]
             vulkan_ctx: None,
+            #[cfg(target_os = "linux")]
+            egl_ctx: None,
             readback_buf: Vec::new(),
         })
     }
@@ -481,6 +544,10 @@ impl RenderSession {
         #[cfg(not(target_os = "macos"))]
         if let Some(vctx) = &mut self.vulkan_ctx {
             let _ = vctx.direct_context.flush_and_submit();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ectx) = &mut self.egl_ctx {
+            let _ = ectx.direct_context.flush_and_submit();
         }
 
         // Fast zero-copy path on CPU raster surface when premultiplied RGBA8888 is acceptable
