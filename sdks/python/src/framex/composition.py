@@ -173,36 +173,214 @@ def _to_anim_str(val: StringOrAnim | None, duration: int) -> dict[str, Any]:
     return val
 
 
-def _to_paint_fill(fill: Any) -> dict[str, Any] | None:
+def _to_anim_point(pt: Any, duration: int) -> dict[str, Any]:
+    if isinstance(pt, dict):
+        return {
+            "x": _to_anim_num(pt.get("x", 0.0), 0.0, duration),
+            "y": _to_anim_num(pt.get("y", 0.0), 0.0, duration),
+        }
+    return {
+        "x": _to_anim_num(pt[0], 0.0, duration),
+        "y": _to_anim_num(pt[1], 0.0, duration),
+    }
+
+
+def _to_corner_pin(cp: dict[str, Any] | None, duration: int) -> dict[str, Any] | None:
+    if cp is None:
+        return None
+    src = cp.get("src")
+    norm_src = None
+    if src is not None:
+        norm_src = [
+            {"x": float(p["x"]), "y": float(p["y"])} if isinstance(p, dict) else {"x": float(p[0]), "y": float(p[1])}
+            for p in src
+        ]
+    dst = [_to_anim_point(p, duration) for p in cp["dst"]]
+    return {"src": norm_src, "dst": dst}
+
+
+def _to_shader_uniform(val: Any, duration: int) -> dict[str, Any]:
+    if isinstance(val, (list, tuple)):
+        if len(val) == 2:
+            return {"type": "vec2", "x": _to_anim_num(val[0], 0.0, duration), "y": _to_anim_num(val[1], 0.0, duration)}
+        if len(val) == 3:
+            return {
+                "type": "vec3",
+                "x": _to_anim_num(val[0], 0.0, duration),
+                "y": _to_anim_num(val[1], 0.0, duration),
+                "z": _to_anim_num(val[2], 0.0, duration),
+            }
+        return {
+            "type": "vec4",
+            "x": _to_anim_num(val[0], 0.0, duration),
+            "y": _to_anim_num(val[1], 0.0, duration),
+            "z": _to_anim_num(val[2], 0.0, duration),
+            "w": _to_anim_num(val[3], 0.0, duration),
+        }
+    if isinstance(val, dict):
+        if "type" in val:
+            return val
+        if "color" in val:
+            return {"type": "color", "value": _to_anim_color(val["color"], {"r": 255, "g": 255, "b": 255, "a": 255})}
+        if "int" in val:
+            return {"type": "int", "value": int(val["int"])}
+    return {"type": "float", "value": _to_anim_num(val, 0.0, duration)}
+
+
+def _to_sksl_shader(spec: dict[str, Any] | None, duration: int) -> dict[str, Any] | None:
+    if spec is None:
+        return None
+    raw_uniforms = spec.get("uniforms") or {}
+    uniforms = {k: _to_shader_uniform(v, duration) for k, v in raw_uniforms.items()}
+    return {
+        "sksl": str(spec["sksl"]),
+        "child_name": str(spec.get("child_name", "image")),
+        "sample_radius": float(spec.get("sample_radius", 0.0)),
+        "uniforms": uniforms,
+        "image_uniforms": dict(spec.get("image_uniforms") or {}),
+    }
+
+
+def _to_color_adjust(ca: dict[str, Any] | None, duration: int) -> dict[str, Any] | None:
+    if ca is None:
+        return None
+    mat = ca.get("matrix")
+    return {
+        "brightness": _to_anim_num(ca.get("brightness", 0.0), 0.0, duration),
+        "contrast": _to_anim_num(ca.get("contrast", 1.0), 1.0, duration),
+        "saturation": _to_anim_num(ca.get("saturation", 1.0), 1.0, duration),
+        "hue_rotate_deg": _to_anim_num(ca.get("hue_rotate", ca.get("hue_rotate_deg", 0.0)), 0.0, duration),
+        "exposure": _to_anim_num(ca.get("exposure", 0.0), 0.0, duration),
+        "matrix": [float(x) for x in mat] if mat is not None else None,
+    }
+
+
+def _to_outline(ol: dict[str, Any] | None, duration: int) -> dict[str, Any] | None:
+    if ol is None:
+        return None
+    return {
+        "width": _to_anim_num(ol["width"], 0.0, duration),
+        "color": _to_anim_color(ol["color"], {"r": 255, "g": 255, "b": 255, "a": 255}),
+        "blur": _to_anim_num(ol.get("blur", 0.0), 0.0, duration),
+    }
+
+
+def _to_clip(clip: dict[str, Any] | None, duration: int) -> dict[str, Any] | None:
+    if clip is None:
+        return None
+    kind = clip["kind"]
+    invert = bool(clip.get("invert", False))
+    if kind == "rect":
+        return {
+            "kind": "rect",
+            "x": _to_anim_num(clip.get("x", 0.0), 0.0, duration),
+            "y": _to_anim_num(clip.get("y", 0.0), 0.0, duration),
+            "width": _to_anim_num(clip["width"], 0.0, duration),
+            "height": _to_anim_num(clip["height"], 0.0, duration),
+            "radius": _to_anim_num(clip.get("radius", 0.0), 0.0, duration),
+            "invert": invert,
+        }
+    if kind == "circle":
+        return {
+            "kind": "circle",
+            "cx": _to_anim_num(clip.get("cx", 0.0), 0.0, duration),
+            "cy": _to_anim_num(clip.get("cy", 0.0), 0.0, duration),
+            "radius": _to_anim_num(clip["radius"], 0.0, duration),
+            "invert": invert,
+        }
+    return {
+        "kind": "svg_path",
+        "d": _to_anim_str(clip["d"], duration),
+        "invert": invert,
+    }
+
+
+def _to_source_rect(src: dict[str, Any] | None, duration: int) -> dict[str, Any] | None:
+    if src is None:
+        return None
+    return {
+        "x": _to_anim_num(src.get("x", 0.0), 0.0, duration),
+        "y": _to_anim_num(src.get("y", 0.0), 0.0, duration),
+        "width": _to_anim_num(src["width"], 0.0, duration),
+        "height": _to_anim_num(src["height"], 0.0, duration),
+    }
+
+
+def _to_sprite_sheet(ss: dict[str, Any] | None, duration: int) -> dict[str, Any] | None:
+    if ss is None:
+        return None
+    return {
+        "cols": int(ss["cols"]),
+        "rows": int(ss["rows"]),
+        "cell_index": _to_anim_num(ss.get("cell_index", 0.0), 0.0, duration),
+    }
+
+
+def _to_paint_fill(fill: Any, duration: int) -> dict[str, Any] | None:
     if fill is None:
         return None
     if isinstance(fill, dict) and "linear" in fill:
         g = fill["linear"]
         return {
             "kind": "linear_gradient",
-            "x0": float(g["x0"]),
-            "y0": float(g["y0"]),
-            "x1": float(g["x1"]),
-            "y1": float(g["y1"]),
-            "stops": [{"offset": float(o), "color": parse_color(c)} for o, c in g["stops"]],
+            "x0": _to_anim_num(g["x0"], 0.0, duration),
+            "y0": _to_anim_num(g["y0"], 0.0, duration),
+            "x1": _to_anim_num(g["x1"], 0.0, duration),
+            "y1": _to_anim_num(g["y1"], 0.0, duration),
+            "stops": [
+                {
+                    "offset": _to_anim_num(o, 0.0, duration),
+                    "color": _to_anim_color(c, {"r": 255, "g": 255, "b": 255, "a": 255}),
+                }
+                for o, c in g["stops"]
+            ],
         }
     if isinstance(fill, dict) and "radial" in fill:
         g = fill["radial"]
         return {
             "kind": "radial_gradient",
-            "cx": float(g["cx"]),
-            "cy": float(g["cy"]),
-            "radius": float(g["radius"]),
-            "stops": [{"offset": float(o), "color": parse_color(c)} for o, c in g["stops"]],
+            "cx": _to_anim_num(g["cx"], 0.0, duration),
+            "cy": _to_anim_num(g["cy"], 0.0, duration),
+            "radius": _to_anim_num(g["radius"], 0.0, duration),
+            "stops": [
+                {
+                    "offset": _to_anim_num(o, 0.0, duration),
+                    "color": _to_anim_color(c, {"r": 255, "g": 255, "b": 255, "a": 255}),
+                }
+                for o, c in g["stops"]
+            ],
         }
     if isinstance(fill, dict) and "sweep" in fill:
         g = fill["sweep"]
         return {
             "kind": "sweep_gradient",
-            "cx": float(g["cx"]),
-            "cy": float(g["cy"]),
-            "stops": [{"offset": float(o), "color": parse_color(c)} for o, c in g["stops"]],
+            "cx": _to_anim_num(g["cx"], 0.0, duration),
+            "cy": _to_anim_num(g["cy"], 0.0, duration),
+            "stops": [
+                {
+                    "offset": _to_anim_num(o, 0.0, duration),
+                    "color": _to_anim_color(c, {"r": 255, "g": 255, "b": 255, "a": 255}),
+                }
+                for o, c in g["stops"]
+            ],
         }
+    if isinstance(fill, dict) and "image" in fill:
+        im = fill["image"]
+        return {
+            "kind": "image_pattern",
+            "asset_id": str(im["asset_id"]),
+            "tile_x": str(im.get("tile_x", "repeat")),
+            "tile_y": str(im.get("tile_y", "repeat")),
+            "scale_x": _to_anim_num(im.get("scale_x", 1.0), 1.0, duration),
+            "scale_y": _to_anim_num(im.get("scale_y", 1.0), 1.0, duration),
+            "offset_x": _to_anim_num(im.get("offset_x", 0.0), 0.0, duration),
+            "offset_y": _to_anim_num(im.get("offset_y", 0.0), 0.0, duration),
+            "rotation_deg": _to_anim_num(im.get("rotation", 0.0), 0.0, duration),
+        }
+    if isinstance(fill, dict) and "sksl" in fill:
+        spec = _to_sksl_shader(fill["sksl"], duration)
+        assert spec is not None
+        return {"kind": "sksl", **spec}
     return {"kind": "solid", "color": _to_anim_color(fill, {"r": 255, "g": 255, "b": 255, "a": 255})}
 
 
@@ -215,17 +393,18 @@ def _to_stroke(stroke: dict[str, Any] | None, duration: int) -> dict[str, Any] |
         "cap": stroke.get("cap", "round"),
         "join": stroke.get("join", "round"),
         "dash": [float(d) for d in stroke.get("dash", [])],
+        "dash_offset": _to_anim_num(stroke.get("dash_offset", 0.0), 0.0, duration),
     }
 
 
-def _to_shadow(shadow: dict[str, Any] | None) -> dict[str, Any] | None:
+def _to_shadow(shadow: dict[str, Any] | None, duration: int) -> dict[str, Any] | None:
     if shadow is None:
         return None
     return {
-        "offset_x": float(shadow.get("offset_x", 0.0)),
-        "offset_y": float(shadow.get("offset_y", 0.0)),
-        "blur": float(shadow["blur"]),
-        "color": parse_color(shadow["color"]),
+        "offset_x": _to_anim_num(shadow.get("offset_x", 0.0), 0.0, duration),
+        "offset_y": _to_anim_num(shadow.get("offset_y", 0.0), 0.0, duration),
+        "blur": _to_anim_num(shadow.get("blur", 0.0), 0.0, duration),
+        "color": _to_anim_color(shadow["color"], {"r": 0, "g": 0, "b": 0, "a": 255}),
     }
 
 
@@ -242,29 +421,59 @@ class SequenceBuilder:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         return None
 
+    def _build_matte(self, matte: dict[str, Any] | None) -> dict[str, Any] | None:
+        if matte is None:
+            return None
+        mode = str(matte.get("mode", "alpha"))
+        if "layer" in matte:
+            return {"mode": mode, "layer": matte["layer"]}
+        build_fn = matte["build"]
+        matte_layers: list[dict[str, Any]] = []
+        build_fn(SequenceBuilder(matte_layers, self._from, self._duration, self._next_id))
+        if len(matte_layers) == 1:
+            layer = matte_layers[0]
+        else:
+            layer = self._common()
+            layer["kind"] = {"type": "group", "children": matte_layers}
+        return {"mode": mode, "layer": layer}
+
     def _common(
         self,
         *,
         id: str | None = None,
         x: NumberOrAnim = 0.0,
         y: NumberOrAnim = 0.0,
+        z: NumberOrAnim = 0.0,
         scale_x: NumberOrAnim = 1.0,
         scale_y: NumberOrAnim = 1.0,
+        skew_x: NumberOrAnim = 0.0,
+        skew_y: NumberOrAnim = 0.0,
         rotation: NumberOrAnim = 0.0,
+        rotate_x: NumberOrAnim = 0.0,
+        rotate_y: NumberOrAnim = 0.0,
+        perspective: NumberOrAnim = 0.0,
         anchor_x: NumberOrAnim = 0.0,
         anchor_y: NumberOrAnim = 0.0,
         opacity: NumberOrAnim = 1.0,
+        corner_pin: dict[str, Any] | None = None,
         blend_mode: str = "src_over",
         blur: NumberOrAnim | None = None,
         shadow: dict[str, Any] | None = None,
+        color_adjust: dict[str, Any] | None = None,
+        outline: dict[str, Any] | None = None,
+        shader: dict[str, Any] | None = None,
         clip: dict[str, Any] | None = None,
+        matte: dict[str, Any] | None = None,
         cache_key: str | None = None,
     ) -> dict[str, Any]:
         flt = None
-        if blur is not None or shadow is not None:
+        if any(v is not None for v in (blur, shadow, color_adjust, outline, shader)):
             flt = {
                 "blur_sigma": _to_anim_num(blur, 0.0, self._duration),
-                "shadow": _to_shadow(shadow),
+                "shadow": _to_shadow(shadow, self._duration),
+                "color_adjust": _to_color_adjust(color_adjust, self._duration),
+                "outline": _to_outline(outline, self._duration),
+                "shader": _to_sksl_shader(shader, self._duration),
             }
         return {
             "id": id or self._next_id(),
@@ -275,16 +484,24 @@ class SequenceBuilder:
             "transform": {
                 "x": _to_anim_num(x, 0.0, self._duration),
                 "y": _to_anim_num(y, 0.0, self._duration),
+                "z": _to_anim_num(z, 0.0, self._duration),
                 "scale_x": _to_anim_num(scale_x, 1.0, self._duration),
                 "scale_y": _to_anim_num(scale_y, 1.0, self._duration),
+                "skew_x_deg": _to_anim_num(skew_x, 0.0, self._duration),
+                "skew_y_deg": _to_anim_num(skew_y, 0.0, self._duration),
                 "rotation_deg": _to_anim_num(rotation, 0.0, self._duration),
+                "rotate_x_deg": _to_anim_num(rotate_x, 0.0, self._duration),
+                "rotate_y_deg": _to_anim_num(rotate_y, 0.0, self._duration),
+                "perspective": _to_anim_num(perspective, 0.0, self._duration),
                 "anchor_x": _to_anim_num(anchor_x, 0.0, self._duration),
                 "anchor_y": _to_anim_num(anchor_y, 0.0, self._duration),
                 "opacity": _to_anim_num(opacity, 1.0, self._duration),
+                "corner_pin": _to_corner_pin(corner_pin, self._duration),
             },
             "blend_mode": blend_mode,
             "filter": flt,
-            "clip": clip,
+            "clip": _to_clip(clip, self._duration),
+            "matte": self._build_matte(matte),
         }
 
     def rect(
@@ -303,7 +520,7 @@ class SequenceBuilder:
             "width": _to_anim_num(width, 0.0, self._duration),
             "height": _to_anim_num(height, 0.0, self._duration),
             "radius": _to_anim_num(radius, 0.0, self._duration),
-            "fill": _to_paint_fill(fill),
+            "fill": _to_paint_fill(fill, self._duration),
             "stroke": _to_stroke(stroke, self._duration),
         }
         self._layers.append(node)
@@ -321,7 +538,7 @@ class SequenceBuilder:
         node["kind"] = {
             "type": "circle",
             "radius": _to_anim_num(radius, 0.0, self._duration),
-            "fill": _to_paint_fill(fill),
+            "fill": _to_paint_fill(fill, self._duration),
             "stroke": _to_stroke(stroke, self._duration),
         }
         self._layers.append(node)
@@ -330,24 +547,25 @@ class SequenceBuilder:
     def polygon(
         self,
         *,
-        points: Sequence[dict[str, float] | tuple[float, float] | Sequence[float]],
+        points: Sequence[Any],
         closed: bool = False,
+        trim_start: NumberOrAnim = 0.0,
+        trim_end: NumberOrAnim = 1.0,
+        trim_offset: NumberOrAnim = 0.0,
         fill: Any = None,
         stroke: dict[str, Any] | None = None,
         **common: Any,
     ) -> SequenceBuilder:
-        norm_pts = []
-        for pt in points:
-            if isinstance(pt, dict):
-                norm_pts.append({"x": float(pt["x"]), "y": float(pt["y"])})
-            else:
-                norm_pts.append({"x": float(pt[0]), "y": float(pt[1])})
+        norm_pts = [_to_anim_point(pt, self._duration) for pt in points]
         node = self._common(**common)
         node["kind"] = {
             "type": "polygon",
             "points": norm_pts,
             "closed": bool(closed),
-            "fill": _to_paint_fill(fill),
+            "trim_start": _to_anim_num(trim_start, 0.0, self._duration),
+            "trim_end": _to_anim_num(trim_end, 1.0, self._duration),
+            "trim_offset": _to_anim_num(trim_offset, 0.0, self._duration),
+            "fill": _to_paint_fill(fill, self._duration),
             "stroke": _to_stroke(stroke, self._duration),
         }
         self._layers.append(node)
@@ -356,7 +574,10 @@ class SequenceBuilder:
     def path(
         self,
         *,
-        d: str,
+        d: StringOrAnim,
+        trim_start: NumberOrAnim = 0.0,
+        trim_end: NumberOrAnim = 1.0,
+        trim_offset: NumberOrAnim = 0.0,
         fill: Any = None,
         stroke: dict[str, Any] | None = None,
         **common: Any,
@@ -364,8 +585,11 @@ class SequenceBuilder:
         node = self._common(**common)
         node["kind"] = {
             "type": "path",
-            "d": d,
-            "fill": _to_paint_fill(fill),
+            "d": _to_anim_str(d, self._duration),
+            "trim_start": _to_anim_num(trim_start, 0.0, self._duration),
+            "trim_end": _to_anim_num(trim_end, 1.0, self._duration),
+            "trim_offset": _to_anim_num(trim_offset, 0.0, self._duration),
+            "fill": _to_paint_fill(fill, self._duration),
             "stroke": _to_stroke(stroke, self._duration),
         }
         self._layers.append(node)
@@ -415,7 +639,7 @@ class SequenceBuilder:
             "align": align,
             "letter_spacing": float(letter_spacing),
             "stroke": _to_stroke(stroke, self._duration),
-            "shadow": _to_shadow(text_shadow),
+            "shadow": _to_shadow(text_shadow, self._duration),
             "max_lines": max_lines,
         }
         self._layers.append(node)
@@ -429,6 +653,8 @@ class SequenceBuilder:
         height: NumberOrAnim,
         fit: str = "contain",
         radius: NumberOrAnim = 0.0,
+        src_rect: dict[str, Any] | None = None,
+        sprite_sheet: dict[str, Any] | None = None,
         **common: Any,
     ) -> SequenceBuilder:
         node = self._common(**common)
@@ -439,6 +665,38 @@ class SequenceBuilder:
             "height": _to_anim_num(height, 0.0, self._duration),
             "fit": fit,
             "radius": _to_anim_num(radius, 0.0, self._duration),
+            "src_rect": _to_source_rect(src_rect, self._duration),
+            "sprite_sheet": _to_sprite_sheet(sprite_sheet, self._duration),
+        }
+        self._layers.append(node)
+        return self
+
+    def image_sequence(
+        self,
+        *,
+        asset_id: str,
+        width: NumberOrAnim,
+        height: NumberOrAnim,
+        fit: str = "contain",
+        radius: NumberOrAnim = 0.0,
+        fps: float | None = None,
+        frame_index: NumberOrAnim | None = None,
+        overflow: str = "hold",
+        src_rect: dict[str, Any] | None = None,
+        **common: Any,
+    ) -> SequenceBuilder:
+        node = self._common(**common)
+        node["kind"] = {
+            "type": "image_sequence",
+            "asset_id": asset_id,
+            "width": _to_anim_num(width, 0.0, self._duration),
+            "height": _to_anim_num(height, 0.0, self._duration),
+            "fit": fit,
+            "radius": _to_anim_num(radius, 0.0, self._duration),
+            "fps": float(fps) if fps is not None else None,
+            "frame_index": _to_anim_num(frame_index, 0.0, self._duration) if frame_index is not None else None,
+            "overflow": overflow,
+            "src_rect": _to_source_rect(src_rect, self._duration),
         }
         self._layers.append(node)
         return self
@@ -517,6 +775,7 @@ class Composition:
             "background": parse_color(background) if background is not None else None,
             "fonts": [],
             "images": [],
+            "image_sequences": [],
             "videos": [],
             "audio_tracks": [],
             "frame_keys": None,
@@ -533,6 +792,33 @@ class Composition:
 
     def image(self, asset_id: str, file_path: str | Path) -> Composition:
         self._doc["images"].append({"id": asset_id, "path": str(Path(file_path).resolve())})
+        return self
+
+    def image_sequence(
+        self,
+        asset_id: str,
+        paths: Sequence[str | Path] | None = None,
+        *,
+        path_template: str | Path | None = None,
+        start_number: int = 0,
+        count: int = 0,
+    ) -> Composition:
+        if paths is not None:
+            self._doc["image_sequences"].append(
+                {"id": asset_id, "paths": [str(Path(p).resolve()) for p in paths]}
+            )
+        elif path_template is not None:
+            self._doc["image_sequences"].append(
+                {
+                    "id": asset_id,
+                    "paths": [],
+                    "path_template": str(Path(path_template).resolve()),
+                    "start_number": int(start_number),
+                    "count": int(count),
+                }
+            )
+        else:
+            raise ValueError("image_sequence requires either `paths` or `path_template` + `count`")
         return self
 
     def video(self, asset_id: str, file_path: str | Path) -> Composition:

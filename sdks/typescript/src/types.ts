@@ -63,19 +63,47 @@ export type AnimatedString =
 
 export type StringOrAnim = string | AnimatedString | ((localFrame: number) => string);
 
+export interface AnimatedPoint2 {
+  x: AnimatedNumber;
+  y: AnimatedNumber;
+}
+
+export interface CornerPinSpec {
+  src?: [Point2, Point2, Point2, Point2] | null;
+  dst: [AnimatedPoint2, AnimatedPoint2, AnimatedPoint2, AnimatedPoint2];
+}
+
 export interface TransformSpec {
   x: AnimatedNumber;
   y: AnimatedNumber;
+  z?: AnimatedNumber;
   scale_x: AnimatedNumber;
   scale_y: AnimatedNumber;
+  skew_x_deg?: AnimatedNumber;
+  skew_y_deg?: AnimatedNumber;
   rotation_deg: AnimatedNumber;
+  rotate_x_deg?: AnimatedNumber;
+  rotate_y_deg?: AnimatedNumber;
+  perspective?: AnimatedNumber;
   anchor_x: AnimatedNumber;
   anchor_y: AnimatedNumber;
   opacity: AnimatedNumber;
+  corner_pin?: CornerPinSpec | null;
 }
 
 export type BlendMode =
   | 'src_over'
+  | 'clear'
+  | 'src'
+  | 'dst'
+  | 'dst_over'
+  | 'src_in'
+  | 'dst_in'
+  | 'src_out'
+  | 'dst_out'
+  | 'src_a_top'
+  | 'dst_a_top'
+  | 'xor'
   | 'multiply'
   | 'screen'
   | 'overlay'
@@ -90,32 +118,114 @@ export type BlendMode =
   | 'plus';
 
 export interface DropShadowSpec {
-  offset_x: number;
-  offset_y: number;
-  blur: number;
-  color: ColorRgba;
+  offset_x: AnimatedNumber;
+  offset_y: AnimatedNumber;
+  blur: AnimatedNumber;
+  color: AnimatedColor;
+}
+
+export interface ColorAdjustSpec {
+  brightness?: AnimatedNumber;
+  contrast?: AnimatedNumber;
+  saturation?: AnimatedNumber;
+  hue_rotate_deg?: AnimatedNumber;
+  exposure?: AnimatedNumber;
+  matrix?: number[] | null;
+}
+
+export interface OutlineFilterSpec {
+  width: AnimatedNumber;
+  color: AnimatedColor;
+  blur?: AnimatedNumber;
+}
+
+export type ShaderUniformValue =
+  | { type: 'float'; value: AnimatedNumber }
+  | { type: 'vec2'; x: AnimatedNumber; y: AnimatedNumber }
+  | { type: 'vec3'; x: AnimatedNumber; y: AnimatedNumber; z: AnimatedNumber }
+  | { type: 'vec4'; x: AnimatedNumber; y: AnimatedNumber; z: AnimatedNumber; w: AnimatedNumber }
+  | { type: 'color'; value: AnimatedColor }
+  | { type: 'int'; value: number };
+
+export interface SkslShaderSpec {
+  sksl: string;
+  child_name?: string;
+  sample_radius?: number;
+  uniforms?: Record<string, ShaderUniformValue>;
+  image_uniforms?: Record<string, string>;
 }
 
 export interface LayerFilter {
   blur_sigma: AnimatedNumber;
   shadow?: DropShadowSpec | null;
+  color_adjust?: ColorAdjustSpec | null;
+  outline?: OutlineFilterSpec | null;
+  shader?: SkslShaderSpec | null;
 }
 
 export type ClipSpec =
-  | { kind: 'rect'; x: number; y: number; width: number; height: number; radius?: number }
-  | { kind: 'circle'; cx: number; cy: number; radius: number }
-  | { kind: 'svg_path'; d: string };
+  | {
+      kind: 'rect';
+      x: AnimatedNumber;
+      y: AnimatedNumber;
+      width: AnimatedNumber;
+      height: AnimatedNumber;
+      radius?: AnimatedNumber;
+      invert?: boolean;
+    }
+  | {
+      kind: 'circle';
+      cx: AnimatedNumber;
+      cy: AnimatedNumber;
+      radius: AnimatedNumber;
+      invert?: boolean;
+    }
+  | { kind: 'svg_path'; d: AnimatedString; invert?: boolean };
+
+export type MatteMode = 'alpha' | 'alpha_inverted' | 'luma' | 'luma_inverted';
+
+export interface MatteSpec {
+  mode: MatteMode;
+  layer: LayerNode;
+}
+
+export type ImageTileMode = 'repeat' | 'clamp' | 'mirror' | 'decal';
 
 export interface GradientStop {
-  offset: number;
-  color: ColorRgba;
+  offset: AnimatedNumber;
+  color: AnimatedColor;
 }
 
 export type PaintFill =
   | { kind: 'solid'; color: AnimatedColor }
-  | { kind: 'linear_gradient'; x0: number; y0: number; x1: number; y1: number; stops: GradientStop[] }
-  | { kind: 'radial_gradient'; cx: number; cy: number; radius: number; stops: GradientStop[] }
-  | { kind: 'sweep_gradient'; cx: number; cy: number; stops: GradientStop[] };
+  | {
+      kind: 'linear_gradient';
+      x0: AnimatedNumber;
+      y0: AnimatedNumber;
+      x1: AnimatedNumber;
+      y1: AnimatedNumber;
+      stops: GradientStop[];
+    }
+  | {
+      kind: 'radial_gradient';
+      cx: AnimatedNumber;
+      cy: AnimatedNumber;
+      radius: AnimatedNumber;
+      stops: GradientStop[];
+    }
+  | { kind: 'sweep_gradient'; cx: AnimatedNumber; cy: AnimatedNumber; stops: GradientStop[] }
+  | {
+      kind: 'image_pattern';
+      asset_id: string;
+      tile_x?: ImageTileMode;
+      tile_y?: ImageTileMode;
+      scale_x?: AnimatedNumber;
+      scale_y?: AnimatedNumber;
+      offset_x?: AnimatedNumber;
+      offset_y?: AnimatedNumber;
+      rotation_deg?: AnimatedNumber;
+    }
+  | ({ kind: 'sksl' } & SkslShaderSpec);
 
 export type StrokeCap = 'butt' | 'round' | 'square';
 export type StrokeJoin = 'miter' | 'round' | 'bevel';
@@ -126,6 +236,7 @@ export interface StrokeSpec {
   cap?: StrokeCap;
   join?: StrokeJoin;
   dash?: number[];
+  dash_offset?: AnimatedNumber;
 }
 
 export type TextAlign = 'left' | 'center' | 'right';
@@ -147,6 +258,27 @@ export interface Point2 {
   y: number;
 }
 
+export interface SourceRectSpec {
+  x: AnimatedNumber;
+  y: AnimatedNumber;
+  width: AnimatedNumber;
+  height: AnimatedNumber;
+}
+
+export interface SpriteSheetSpec {
+  cols: number;
+  rows: number;
+  cell_index: AnimatedNumber;
+}
+
+export interface ImageSequenceAsset {
+  id: string;
+  paths?: string[];
+  path_template?: string | null;
+  start_number?: number;
+  count?: number;
+}
+
 export type LayerKind =
   | { type: 'group'; children: LayerNode[] }
   | {
@@ -158,8 +290,25 @@ export type LayerKind =
       stroke?: StrokeSpec | null;
     }
   | { type: 'circle'; radius: AnimatedNumber; fill?: PaintFill | null; stroke?: StrokeSpec | null }
-  | { type: 'polygon'; points: Point2[]; closed?: boolean; fill?: PaintFill | null; stroke?: StrokeSpec | null }
-  | { type: 'path'; d: string; fill?: PaintFill | null; stroke?: StrokeSpec | null }
+  | {
+      type: 'polygon';
+      points: AnimatedPoint2[];
+      closed?: boolean;
+      trim_start?: AnimatedNumber;
+      trim_end?: AnimatedNumber;
+      trim_offset?: AnimatedNumber;
+      fill?: PaintFill | null;
+      stroke?: StrokeSpec | null;
+    }
+  | {
+      type: 'path';
+      d: AnimatedString;
+      trim_start?: AnimatedNumber;
+      trim_end?: AnimatedNumber;
+      trim_offset?: AnimatedNumber;
+      fill?: PaintFill | null;
+      stroke?: StrokeSpec | null;
+    }
   | {
       type: 'text';
       text?: AnimatedString;
@@ -183,6 +332,20 @@ export type LayerKind =
       height: AnimatedNumber;
       fit?: FitMode;
       radius?: AnimatedNumber;
+      src_rect?: SourceRectSpec | null;
+      sprite_sheet?: SpriteSheetSpec | null;
+    }
+  | {
+      type: 'image_sequence';
+      asset_id: string;
+      width: AnimatedNumber;
+      height: AnimatedNumber;
+      fit?: FitMode;
+      radius?: AnimatedNumber;
+      fps?: number | null;
+      frame_index?: AnimatedNumber | null;
+      overflow?: VideoOverflow;
+      src_rect?: SourceRectSpec | null;
     }
   | {
       type: 'video';
@@ -208,6 +371,7 @@ export interface LayerNode {
   blend_mode?: BlendMode;
   filter?: LayerFilter | null;
   clip?: ClipSpec | null;
+  matte?: MatteSpec | null;
   kind: LayerKind;
 }
 
@@ -232,6 +396,7 @@ export interface SceneDocument {
   background: ColorRgba | null;
   fonts: Array<{ family: string; path: string }>;
   images: Array<{ id: string; path: string }>;
+  image_sequences: ImageSequenceAsset[];
   videos: Array<{ id: string; path: string }>;
   audio_tracks: AudioTrack[];
   frame_keys: Array<string | null> | null;

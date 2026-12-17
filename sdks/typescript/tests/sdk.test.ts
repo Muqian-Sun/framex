@@ -273,3 +273,166 @@ test('TypeScript FramexSession reuses warm runtime across validate error, still,
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('TypeScript SDK P0 #1-#5: 2.5D/CornerPin, Inverted Clip/Luma Matte, Sprite/ImageSequence, SkSL/Outline/ColorAdjust, Dynamic Path/Trim/DashOffset', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-p0-'));
+  const session = new FramexSession();
+  try {
+    // Generate 2 small PNG frames via framex still so we have real image & sequence assets
+    const genFrame = async (name: string, color: string): Promise<string> => {
+      const p = path.join(tmp, name);
+      const c = new Composition({ id: name, width: 64, height: 64, fps: 30, totalFrames: 2, background: color, session });
+      await c.still(p, { frame: 0 });
+      return p;
+    };
+    const f1 = await genFrame('seq_001.png', '#EF4444');
+    const f2 = await genFrame('seq_002.png', '#22C55E');
+
+    // Fail-closed SkSL validation check
+    const badSksl = new Composition({ id: 'bad-sksl', width: 320, height: 180, fps: 30, totalFrames: 6, session }).sequence(0, 6, (s) => {
+      s.rect({
+        width: 100,
+        height: 100,
+        fill: '#FFFFFF',
+        shader: { sksl: 'broken { sksl' },
+      });
+    });
+    await assert.rejects(
+      () => badSksl.validate(),
+      (err: unknown) => err instanceof FramexError && err.diagnostics.some((d) => d.code === 'SKSL_COMPILE_ERROR'),
+    );
+
+    const comp = new Composition({
+      id: 'TsP0Showcase',
+      width: 640,
+      height: 360,
+      fps: 30,
+      totalFrames: 12,
+      background: '#090F1D',
+      session,
+    })
+      .image('sheet', f1)
+      .imageSequence('frames', { pathTemplate: path.join(tmp, 'seq_%03d.png'), startNumber: 1, count: 2 })
+      .sequence(0, 12, (s) => {
+        // P0-1 + P0-4: 2.5D perspective + outline + colorAdjust + animated shadow + SkSL shader
+        s.rect({
+          x: 40,
+          y: 40,
+          width: 200,
+          height: 120,
+          radius: 16,
+          anchorX: 100,
+          anchorY: 60,
+          perspective: 600,
+          rotateY: anim.interpolate([0, 11], [-25, 25]),
+          skewX: 6,
+          fill: {
+            linear: {
+              x0: 0,
+              y0: 0,
+              x1: anim.interpolate([0, 11], [100, 200]),
+              y1: 120,
+              stops: [
+                [0, '#38BDF8'],
+                [1, '#6366F1'],
+              ],
+            },
+          },
+          outline: { width: 3, color: '#FFFFFF' },
+          colorAdjust: { contrast: 1.1, saturation: 1.15 },
+          shadow: {
+            offsetX: anim.interpolate([0, 11], [-8, 8]),
+            offsetY: 10,
+            blur: 16,
+            color: 'rgba(0,0,0,0.45)',
+          },
+          shader: {
+            sksl: 'uniform shader image; uniform float u_tint; half4 main(float2 p) { half4 c = image.eval(p); return half4(c.r, c.g, clamp(c.b + u_tint * c.a, 0.0, 1.0), c.a); }',
+            uniforms: { u_tint: anim.interpolate([0, 11], [0.0, 0.25]) },
+          },
+        });
+
+        // P0-1 + P0-2: Corner Pin + Inverted Animated Clip + Luma Matte
+        s.rect({
+          width: 240,
+          height: 140,
+          cornerPin: {
+            dst: [
+              [340, 30],
+              [590, 50],
+              [610, 190],
+              [320, 170],
+            ],
+          },
+          clip: {
+            kind: 'circle',
+            cx: 120,
+            cy: 70,
+            radius: anim.interpolate([0, 11], [10, 45]),
+            invert: true,
+          },
+          matte: {
+            mode: 'luma',
+            build: (m) => {
+              m.rect({ width: 240, height: 140, fill: '#FFFFFF' });
+            },
+          },
+          fill: { image: { assetId: 'sheet', tileX: 'repeat', tileY: 'repeat', scaleX: 0.5, scaleY: 0.5 } },
+        });
+
+        // P0-3: Sprite sheet crop + streaming ImageSequence
+        s.image({
+          assetId: 'sheet',
+          x: 40,
+          y: 220,
+          width: 100,
+          height: 100,
+          spriteSheet: { cols: 2, rows: 2, cellIndex: (f) => f % 4 },
+        });
+        s.imageSequence({
+          assetId: 'frames',
+          x: 160,
+          y: 220,
+          width: 100,
+          height: 100,
+          overflow: 'loop',
+        });
+
+        // P0-5: Dynamic SVG path + Path Trim + animated dashOffset + animated Polygon
+        s.path({
+          d: (f) => `M 300 ${250 + f * 2} L 600 ${250 - f * 2}`,
+          trimStart: 0,
+          trimEnd: anim.interpolate([0, 11], [0.2, 1.0]),
+          stroke: {
+            color: '#34D399',
+            width: 6,
+            dash: [14, 10],
+            dashOffset: anim.interpolate([0, 11], [0, 48]),
+          },
+        });
+        s.polygon({
+          points: [
+            [300, 310],
+            [anim.interpolate([0, 11], [420, 480]), 280],
+            [600, 310],
+          ],
+          closed: false,
+          trimEnd: anim.interpolate([0, 11], [0.3, 1.0]),
+          stroke: { color: '#F59E0B', width: 4 },
+        });
+      });
+
+    await comp.validate();
+    const outMp4 = path.join(tmp, 'p0_ts.mp4');
+    const res = await comp.render({
+      outputs: [{ path: outMp4, codec: 'h264', encoder: { mode: 'software' }, preset: 'ultrafast' }],
+    });
+    assert.equal(res.frames_rendered, 12);
+    assert.ok(fs.existsSync(outMp4) && fs.statSync(outMp4).size > 1500);
+    // Reference f2 so linter/ts doesn't complain
+    assert.ok(fs.existsSync(f2));
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

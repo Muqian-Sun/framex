@@ -86,6 +86,71 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
         }
     }
 
+    let mut image_seq_ids = HashSet::new();
+    for (i, seq) in scene.image_sequences.iter().enumerate() {
+        let p = format!("scene.image_sequences[{i}]");
+        if seq.id.trim().is_empty() {
+            diags.push(Diagnostic::new(
+                &p,
+                "EMPTY_ASSET_ID",
+                "image_sequence asset id cannot be empty",
+            ));
+        } else if !image_seq_ids.insert(seq.id.as_str()) {
+            diags.push(Diagnostic::new(
+                &p,
+                "DUPLICATE_ASSET_ID",
+                format!("duplicate image_sequence asset id '{}'", seq.id),
+            ));
+        }
+        let n = seq.frame_count();
+        if n == 0 {
+            diags.push(Diagnostic::new(
+                &p,
+                "EMPTY_IMAGE_SEQUENCE",
+                "image_sequence requires non-empty paths or path_template with count > 0",
+            ));
+        } else {
+            if seq.paths.is_empty() {
+                if let Some(tpl) = &seq.path_template {
+                    if format_sequence_template(tpl, seq.start_number).is_none() {
+                        diags.push(Diagnostic::new(
+                            format!("{p}.path_template"),
+                            "INVALID_SEQUENCE_TEMPLATE",
+                            format!("path_template '{tpl}' must contain a %d or %0Nd placeholder"),
+                        ));
+                    }
+                }
+            }
+            if check_files {
+                if !seq.paths.is_empty() {
+                    for (idx, fp) in seq.paths.iter().enumerate() {
+                        if !Path::new(fp).exists() {
+                            diags.push(Diagnostic::new(
+                                format!("{p}.paths[{idx}]"),
+                                "MISSING_ASSET_FILE",
+                                format!("image_sequence frame file does not exist: {fp}"),
+                            ));
+                            break;
+                        }
+                    }
+                } else {
+                    for idx in [0usize, n.saturating_sub(1)] {
+                        if let Some(fp) = seq.resolve_path(idx) {
+                            if !Path::new(&fp).exists() {
+                                diags.push(Diagnostic::new(
+                                    format!("{p}[{idx}]"),
+                                    "MISSING_ASSET_FILE",
+                                    format!("image_sequence frame file does not exist: {fp}"),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut video_ids = HashSet::new();
     for (i, vid) in scene.videos.iter().enumerate() {
         let p = format!("scene.videos[{i}]");
@@ -151,6 +216,7 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
             layer,
             &format!("scene.layers[{i}]"),
             &image_ids,
+            &image_seq_ids,
             &video_ids,
             &mut diags,
         );
@@ -238,32 +304,170 @@ fn validate_anim_color(val: &AnimatedColor, path: &str, diags: &mut Vec<Diagnost
     }
 }
 
-fn validate_paint_fill(fill: &Option<PaintFill>, path: &str, diags: &mut Vec<Diagnostic>) {
+fn validate_anim_str(val: &AnimatedString, path: &str, non_empty: bool, diags: &mut Vec<Diagnostic>) {
+    match val {
+        AnimatedString::Static { value } => {
+            if non_empty && value.trim().is_empty() {
+                diags.push(Diagnostic::new(path, "EMPTY_SVG_PATH", "string value cannot be empty"));
+            }
+        }
+        AnimatedString::Samples { values } => {
+            if values.is_empty() {
+                diags.push(Diagnostic::new(path, "EMPTY_SAMPLES", "string samples cannot be empty"));
+            } else if non_empty && values.iter().all(|v| v.trim().is_empty()) {
+                diags.push(Diagnostic::new(path, "EMPTY_SVG_PATH", "svg path samples cannot all be empty"));
+            }
+        }
+    }
+}
+
+fn validate_sksl(
+    spec: &SkslShaderSpec,
+    path: &str,
+    image_ids: &HashSet<&str>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if spec.sksl.trim().is_empty() {
+        diags.push(Diagnostic::new(
+            format!("{path}.sksl"),
+            "EMPTY_SKSL",
+            "SkSL shader source cannot be empty",
+        ));
+    }
+    if !spec.sample_radius.is_finite() || spec.sample_radius < 0.0 {
+        diags.push(Diagnostic::new(
+            format!("{path}.sample_radius"),
+            "INVALID_SAMPLE_RADIUS",
+            "sample_radius must be finite and >= 0",
+        ));
+    }
+    for (name, val) in &spec.uniforms {
+        let up = format!("{path}.uniforms.{name}");
+        match val {
+            ShaderUniformValue::Float { value } => validate_anim_num(value, &up, diags),
+            ShaderUniformValue::Vec2 { x, y } => {
+                validate_anim_num(x, &format!("{up}.x"), diags);
+                validate_anim_num(y, &format!("{up}.y"), diags);
+            }
+            ShaderUniformValue::Vec3 { x, y, z } => {
+                validate_anim_num(x, &format!("{up}.x"), diags);
+                validate_anim_num(y, &format!("{up}.y"), diags);
+                validate_anim_num(z, &format!("{up}.z"), diags);
+            }
+            ShaderUniformValue::Vec4 { x, y, z, w } => {
+                validate_anim_num(x, &format!("{up}.x"), diags);
+                validate_anim_num(y, &format!("{up}.y"), diags);
+                validate_anim_num(z, &format!("{up}.z"), diags);
+                validate_anim_num(w, &format!("{up}.w"), diags);
+            }
+            ShaderUniformValue::Color { value } => validate_anim_color(value, &up, diags),
+            ShaderUniformValue::Int { .. } => {}
+        }
+    }
+    for (uname, asset_id) in &spec.image_uniforms {
+        if !image_ids.contains(asset_id.as_str()) {
+            diags.push(Diagnostic::new(
+                format!("{path}.image_uniforms.{uname}"),
+                "UNKNOWN_IMAGE_ASSET",
+                format!("shader image uniform '{uname}' references unknown image asset '{asset_id}'"),
+            ));
+        }
+    }
+}
+
+fn validate_shadow(shadow: &Option<DropShadowSpec>, path: &str, diags: &mut Vec<Diagnostic>) {
+    if let Some(sh) = shadow {
+        validate_anim_num(&sh.offset_x, &format!("{path}.offset_x"), diags);
+        validate_anim_num(&sh.offset_y, &format!("{path}.offset_y"), diags);
+        validate_anim_num(&sh.blur, &format!("{path}.blur"), diags);
+        validate_anim_color(&sh.color, &format!("{path}.color"), diags);
+    }
+}
+
+fn validate_source_rect(src: &Option<SourceRectSpec>, path: &str, diags: &mut Vec<Diagnostic>) {
+    if let Some(r) = src {
+        validate_anim_num(&r.x, &format!("{path}.x"), diags);
+        validate_anim_num(&r.y, &format!("{path}.y"), diags);
+        validate_anim_num(&r.width, &format!("{path}.width"), diags);
+        validate_anim_num(&r.height, &format!("{path}.height"), diags);
+    }
+}
+
+fn validate_paint_fill(
+    fill: &Option<PaintFill>,
+    path: &str,
+    image_ids: &HashSet<&str>,
+    diags: &mut Vec<Diagnostic>,
+) {
     let Some(fill) = fill else {
         return;
     };
     match fill {
         PaintFill::Solid { color } => validate_anim_color(color, path, diags),
-        PaintFill::LinearGradient { stops, .. }
-        | PaintFill::RadialGradient { stops, .. }
-        | PaintFill::SweepGradient { stops, .. } => {
-            if stops.len() < 2 {
+        PaintFill::LinearGradient { x0, y0, x1, y1, stops } => {
+            validate_anim_num(x0, &format!("{path}.x0"), diags);
+            validate_anim_num(y0, &format!("{path}.y0"), diags);
+            validate_anim_num(x1, &format!("{path}.x1"), diags);
+            validate_anim_num(y1, &format!("{path}.y1"), diags);
+            validate_gradient_stops(stops, path, diags);
+        }
+        PaintFill::RadialGradient { cx, cy, radius, stops } => {
+            validate_anim_num(cx, &format!("{path}.cx"), diags);
+            validate_anim_num(cy, &format!("{path}.cy"), diags);
+            validate_anim_num(radius, &format!("{path}.radius"), diags);
+            validate_gradient_stops(stops, path, diags);
+        }
+        PaintFill::SweepGradient { cx, cy, stops } => {
+            validate_anim_num(cx, &format!("{path}.cx"), diags);
+            validate_anim_num(cy, &format!("{path}.cy"), diags);
+            validate_gradient_stops(stops, path, diags);
+        }
+        PaintFill::ImagePattern {
+            asset_id,
+            scale_x,
+            scale_y,
+            offset_x,
+            offset_y,
+            rotation_deg,
+            ..
+        } => {
+            if !image_ids.contains(asset_id.as_str()) {
                 diags.push(Diagnostic::new(
-                    path,
-                    "INVALID_GRADIENT_STOPS",
-                    "gradient requires at least 2 stops",
+                    format!("{path}.asset_id"),
+                    "UNKNOWN_IMAGE_ASSET",
+                    format!("image_pattern asset '{asset_id}' is not declared in scene.images"),
                 ));
             }
-            for (i, s) in stops.iter().enumerate() {
-                if !s.offset.is_finite() || s.offset < 0.0 || s.offset > 1.0 {
-                    diags.push(Diagnostic::new(
-                        format!("{path}.stops[{i}].offset"),
-                        "INVALID_GRADIENT_OFFSET",
-                        "gradient stop offset must be within [0.0, 1.0]",
-                    ));
-                }
+            validate_anim_num(scale_x, &format!("{path}.scale_x"), diags);
+            validate_anim_num(scale_y, &format!("{path}.scale_y"), diags);
+            validate_anim_num(offset_x, &format!("{path}.offset_x"), diags);
+            validate_anim_num(offset_y, &format!("{path}.offset_y"), diags);
+            validate_anim_num(rotation_deg, &format!("{path}.rotation_deg"), diags);
+        }
+        PaintFill::Sksl(spec) => validate_sksl(spec, path, image_ids, diags),
+    }
+}
+
+fn validate_gradient_stops(stops: &[GradientStop], path: &str, diags: &mut Vec<Diagnostic>) {
+    if stops.len() < 2 {
+        diags.push(Diagnostic::new(
+            path,
+            "INVALID_GRADIENT_STOPS",
+            "gradient requires at least 2 stops",
+        ));
+    }
+    for (i, s) in stops.iter().enumerate() {
+        validate_anim_num(&s.offset, &format!("{path}.stops[{i}].offset"), diags);
+        if let AnimatedNumber::Constant { value } = s.offset {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                diags.push(Diagnostic::new(
+                    format!("{path}.stops[{i}].offset"),
+                    "INVALID_GRADIENT_OFFSET",
+                    "gradient stop offset must be within [0.0, 1.0]",
+                ));
             }
         }
+        validate_anim_color(&s.color, &format!("{path}.stops[{i}].color"), diags);
     }
 }
 
@@ -271,6 +475,7 @@ fn validate_stroke(stroke: &Option<StrokeSpec>, path: &str, diags: &mut Vec<Diag
     if let Some(s) = stroke {
         validate_anim_color(&s.color, &format!("{path}.color"), diags);
         validate_anim_num(&s.width, &format!("{path}.width"), diags);
+        validate_anim_num(&s.dash_offset, &format!("{path}.dash_offset"), diags);
     }
 }
 
@@ -278,6 +483,7 @@ fn validate_layer(
     layer: &LayerNode,
     path: &str,
     image_ids: &HashSet<&str>,
+    image_seq_ids: &HashSet<&str>,
     video_ids: &HashSet<&str>,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -293,71 +499,176 @@ fn validate_layer(
     }
     validate_anim_num(&layer.transform.x, &format!("{path}.transform.x"), diags);
     validate_anim_num(&layer.transform.y, &format!("{path}.transform.y"), diags);
+    validate_anim_num(&layer.transform.z, &format!("{path}.transform.z"), diags);
     validate_anim_num(&layer.transform.scale_x, &format!("{path}.transform.scale_x"), diags);
     validate_anim_num(&layer.transform.scale_y, &format!("{path}.transform.scale_y"), diags);
+    validate_anim_num(&layer.transform.skew_x_deg, &format!("{path}.transform.skew_x_deg"), diags);
+    validate_anim_num(&layer.transform.skew_y_deg, &format!("{path}.transform.skew_y_deg"), diags);
     validate_anim_num(
         &layer.transform.rotation_deg,
         &format!("{path}.transform.rotation_deg"),
         diags,
     );
+    validate_anim_num(
+        &layer.transform.rotate_x_deg,
+        &format!("{path}.transform.rotate_x_deg"),
+        diags,
+    );
+    validate_anim_num(
+        &layer.transform.rotate_y_deg,
+        &format!("{path}.transform.rotate_y_deg"),
+        diags,
+    );
+    validate_anim_num(&layer.transform.perspective, &format!("{path}.transform.perspective"), diags);
+    if let AnimatedNumber::Constant { value } = layer.transform.perspective {
+        if value < 0.0 {
+            diags.push(Diagnostic::new(
+                format!("{path}.transform.perspective"),
+                "INVALID_PERSPECTIVE",
+                "perspective distance must be >= 0",
+            ));
+        }
+    }
     validate_anim_num(&layer.transform.anchor_x, &format!("{path}.transform.anchor_x"), diags);
     validate_anim_num(&layer.transform.anchor_y, &format!("{path}.transform.anchor_y"), diags);
     validate_anim_num(&layer.transform.opacity, &format!("{path}.transform.opacity"), diags);
-
-    if let Some(f) = &layer.filter {
-        validate_anim_num(&f.blur_sigma, &format!("{path}.filter.blur_sigma"), diags);
-    }
-    if let Some(clip) = &layer.clip {
-        match clip {
-            ClipSpec::Rect { width, height, .. } => {
-                if !width.is_finite() || !height.is_finite() || *width <= 0.0 || *height <= 0.0 {
+    if let Some(cp) = &layer.transform.corner_pin {
+        if let Some(src) = &cp.src {
+            for (i, pt) in src.iter().enumerate() {
+                if !pt.x.is_finite() || !pt.y.is_finite() {
                     diags.push(Diagnostic::new(
-                        format!("{path}.clip"),
-                        "INVALID_CLIP",
-                        "rect clip width and height must be > 0",
-                    ));
-                }
-            }
-            ClipSpec::Circle { radius, .. } => {
-                if !radius.is_finite() || *radius <= 0.0 {
-                    diags.push(Diagnostic::new(
-                        format!("{path}.clip"),
-                        "INVALID_CLIP",
-                        "circle clip radius must be > 0",
-                    ));
-                }
-            }
-            ClipSpec::SvgPath { d } => {
-                if d.trim().is_empty() {
-                    diags.push(Diagnostic::new(
-                        format!("{path}.clip"),
-                        "EMPTY_SVG_PATH",
-                        "svg_path clip d cannot be empty",
+                        format!("{path}.transform.corner_pin.src[{i}]"),
+                        "NON_FINITE_NUMBER",
+                        "corner_pin src coordinates must be finite",
                     ));
                 }
             }
         }
+        for (i, pt) in cp.dst.iter().enumerate() {
+            validate_anim_num(&pt.x, &format!("{path}.transform.corner_pin.dst[{i}].x"), diags);
+            validate_anim_num(&pt.y, &format!("{path}.transform.corner_pin.dst[{i}].y"), diags);
+        }
+    }
+
+    if let Some(f) = &layer.filter {
+        validate_anim_num(&f.blur_sigma, &format!("{path}.filter.blur_sigma"), diags);
+        validate_shadow(&f.shadow, &format!("{path}.filter.shadow"), diags);
+        if let Some(ca) = &f.color_adjust {
+            validate_anim_num(&ca.brightness, &format!("{path}.filter.color_adjust.brightness"), diags);
+            validate_anim_num(&ca.contrast, &format!("{path}.filter.color_adjust.contrast"), diags);
+            validate_anim_num(&ca.saturation, &format!("{path}.filter.color_adjust.saturation"), diags);
+            validate_anim_num(&ca.hue_rotate_deg, &format!("{path}.filter.color_adjust.hue_rotate_deg"), diags);
+            validate_anim_num(&ca.exposure, &format!("{path}.filter.color_adjust.exposure"), diags);
+            if let Some(mat) = &ca.matrix {
+                if mat.iter().any(|v| !v.is_finite()) {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.filter.color_adjust.matrix"),
+                        "NON_FINITE_NUMBER",
+                        "color_adjust matrix entries must all be finite",
+                    ));
+                }
+            }
+        }
+        if let Some(ol) = &f.outline {
+            validate_anim_num(&ol.width, &format!("{path}.filter.outline.width"), diags);
+            validate_anim_color(&ol.color, &format!("{path}.filter.outline.color"), diags);
+            validate_anim_num(&ol.blur, &format!("{path}.filter.outline.blur"), diags);
+        }
+        if let Some(sh) = &f.shader {
+            validate_sksl(sh, &format!("{path}.filter.shader"), image_ids, diags);
+        }
+    }
+    if let Some(clip) = &layer.clip {
+        match clip {
+            ClipSpec::Rect {
+                x,
+                y,
+                width,
+                height,
+                radius,
+                ..
+            } => {
+                validate_anim_num(x, &format!("{path}.clip.x"), diags);
+                validate_anim_num(y, &format!("{path}.clip.y"), diags);
+                validate_anim_num(width, &format!("{path}.clip.width"), diags);
+                validate_anim_num(height, &format!("{path}.clip.height"), diags);
+                validate_anim_num(radius, &format!("{path}.clip.radius"), diags);
+                if let (AnimatedNumber::Constant { value: w }, AnimatedNumber::Constant { value: h }) =
+                    (width, height)
+                {
+                    if *w <= 0.0 || *h <= 0.0 {
+                        diags.push(Diagnostic::new(
+                            format!("{path}.clip"),
+                            "INVALID_CLIP",
+                            "rect clip width and height must be > 0",
+                        ));
+                    }
+                }
+            }
+            ClipSpec::Circle { cx, cy, radius, .. } => {
+                validate_anim_num(cx, &format!("{path}.clip.cx"), diags);
+                validate_anim_num(cy, &format!("{path}.clip.cy"), diags);
+                validate_anim_num(radius, &format!("{path}.clip.radius"), diags);
+                if let AnimatedNumber::Constant { value: r } = radius {
+                    if *r <= 0.0 {
+                        diags.push(Diagnostic::new(
+                            format!("{path}.clip"),
+                            "INVALID_CLIP",
+                            "circle clip radius must be > 0",
+                        ));
+                    }
+                }
+            }
+            ClipSpec::SvgPath { d, .. } => {
+                validate_anim_str(d, &format!("{path}.clip"), true, diags);
+            }
+        }
+    }
+    if let Some(matte) = &layer.matte {
+        validate_layer(
+            &matte.layer,
+            &format!("{path}.matte.layer"),
+            image_ids,
+            image_seq_ids,
+            video_ids,
+            diags,
+        );
     }
 
     match &layer.kind {
         LayerKind::Group { children } => {
             for (i, ch) in children.iter().enumerate() {
-                validate_layer(ch, &format!("{path}.children[{i}]"), image_ids, video_ids, diags);
+                validate_layer(
+                    ch,
+                    &format!("{path}.children[{i}]"),
+                    image_ids,
+                    image_seq_ids,
+                    video_ids,
+                    diags,
+                );
             }
         }
         LayerKind::Rect { width, height, radius, fill, stroke } => {
             validate_anim_num(width, &format!("{path}.width"), diags);
             validate_anim_num(height, &format!("{path}.height"), diags);
             validate_anim_num(radius, &format!("{path}.radius"), diags);
-            validate_paint_fill(fill, &format!("{path}.fill"), diags);
+            validate_paint_fill(fill, &format!("{path}.fill"), image_ids, diags);
             validate_stroke(stroke, &format!("{path}.stroke"), diags);
         }
         LayerKind::Circle { radius, fill, stroke } => {
             validate_anim_num(radius, &format!("{path}.radius"), diags);
-            validate_paint_fill(fill, &format!("{path}.fill"), diags);
+            validate_paint_fill(fill, &format!("{path}.fill"), image_ids, diags);
             validate_stroke(stroke, &format!("{path}.stroke"), diags);
         }
-        LayerKind::Polygon { points, fill, stroke, .. } => {
+        LayerKind::Polygon {
+            points,
+            trim_start,
+            trim_end,
+            trim_offset,
+            fill,
+            stroke,
+            ..
+        } => {
             if points.len() < 2 {
                 diags.push(Diagnostic::new(
                     format!("{path}.points"),
@@ -365,21 +676,39 @@ fn validate_layer(
                     "polygon/polyline requires at least 2 points",
                 ));
             }
-            validate_paint_fill(fill, &format!("{path}.fill"), diags);
-            validate_stroke(stroke, &format!("{path}.stroke"), diags);
-        }
-        LayerKind::Path { d, fill, stroke } => {
-            if d.trim().is_empty() {
-                diags.push(Diagnostic::new(
-                    format!("{path}.d"),
-                    "EMPTY_SVG_PATH",
-                    "path d cannot be empty",
-                ));
+            for (i, pt) in points.iter().enumerate() {
+                validate_anim_num(&pt.x, &format!("{path}.points[{i}].x"), diags);
+                validate_anim_num(&pt.y, &format!("{path}.points[{i}].y"), diags);
             }
-            validate_paint_fill(fill, &format!("{path}.fill"), diags);
+            validate_anim_num(trim_start, &format!("{path}.trim_start"), diags);
+            validate_anim_num(trim_end, &format!("{path}.trim_end"), diags);
+            validate_anim_num(trim_offset, &format!("{path}.trim_offset"), diags);
+            validate_paint_fill(fill, &format!("{path}.fill"), image_ids, diags);
             validate_stroke(stroke, &format!("{path}.stroke"), diags);
         }
-        LayerKind::Text { font_size, color, runs, stroke, .. } => {
+        LayerKind::Path {
+            d,
+            trim_start,
+            trim_end,
+            trim_offset,
+            fill,
+            stroke,
+        } => {
+            validate_anim_str(d, &format!("{path}.d"), true, diags);
+            validate_anim_num(trim_start, &format!("{path}.trim_start"), diags);
+            validate_anim_num(trim_end, &format!("{path}.trim_end"), diags);
+            validate_anim_num(trim_offset, &format!("{path}.trim_offset"), diags);
+            validate_paint_fill(fill, &format!("{path}.fill"), image_ids, diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), diags);
+        }
+        LayerKind::Text {
+            font_size,
+            color,
+            runs,
+            stroke,
+            shadow,
+            ..
+        } => {
             if *font_size <= 0.0 {
                 diags.push(Diagnostic::new(
                     format!("{path}.font_size"),
@@ -389,6 +718,7 @@ fn validate_layer(
             }
             validate_anim_color(color, &format!("{path}.color"), diags);
             validate_stroke(stroke, &format!("{path}.stroke"), diags);
+            validate_shadow(shadow, &format!("{path}.shadow"), diags);
             for (i, r) in runs.iter().enumerate() {
                 if r.font_size <= 0.0 {
                     diags.push(Diagnostic::new(
@@ -401,7 +731,15 @@ fn validate_layer(
                 validate_stroke(&r.stroke, &format!("{path}.runs[{i}].stroke"), diags);
             }
         }
-        LayerKind::Image { asset_id, width, height, radius, .. } => {
+        LayerKind::Image {
+            asset_id,
+            width,
+            height,
+            radius,
+            src_rect,
+            sprite_sheet,
+            ..
+        } => {
             if !image_ids.contains(asset_id.as_str()) {
                 diags.push(Diagnostic::new(
                     format!("{path}.asset_id"),
@@ -412,6 +750,51 @@ fn validate_layer(
             validate_anim_num(width, &format!("{path}.width"), diags);
             validate_anim_num(height, &format!("{path}.height"), diags);
             validate_anim_num(radius, &format!("{path}.radius"), diags);
+            validate_source_rect(src_rect, &format!("{path}.src_rect"), diags);
+            if let Some(ss) = sprite_sheet {
+                if ss.cols == 0 || ss.rows == 0 {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.sprite_sheet"),
+                        "INVALID_SPRITE_SHEET",
+                        "sprite_sheet cols and rows must be > 0",
+                    ));
+                }
+                validate_anim_num(&ss.cell_index, &format!("{path}.sprite_sheet.cell_index"), diags);
+            }
+        }
+        LayerKind::ImageSequence {
+            asset_id,
+            width,
+            height,
+            radius,
+            fps,
+            frame_index,
+            src_rect,
+            ..
+        } => {
+            if !image_seq_ids.contains(asset_id.as_str()) {
+                diags.push(Diagnostic::new(
+                    format!("{path}.asset_id"),
+                    "UNKNOWN_IMAGE_SEQUENCE_ASSET",
+                    format!("image_sequence asset '{asset_id}' is not declared in scene.image_sequences"),
+                ));
+            }
+            if let Some(sfps) = fps {
+                if !sfps.is_finite() || *sfps <= 0.0 {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.fps"),
+                        "INVALID_FPS",
+                        "image_sequence fps must be finite and > 0",
+                    ));
+                }
+            }
+            validate_anim_num(width, &format!("{path}.width"), diags);
+            validate_anim_num(height, &format!("{path}.height"), diags);
+            validate_anim_num(radius, &format!("{path}.radius"), diags);
+            if let Some(fi) = frame_index {
+                validate_anim_num(fi, &format!("{path}.frame_index"), diags);
+            }
+            validate_source_rect(src_rect, &format!("{path}.src_rect"), diags);
         }
         LayerKind::Video {
             asset_id,

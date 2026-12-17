@@ -6,23 +6,34 @@ use std::sync::Arc;
 
 use framex_ir::*;
 use lru::LruCache;
-use skia_safe::canvas::SaveLayerRec;
+use skia_safe::canvas::{SaveLayerRec, SrcRectConstraint};
 use skia_safe::font_style::{Slant, Weight, Width};
 use skia_safe::gpu::{Budgeted, DirectContext, Mipmapped};
+use skia_safe::runtime_effect::{ChildPtr, RuntimeShaderBuilder};
 use skia_safe::textlayout::{
     FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextAlign as SkTextAlign,
     TextShadow, TextStyle,
 };
 use skia_safe::{
-    dash_path_effect, gradient, image_filters, paint, surfaces, svg, utils, AlphaType,
-    BlendMode as SkBlendMode, BlurStyle, Canvas, ClipOp, Color, Color4f, ColorType, Data, FontMgr,
-    FontStyle, Image, ImageInfo, MaskFilter, Paint, Path, Point, RRect, Rect, SamplingOptions,
-    Size, TileMode,
+    color_filters, dash_path_effect, gradient, image_filters, paint, surfaces, svg, utils,
+    AlphaType, BlendMode as SkBlendMode, BlurStyle, Canvas, ClipOp, Color, Color4f, ColorFilter,
+    ColorMatrix, ColorType, Data, FontMgr, FontStyle, Image, ImageInfo, MaskFilter, Matrix, Paint,
+    Path, PathBuilder, PathMeasure, Point, RRect, Rect, RuntimeEffect, SamplingOptions, Size,
+    TileMode, M44, V3,
 };
 
 use crate::assets::{
     ArcBytes, AssetPool, CachedLayerEntry, DecodedVideoFrame, SharedRgbaImage, StoredImageAsset,
 };
+
+#[derive(Debug, Clone, Copy)]
+struct FrameDrawCtx {
+    frame: u32,
+    fps: f64,
+    scene_w: u32,
+    scene_h: u32,
+    scale: f32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct StrokeCacheKey {
@@ -31,6 +42,7 @@ struct StrokeCacheKey {
     cap: u8,
     join: u8,
     dash_bits: Vec<u32>,
+    dash_offset_bits: u32,
 }
 
 impl StrokeCacheKey {
@@ -49,6 +61,7 @@ impl StrokeCacheKey {
                 StrokeJoin::Bevel => 2,
             },
             dash_bits: s.dash.iter().map(|d| d.to_bits()).collect(),
+            dash_offset_bits: s.dash_offset.to_bits(),
         }
     }
 }
@@ -62,7 +75,7 @@ struct ShadowCacheKey {
 }
 
 impl ShadowCacheKey {
-    fn from_spec(sh: &DropShadowSpec) -> Self {
+    fn from_eval(sh: &EvaluatedShadow) -> Self {
         Self {
             offset_x_bits: sh.offset_x.to_bits(),
             offset_y_bits: sh.offset_y.to_bits(),
@@ -114,6 +127,7 @@ pub struct ThreadDrawState {
     cached_layers: HashMap<String, (Arc<CachedLayerEntry>, Image)>,
     parsed_paths: LruCache<String, Path>,
     paragraphs: LruCache<ParagraphCacheKey, CachedParagraph>,
+    compiled_effects: LruCache<String, RuntimeEffect>,
 }
 
 impl ThreadDrawState {
@@ -134,6 +148,7 @@ impl ThreadDrawState {
             cached_layers: HashMap::new(),
             parsed_paths: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
             paragraphs: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
+            compiled_effects: LruCache::new(NonZeroUsize::new(64).expect("non-zero")),
         }
     }
 
@@ -170,6 +185,15 @@ impl ThreadDrawState {
         self.parsed_paths.put(d.to_string(), parsed.clone());
         Some(parsed)
     }
+
+    fn get_or_compile_sksl(&mut self, sksl: &str) -> Option<RuntimeEffect> {
+        if let Some(eff) = self.compiled_effects.get(sksl) {
+            return Some(eff.clone());
+        }
+        let eff = RuntimeEffect::make_for_shader(sksl, None).ok()?;
+        self.compiled_effects.put(sksl.to_string(), eff.clone());
+        Some(eff)
+    }
 }
 
 fn maybe_promote_to_gpu(img: Image, gpu_ctx: Option<&mut DirectContext>) -> Image {
@@ -195,6 +219,17 @@ fn to_sk_color(c: ColorRgba) -> Color {
 fn to_sk_blend(mode: BlendMode) -> SkBlendMode {
     match mode {
         BlendMode::SrcOver => SkBlendMode::SrcOver,
+        BlendMode::Clear => SkBlendMode::Clear,
+        BlendMode::Src => SkBlendMode::Src,
+        BlendMode::Dst => SkBlendMode::Dst,
+        BlendMode::DstOver => SkBlendMode::DstOver,
+        BlendMode::SrcIn => SkBlendMode::SrcIn,
+        BlendMode::DstIn => SkBlendMode::DstIn,
+        BlendMode::SrcOut => SkBlendMode::SrcOut,
+        BlendMode::DstOut => SkBlendMode::DstOut,
+        BlendMode::SrcATop => SkBlendMode::SrcATop,
+        BlendMode::DstATop => SkBlendMode::DstATop,
+        BlendMode::Xor => SkBlendMode::Xor,
         BlendMode::Multiply => SkBlendMode::Multiply,
         BlendMode::Screen => SkBlendMode::Screen,
         BlendMode::Overlay => SkBlendMode::Overlay,
@@ -210,7 +245,149 @@ fn to_sk_blend(mode: BlendMode) -> SkBlendMode {
     }
 }
 
-fn make_fill_paint(fill: &EvaluatedFill) -> Paint {
+#[inline]
+fn to_sk_tile_mode(mode: ImageTileMode) -> TileMode {
+    match mode {
+        ImageTileMode::Repeat => TileMode::Repeat,
+        ImageTileMode::Clamp => TileMode::Clamp,
+        ImageTileMode::Mirror => TileMode::Mirror,
+        ImageTileMode::Decal => TileMode::Decal,
+    }
+}
+
+/// Builds a configured Skia `RuntimeShaderBuilder` with auto-bound `u_time` / `u_frame` / `u_resolution`,
+/// user uniforms, and optional image asset child shaders.
+fn build_sksl_shader_builder(
+    spec: &EvaluatedSkslShader,
+    fctx: FrameDrawCtx,
+    res_w: f32,
+    res_h: f32,
+    state: &mut ThreadDrawState,
+) -> Option<RuntimeShaderBuilder> {
+    let effect = state.get_or_compile_sksl(&spec.sksl)?;
+    let has_time = effect.find_uniform("u_time").is_some();
+    let has_frame = effect.find_uniform("u_frame").is_some();
+    let has_res = effect.find_uniform("u_resolution").is_some();
+
+    let mut builder = RuntimeShaderBuilder::new(effect);
+    if has_time {
+        let t = (fctx.frame as f32) / (fctx.fps.max(1e-6) as f32);
+        let _ = builder.set_uniform_float("u_time", &[t]);
+    }
+    if has_frame {
+        let _ = builder.set_uniform_float("u_frame", &[fctx.frame as f32]);
+    }
+    if has_res {
+        let _ = builder.set_uniform_float("u_resolution", &[res_w, res_h]);
+    }
+    for (name, val) in &spec.uniforms {
+        match val {
+            EvaluatedShaderUniform::Float(v) => {
+                let _ = builder.set_uniform_float(name, &[*v]);
+            }
+            EvaluatedShaderUniform::Vec2(v) => {
+                let _ = builder.set_uniform_float(name, v);
+            }
+            EvaluatedShaderUniform::Vec3(v) => {
+                let _ = builder.set_uniform_float(name, v);
+            }
+            EvaluatedShaderUniform::Vec4(v) => {
+                let _ = builder.set_uniform_float(name, v);
+            }
+            EvaluatedShaderUniform::Int(v) => {
+                let _ = builder.set_uniform_int(name, &[*v]);
+            }
+        }
+    }
+    let sampling = SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::None);
+    for (uname, asset_id) in &spec.image_uniforms {
+        if let Some(img) = state.raster_images.get(asset_id) {
+            if let Some(sh) = img.to_shader((TileMode::Clamp, TileMode::Clamp), sampling, None) {
+                let _ = builder.set_child(uname, Some(ChildPtr::Shader(sh)));
+            }
+        }
+    }
+    Some(builder)
+}
+
+/// Builds a Skia `ColorMatrix` combining exposure, contrast, saturation, W3C SVG hueRotate,
+/// additive brightness, and an optional raw 4x5 matrix.
+fn build_color_adjust_filter(ca: &EvaluatedColorAdjust) -> ColorFilter {
+    let mut cm = ColorMatrix::default();
+
+    if ca.exposure.abs() > 1e-4 {
+        let gain = 2.0_f32.powf(ca.exposure);
+        let mut m = ColorMatrix::default();
+        m.set_scale(gain, gain, gain, 1.0);
+        cm.post_concat(&m);
+    }
+
+    if (ca.contrast - 1.0).abs() > 1e-4 {
+        let c = ca.contrast;
+        let t = 0.5 * (1.0 - c);
+        let mut m = ColorMatrix::default();
+        m.set_scale(c, c, c, 1.0);
+        m.post_translate(t, t, t, 0.0);
+        cm.post_concat(&m);
+    }
+
+    if (ca.saturation - 1.0).abs() > 1e-4 {
+        let mut m = ColorMatrix::default();
+        m.set_saturation(ca.saturation.max(0.0));
+        cm.post_concat(&m);
+    }
+
+    if ca.hue_rotate_deg.abs() > 1e-4 {
+        // W3C Filter Effects Level 1 / SVG 1.1 exact `feColorMatrix type="hueRotate"` matrix
+        let rad = ca.hue_rotate_deg.to_radians();
+        let cos = rad.cos();
+        let sin = rad.sin();
+        let mut m = ColorMatrix::default();
+        m.set_row_major(&[
+            0.213 + 0.787 * cos - 0.213 * sin,
+            0.715 - 0.715 * cos - 0.715 * sin,
+            0.072 - 0.072 * cos + 0.928 * sin,
+            0.0,
+            0.0,
+            0.213 - 0.213 * cos + 0.143 * sin,
+            0.715 + 0.285 * cos + 0.140 * sin,
+            0.072 - 0.072 * cos - 0.283 * sin,
+            0.0,
+            0.0,
+            0.213 - 0.213 * cos - 0.787 * sin,
+            0.715 - 0.715 * cos + 0.715 * sin,
+            0.072 + 0.928 * cos + 0.072 * sin,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+        ]);
+        cm.post_concat(&m);
+    }
+
+    if ca.brightness.abs() > 1e-4 {
+        cm.post_translate(ca.brightness, ca.brightness, ca.brightness, 0.0);
+    }
+
+    if let Some(raw) = &ca.matrix {
+        let mut m = ColorMatrix::default();
+        m.set_row_major(raw);
+        cm.post_concat(&m);
+    }
+
+    color_filters::matrix(&cm, None)
+}
+
+fn make_fill_paint(
+    fill: &EvaluatedFill,
+    fctx: FrameDrawCtx,
+    res_w: f32,
+    res_h: f32,
+    state: &mut ThreadDrawState,
+) -> Paint {
     let mut paint = Paint::default();
     paint.set_anti_alias(true);
     paint.set_style(paint::Style::Fill);
@@ -269,6 +446,43 @@ fn make_fill_paint(fill: &EvaluatedFill) -> Paint {
                 paint.set_shader(sh);
             }
         }
+        EvaluatedFill::ImagePattern {
+            asset_id,
+            tile_x,
+            tile_y,
+            scale_x,
+            scale_y,
+            offset_x,
+            offset_y,
+            rotation_deg,
+        } => {
+            if let Some(img) = state.raster_images.get(asset_id) {
+                let mut mat = Matrix::new_identity();
+                mat.post_scale((*scale_x, *scale_y), None);
+                if rotation_deg.abs() > 1e-4 {
+                    mat.post_rotate(*rotation_deg, None);
+                }
+                if offset_x.abs() > 1e-4 || offset_y.abs() > 1e-4 {
+                    mat.post_translate((*offset_x, *offset_y));
+                }
+                let sampling =
+                    SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear);
+                if let Some(sh) = img.to_shader(
+                    (to_sk_tile_mode(*tile_x), to_sk_tile_mode(*tile_y)),
+                    sampling,
+                    Some(&mat),
+                ) {
+                    paint.set_shader(sh);
+                }
+            }
+        }
+        EvaluatedFill::Sksl(spec) => {
+            if let Some(builder) = build_sksl_shader_builder(spec, fctx, res_w, res_h, state) {
+                if let Some(sh) = builder.make_shader(&Matrix::new_identity()) {
+                    paint.set_shader(sh);
+                }
+            }
+        }
     }
     paint
 }
@@ -293,25 +507,190 @@ fn make_stroke_paint(stroke: &EvaluatedStroke) -> Option<Paint> {
         StrokeJoin::Bevel => paint::Join::Bevel,
     });
     if stroke.dash.len() >= 2 {
-        if let Some(pe) = dash_path_effect::new(&stroke.dash, 0.0) {
+        if let Some(pe) = dash_path_effect::new(&stroke.dash, stroke.dash_offset) {
             paint.set_path_effect(pe);
         }
     }
     Some(paint)
 }
 
-#[inline]
-fn apply_transform(canvas: &Canvas, t: &EvaluatedTransform) {
-    canvas.translate((t.x, t.y));
-    if t.rotation_deg.abs() > 1e-4 || (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4 {
-        canvas.translate((t.anchor_x, t.anchor_y));
-        if t.rotation_deg.abs() > 1e-4 {
-            canvas.rotate(t.rotation_deg, None);
+/// Extracts sub-path segment `[trim_start, trim_end]` shifted by `trim_offset` across all contours
+/// using Skia's native `PathMeasure`.
+fn trim_skia_path(path: &Path, trim_start: f32, trim_end: f32, trim_offset: f32) -> Path {
+    let a = trim_start.min(trim_end).clamp(0.0, 1.0);
+    let b = trim_start.max(trim_end).clamp(0.0, 1.0);
+    if a <= 1e-4 && b >= 1.0 - 1e-4 && trim_offset.abs() <= 1e-4 {
+        return path.clone();
+    }
+    if (b - a) <= 1e-5 {
+        return Path::new();
+    }
+
+    // Pass 1: measure total length across all contours
+    let mut total_len = 0.0f32;
+    {
+        let mut pm = PathMeasure::new(path, false, None);
+        loop {
+            total_len += pm.length();
+            if !pm.next_contour() {
+                break;
+            }
         }
-        if (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4 {
-            canvas.scale((t.scale_x, t.scale_y));
+    }
+    if total_len <= 1e-5 {
+        return Path::new();
+    }
+
+    // Compute 1 or 2 normalized intervals in [0.0, 1.0] after wrapping `trim_offset`
+    let span = (b - a).min(1.0);
+    let start_n = (a + trim_offset).rem_euclid(1.0);
+    let end_n = start_n + span;
+    let mut intervals = [(0.0f32, 0.0f32); 2];
+    let n_intervals = if end_n <= 1.0 + 1e-5 {
+        intervals[0] = (start_n * total_len, end_n.min(1.0) * total_len);
+        1
+    } else {
+        intervals[0] = (start_n * total_len, total_len);
+        intervals[1] = (0.0, (end_n - 1.0).min(1.0) * total_len);
+        2
+    };
+
+    // Pass 2: extract matching segments across contours
+    let mut pb = PathBuilder::default();
+    for &(seg_start, seg_end) in &intervals[..n_intervals] {
+        let mut pm = PathMeasure::new(path, false, None);
+        let mut cursor = 0.0f32;
+        loop {
+            let clen = pm.length();
+            let c_end = cursor + clen;
+            if clen > 0.0 && seg_end > cursor && seg_start < c_end {
+                let local_s = (seg_start - cursor).max(0.0);
+                let local_e = (seg_end - cursor).min(clen);
+                if local_e > local_s {
+                    pm.get_segment(local_s, local_e, &mut pb, true);
+                }
+            }
+            cursor = c_end;
+            if !pm.next_contour() {
+                break;
+            }
+        }
+    }
+    pb.detach()
+}
+
+fn default_corner_pin_src(layer: &EvaluatedLayer, fctx: FrameDrawCtx, state: &mut ThreadDrawState) -> [Point; 4] {
+    let rect = match &layer.kind {
+        EvaluatedLayerKind::Rect { width, height, .. }
+        | EvaluatedLayerKind::Image { width, height, .. }
+        | EvaluatedLayerKind::ImageSequence { width, height, .. }
+        | EvaluatedLayerKind::Video { width, height, .. } => Rect::from_wh(*width, *height),
+        EvaluatedLayerKind::Circle { radius, .. } => {
+            Rect::from_ltrb(-*radius, -*radius, *radius, *radius)
+        }
+        _ => compute_layer_local_bounds(layer, state)
+            .unwrap_or_else(|| Rect::from_wh(fctx.scene_w as f32, fctx.scene_h as f32)),
+    };
+    [
+        Point::new(rect.left, rect.top),
+        Point::new(rect.right, rect.top),
+        Point::new(rect.right, rect.bottom),
+        Point::new(rect.left, rect.bottom),
+    ]
+}
+
+#[inline]
+fn apply_transform(
+    canvas: &Canvas,
+    layer: &EvaluatedLayer,
+    fctx: FrameDrawCtx,
+    state: &mut ThreadDrawState,
+) {
+    let t = &layer.transform;
+    canvas.translate((t.x, t.y));
+
+    let has_3d = t.perspective > 1e-2
+        || t.rotate_x_deg.abs() > 1e-4
+        || t.rotate_y_deg.abs() > 1e-4
+        || t.z.abs() > 1e-4;
+    let has_skew = t.skew_x_deg.abs() > 1e-4 || t.skew_y_deg.abs() > 1e-4;
+    let has_2d =
+        t.rotation_deg.abs() > 1e-4 || (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4;
+
+    if has_3d || has_skew || has_2d {
+        canvas.translate((t.anchor_x, t.anchor_y));
+        if has_3d {
+            // Compose CSS Transforms Level 2 3D transform around anchor using Skia M44
+            let mut m = if t.perspective > 1e-2 {
+                M44::row_major(&[
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.0, 0.0, -1.0 / t.perspective, 1.0,
+                ])
+            } else {
+                M44::new_identity()
+            };
+            if t.z.abs() > 1e-4 {
+                m = M44::concat(&m, &M44::translate(0.0, 0.0, t.z));
+            }
+            if t.rotate_y_deg.abs() > 1e-4 {
+                m = M44::concat(&m, &M44::rotate(V3::new(0.0, 1.0, 0.0), t.rotate_y_deg.to_radians()));
+            }
+            if t.rotate_x_deg.abs() > 1e-4 {
+                m = M44::concat(&m, &M44::rotate(V3::new(1.0, 0.0, 0.0), t.rotate_x_deg.to_radians()));
+            }
+            if t.rotation_deg.abs() > 1e-4 {
+                m = M44::concat(&m, &M44::rotate(V3::new(0.0, 0.0, 1.0), t.rotation_deg.to_radians()));
+            }
+            if has_skew {
+                let sx = t.skew_x_deg.to_radians().tan();
+                let sy = t.skew_y_deg.to_radians().tan();
+                let skew_m = M44::row_major(&[
+                    1.0, sx, 0.0, 0.0,
+                    sy, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0,
+                ]);
+                m = M44::concat(&m, &skew_m);
+            }
+            if (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4 {
+                m = M44::concat(&m, &M44::scale(t.scale_x, t.scale_y, 1.0));
+            }
+            canvas.concat_44(&m);
+        } else {
+            if t.rotation_deg.abs() > 1e-4 {
+                canvas.rotate(t.rotation_deg, None);
+            }
+            if has_skew {
+                canvas.skew((t.skew_x_deg.to_radians().tan(), t.skew_y_deg.to_radians().tan()));
+            }
+            if (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4 {
+                canvas.scale((t.scale_x, t.scale_y));
+            }
         }
         canvas.translate((-t.anchor_x, -t.anchor_y));
+    }
+
+    if let Some(cp) = &t.corner_pin {
+        let src_pts = match &cp.src {
+            Some(s) => [
+                Point::new(s[0].x, s[0].y),
+                Point::new(s[1].x, s[1].y),
+                Point::new(s[2].x, s[2].y),
+                Point::new(s[3].x, s[3].y),
+            ],
+            None => default_corner_pin_src(layer, fctx, state),
+        };
+        let dst_pts = [
+            Point::new(cp.dst[0].x, cp.dst[0].y),
+            Point::new(cp.dst[1].x, cp.dst[1].y),
+            Point::new(cp.dst[2].x, cp.dst[2].y),
+            Point::new(cp.dst[3].x, cp.dst[3].y),
+        ];
+        if let Some(mat) = Matrix::from_poly_to_poly(&src_pts, &dst_pts) {
+            canvas.concat(&mat);
+        }
     }
 }
 
@@ -324,6 +703,13 @@ pub fn draw_evaluated_frame(
     video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
     mut gpu_ctx: Option<&mut DirectContext>,
 ) {
+    let fctx = FrameDrawCtx {
+        frame: eval.frame,
+        fps: eval.fps,
+        scene_w: eval.width,
+        scene_h: eval.height,
+        scale,
+    };
     canvas.save();
     canvas.reset_matrix();
     match eval.background {
@@ -336,9 +722,7 @@ pub fn draw_evaluated_frame(
         draw_layer(
             canvas,
             layer,
-            eval.width,
-            eval.height,
-            scale,
+            fctx,
             assets,
             state,
             video_frames,
@@ -353,21 +737,19 @@ pub fn draw_evaluated_frame(
 fn draw_layer(
     canvas: &Canvas,
     layer: &EvaluatedLayer,
-    scene_w: u32,
-    scene_h: u32,
-    scale: f32,
+    fctx: FrameDrawCtx,
     assets: &AssetPool,
     state: &mut ThreadDrawState,
     video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
     mut gpu_ctx: Option<&mut DirectContext>,
 ) {
     canvas.save();
-    apply_transform(canvas, &layer.transform);
+    apply_transform(canvas, layer, fctx, state);
 
     // Check cross-thread shared LRU cacheLayer first (baked in local space at tight bounds,
     // preserving both this layer's animated transform and any parent Group transform!)
     if let Some(cache_key) = &layer.cache_key {
-        let scaled_key = format!("{cache_key}@{scale:.3}");
+        let scaled_key = format!("{cache_key}@{:.3}", fctx.scale);
         if !state.cached_layers.contains_key(&scaled_key) {
             if let Some(entry) = assets.layer_cache.get(&scaled_key) {
                 if let Some(sk_img) = entry.image.to_skia_image() {
@@ -382,18 +764,18 @@ fn draw_layer(
                     let bh = b.height();
                     bw > 0.0
                         && bh > 0.0
-                        && bw <= (scene_w as f32) * 2.0
-                        && bh <= (scene_h as f32) * 2.0
+                        && bw <= (fctx.scene_w as f32) * 2.0
+                        && bh <= (fctx.scene_h as f32) * 2.0
                 });
                 let (origin_x, origin_y, pw, ph) = if let Some(b) = bounds {
                     let ox = b.left.floor();
                     let oy = b.top.floor();
-                    let w = ((b.right.ceil() - ox) * scale).ceil().max(1.0) as u32;
-                    let h = ((b.bottom.ceil() - oy) * scale).ceil().max(1.0) as u32;
+                    let w = ((b.right.ceil() - ox) * fctx.scale).ceil().max(1.0) as u32;
+                    let h = ((b.bottom.ceil() - oy) * fctx.scale).ceil().max(1.0) as u32;
                     (ox, oy, w, h)
                 } else {
-                    let w = ((scene_w as f32) * scale).round().max(1.0) as u32;
-                    let h = ((scene_h as f32) * scale).round().max(1.0) as u32;
+                    let w = ((fctx.scene_w as f32) * fctx.scale).round().max(1.0) as u32;
+                    let h = ((fctx.scene_h as f32) * fctx.scale).round().max(1.0) as u32;
                     (0.0, 0.0, w, h)
                 };
 
@@ -406,14 +788,12 @@ fn draw_layer(
                 if let Some(mut off) = surfaces::raster(&info, None, None) {
                     let off_canvas = off.canvas();
                     off_canvas.clear(Color::TRANSPARENT);
-                    off_canvas.scale((scale, scale));
+                    off_canvas.scale((fctx.scale, fctx.scale));
                     off_canvas.translate((-origin_x, -origin_y));
-                    draw_layer_local_content(
+                    draw_layer_with_matte(
                         off_canvas,
                         layer,
-                        scene_w,
-                        scene_h,
-                        scale,
+                        fctx,
                         1.0,
                         BlendMode::SrcOver,
                         assets,
@@ -431,7 +811,7 @@ fn draw_layer(
                             let entry = Arc::new(CachedLayerEntry {
                                 origin_x,
                                 origin_y,
-                                scale,
+                                scale: fctx.scale,
                                 image: shared,
                             });
                             if let Some(sk_img) = entry.image.to_skia_image() {
@@ -460,12 +840,10 @@ fn draw_layer(
         }
     }
 
-    draw_layer_local_content(
+    draw_layer_with_matte(
         canvas,
         layer,
-        scene_w,
-        scene_h,
-        scale,
+        fctx,
         layer.transform.opacity,
         layer.blend_mode,
         assets,
@@ -474,6 +852,77 @@ fn draw_layer(
         gpu_ctx,
     );
     canvas.restore();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_layer_with_matte(
+    canvas: &Canvas,
+    layer: &EvaluatedLayer,
+    fctx: FrameDrawCtx,
+    effective_opacity: f32,
+    effective_blend: BlendMode,
+    assets: &AssetPool,
+    state: &mut ThreadDrawState,
+    video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
+    mut gpu_ctx: Option<&mut DirectContext>,
+) {
+    let Some(matte) = &layer.matte else {
+        draw_layer_local_content(
+            canvas,
+            layer,
+            fctx,
+            effective_opacity,
+            effective_blend,
+            assets,
+            state,
+            video_frames,
+            gpu_ctx,
+        );
+        return;
+    };
+
+    // Isolate host layer so DstIn / DstOut matte compositing only affects this layer,
+    // while carrying the host layer's opacity & blend mode when restoring back onto the scene.
+    let mut outer_paint = Paint::default();
+    outer_paint.set_alpha_f(effective_opacity.clamp(0.0, 1.0));
+    outer_paint.set_blend_mode(to_sk_blend(effective_blend));
+    canvas.save_layer(&SaveLayerRec::default().paint(&outer_paint));
+
+    draw_layer_local_content(
+        canvas,
+        layer,
+        fctx,
+        1.0,
+        BlendMode::SrcOver,
+        assets,
+        state,
+        video_frames,
+        gpu_ctx.as_deref_mut(),
+    );
+
+    let mut matte_paint = Paint::default();
+    match matte.mode {
+        MatteMode::Alpha => {
+            matte_paint.set_blend_mode(SkBlendMode::DstIn);
+        }
+        MatteMode::AlphaInverted => {
+            matte_paint.set_blend_mode(SkBlendMode::DstOut);
+        }
+        MatteMode::Luma => {
+            matte_paint.set_blend_mode(SkBlendMode::DstIn);
+            matte_paint.set_color_filter(ColorFilter::luma());
+        }
+        MatteMode::LumaInverted => {
+            matte_paint.set_blend_mode(SkBlendMode::DstOut);
+            matte_paint.set_color_filter(ColorFilter::luma());
+        }
+    }
+    canvas.save_layer(&SaveLayerRec::default().paint(&matte_paint));
+    if let Some(ml) = &matte.layer {
+        draw_layer(canvas, ml, fctx, assets, state, video_frames, gpu_ctx);
+    }
+    canvas.restore(); // composites matte into host layer
+    canvas.restore(); // composites matted host layer into scene
 }
 
 fn compute_layer_local_bounds(layer: &EvaluatedLayer, state: &mut ThreadDrawState) -> Option<Rect> {
@@ -488,6 +937,7 @@ fn compute_layer_local_bounds(layer: &EvaluatedLayer, state: &mut ThreadDrawStat
             Rect::from_ltrb(-r, -r, r, r)
         }
         EvaluatedLayerKind::Image { width, height, .. }
+        | EvaluatedLayerKind::ImageSequence { width, height, .. }
         | EvaluatedLayerKind::Video { width, height, .. } => Rect::from_wh(*width, *height),
         EvaluatedLayerKind::Polygon { points, stroke, .. } => {
             if points.is_empty() {
@@ -558,22 +1008,30 @@ fn compute_layer_local_bounds(layer: &EvaluatedLayer, state: &mut ThreadDrawStat
         EvaluatedLayerKind::Group { .. } => return None,
     };
 
-    // Expand generously for blur sigma and drop shadow so filter halos are never clipped
-    let blur_pad = if layer.blur_sigma > 0.01 {
+    // Expand generously for blur, outline, SkSL displacement, and drop shadow so halos never clip
+    let mut extra_pad = if layer.blur_sigma > 0.01 {
         layer.blur_sigma * 3.5 + 4.0
     } else {
         0.0
     };
-    let mut left = base.left - blur_pad;
-    let mut top = base.top - blur_pad;
-    let mut right = base.right + blur_pad;
-    let mut bottom = base.bottom + blur_pad;
+    if let Some(ol) = &layer.outline {
+        extra_pad += ol.width + ol.blur * 3.5 + 4.0;
+    }
+    if let Some(sh) = &layer.shader {
+        if sh.sample_radius > 0.0 {
+            extra_pad += sh.sample_radius + 4.0;
+        }
+    }
+    let mut left = base.left - extra_pad;
+    let mut top = base.top - extra_pad;
+    let mut right = base.right + extra_pad;
+    let mut bottom = base.bottom + extra_pad;
     if let Some(sh) = &layer.shadow {
         let sh_pad = sh.blur * 3.5 + 4.0;
-        left = left.min(base.left + sh.offset_x - sh_pad);
-        top = top.min(base.top + sh.offset_y - sh_pad);
-        right = right.max(base.right + sh.offset_x + sh_pad);
-        bottom = bottom.max(base.bottom + sh.offset_y + sh_pad);
+        left = left.min(base.left + sh.offset_x - sh_pad - extra_pad);
+        top = top.min(base.top + sh.offset_y - sh_pad - extra_pad);
+        right = right.max(base.right + sh.offset_x + sh_pad + extra_pad);
+        bottom = bottom.max(base.bottom + sh.offset_y + sh_pad + extra_pad);
     }
     base = Rect::from_ltrb(left, top, right, bottom);
     Some(base)
@@ -583,9 +1041,7 @@ fn compute_layer_local_bounds(layer: &EvaluatedLayer, state: &mut ThreadDrawStat
 fn draw_layer_local_content(
     canvas: &Canvas,
     layer: &EvaluatedLayer,
-    scene_w: u32,
-    scene_h: u32,
-    scale: f32,
+    fctx: FrameDrawCtx,
     effective_opacity: f32,
     effective_blend: BlendMode,
     assets: &AssetPool,
@@ -593,39 +1049,76 @@ fn draw_layer_local_content(
     video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
     mut gpu_ctx: Option<&mut DirectContext>,
 ) {
-    // Clip mask
+    // Animated & invertible clip mask (ClipOp::Intersect or ClipOp::Difference)
     if let Some(clip) = &layer.clip {
         match clip {
-            ClipSpec::Rect {
+            EvaluatedClip::Rect {
                 x,
                 y,
                 width,
                 height,
                 radius,
+                invert,
             } => {
-                let rect = Rect::from_xywh(*x, *y, *width, *height);
-                if *radius > 0.0 {
-                    let rr = RRect::new_rect_xy(rect, *radius, *radius);
-                    canvas.clip_rrect(rr, ClipOp::Intersect, true);
+                let op = if *invert {
+                    ClipOp::Difference
                 } else {
-                    canvas.clip_rect(rect, ClipOp::Intersect, true);
+                    ClipOp::Intersect
+                };
+                if *width <= 0.0 || *height <= 0.0 {
+                    if !*invert {
+                        canvas.clip_rect(Rect::from_wh(0.0, 0.0), ClipOp::Intersect, false);
+                    }
+                } else {
+                    let rect = Rect::from_xywh(*x, *y, *width, *height);
+                    if *radius > 0.0 {
+                        let rr = RRect::new_rect_xy(rect, *radius, *radius);
+                        canvas.clip_rrect(rr, op, true);
+                    } else {
+                        canvas.clip_rect(rect, op, true);
+                    }
                 }
             }
-            ClipSpec::Circle { cx, cy, radius } => {
-                let path = Path::circle((*cx, *cy), *radius, None);
-                canvas.clip_path(&path, ClipOp::Intersect, true);
+            EvaluatedClip::Circle {
+                cx,
+                cy,
+                radius,
+                invert,
+            } => {
+                let op = if *invert {
+                    ClipOp::Difference
+                } else {
+                    ClipOp::Intersect
+                };
+                if *radius <= 0.0 {
+                    if !*invert {
+                        canvas.clip_rect(Rect::from_wh(0.0, 0.0), ClipOp::Intersect, false);
+                    }
+                } else {
+                    let path = Path::circle((*cx, *cy), *radius, None);
+                    canvas.clip_path(&path, op, true);
+                }
             }
-            ClipSpec::SvgPath { d } => {
+            EvaluatedClip::SvgPath { d, invert } => {
+                let op = if *invert {
+                    ClipOp::Difference
+                } else {
+                    ClipOp::Intersect
+                };
                 if let Some(path) = state.get_or_parse_svg_path(d) {
-                    canvas.clip_path(&path, ClipOp::Intersect, true);
+                    canvas.clip_path(&path, op, true);
                 }
             }
         }
     }
 
-    // Fast path for Rect/Circle drop shadows using Skia's built-in MaskFilter::blur (analytical 9-patch RRect blur,
-    // avoiding full offscreen save_layer allocation + 2D convolution on CPU!).
+    let has_advanced_filter =
+        layer.color_adjust.is_some() || layer.outline.is_some() || layer.shader.is_some();
+
+    // Fast path for simple Rect/Circle drop shadows using Skia's built-in MaskFilter::blur
+    // (disabled when color_adjust / outline / SkSL shader filters are active).
     let fast_shape_shadow = layer.shadow.is_some()
+        && !has_advanced_filter
         && layer.blur_sigma <= 0.01
         && effective_opacity >= 0.999
         && effective_blend == BlendMode::SrcOver
@@ -635,10 +1128,10 @@ fn draw_layer_local_content(
                 | EvaluatedLayerKind::Circle { fill: Some(_), .. }
         );
 
-    // Composite layer when opacity < 1, non-default blend mode, blur, or general drop shadow is active
     let needs_save_layer = effective_opacity < 0.999
         || effective_blend != BlendMode::SrcOver
         || layer.blur_sigma > 0.01
+        || has_advanced_filter
         || (layer.shadow.is_some() && !fast_shape_shadow);
 
     if fast_shape_shadow {
@@ -668,14 +1161,48 @@ fn draw_layer_local_content(
         }
     }
 
+    let tight_bounds = compute_layer_local_bounds(layer, state);
+    let (res_w, res_h) = match &tight_bounds {
+        Some(b) if b.width() > 0.0 && b.height() > 0.0 => (b.width(), b.height()),
+        _ => (fctx.scene_w as f32, fctx.scene_h as f32),
+    };
+
     if needs_save_layer {
         let mut layer_paint = Paint::default();
         layer_paint.set_alpha_f(effective_opacity.clamp(0.0, 1.0));
         layer_paint.set_blend_mode(to_sk_blend(effective_blend));
 
+        // Composable Skia ImageFilter graph: ColorAdjust -> Blur -> Dilate Outline -> SkSL Shader -> DropShadow
         let mut img_filter = None;
+        if let Some(ca) = &layer.color_adjust {
+            let cf = build_color_adjust_filter(ca);
+            img_filter = image_filters::color_filter(cf, img_filter, None);
+        }
         if layer.blur_sigma > 0.01 {
-            img_filter = image_filters::blur((layer.blur_sigma, layer.blur_sigma), None, None, None);
+            img_filter = image_filters::blur((layer.blur_sigma, layer.blur_sigma), None, img_filter, None);
+        }
+        if let Some(ol) = &layer.outline {
+            let mut dilated = image_filters::dilate((ol.width, ol.width), img_filter.clone(), None);
+            if ol.blur > 0.01 {
+                dilated = image_filters::blur((ol.blur, ol.blur), None, dilated, None);
+            }
+            if let Some(tint_cf) = color_filters::blend(to_sk_color(ol.color), SkBlendMode::SrcIn) {
+                let colored = image_filters::color_filter(tint_cf, dilated, None);
+                img_filter = image_filters::merge([colored, img_filter], None);
+            }
+        }
+        if let Some(sksl) = &layer.shader {
+            if let Some(builder) = build_sksl_shader_builder(sksl, fctx, res_w, res_h, state) {
+                if let Some(rf) = image_filters::runtime_shader_with_options(
+                    &builder,
+                    sksl.sample_radius,
+                    &sksl.child_name,
+                    img_filter.clone(),
+                    false,
+                ) {
+                    img_filter = Some(rf);
+                }
+            }
         }
         if let Some(sh) = &layer.shadow {
             img_filter = image_filters::drop_shadow(
@@ -690,7 +1217,6 @@ fn draw_layer_local_content(
         if let Some(f) = img_filter {
             layer_paint.set_image_filter(f);
         }
-        let tight_bounds = compute_layer_local_bounds(layer, state);
         let rec = match &tight_bounds {
             Some(b) => SaveLayerRec::default().bounds(b).paint(&layer_paint),
             None => SaveLayerRec::default().paint(&layer_paint),
@@ -704,9 +1230,7 @@ fn draw_layer_local_content(
                 draw_layer(
                     canvas,
                     ch,
-                    scene_w,
-                    scene_h,
-                    scale,
+                    fctx,
                     assets,
                     state,
                     video_frames,
@@ -725,14 +1249,16 @@ fn draw_layer_local_content(
             if *radius > 0.0 {
                 let rr = RRect::new_rect_xy(rect, *radius, *radius);
                 if let Some(f) = fill {
-                    canvas.draw_rrect(rr, &make_fill_paint(f));
+                    let p = make_fill_paint(f, fctx, *width, *height, state);
+                    canvas.draw_rrect(rr, &p);
                 }
                 if let Some(s) = stroke.as_ref().and_then(make_stroke_paint) {
                     canvas.draw_rrect(rr, &s);
                 }
             } else {
                 if let Some(f) = fill {
-                    canvas.draw_rect(rect, &make_fill_paint(f));
+                    let p = make_fill_paint(f, fctx, *width, *height, state);
+                    canvas.draw_rect(rect, &p);
                 }
                 if let Some(s) = stroke.as_ref().and_then(make_stroke_paint) {
                     canvas.draw_rect(rect, &s);
@@ -745,7 +1271,9 @@ fn draw_layer_local_content(
             stroke,
         } => {
             if let Some(f) = fill {
-                canvas.draw_circle((0.0, 0.0), *radius, &make_fill_paint(f));
+                let d = (*radius * 2.0).max(1.0);
+                let p = make_fill_paint(f, fctx, d, d, state);
+                canvas.draw_circle((0.0, 0.0), *radius, &p);
             }
             if let Some(s) = stroke.as_ref().and_then(make_stroke_paint) {
                 canvas.draw_circle((0.0, 0.0), *radius, &s);
@@ -754,24 +1282,38 @@ fn draw_layer_local_content(
         EvaluatedLayerKind::Polygon {
             points,
             closed,
+            trim_start,
+            trim_end,
+            trim_offset,
             fill,
             stroke,
         } => {
             if points.len() >= 2 {
                 let sk_pts: Vec<Point> = points.iter().map(|p| Point::new(p.x, p.y)).collect();
-                let path = Path::polygon(&sk_pts, *closed, None, None);
+                let raw_path = Path::polygon(&sk_pts, *closed, None, None);
+                let path = trim_skia_path(&raw_path, *trim_start, *trim_end, *trim_offset);
                 if let Some(f) = fill {
-                    canvas.draw_path(&path, &make_fill_paint(f));
+                    let p = make_fill_paint(f, fctx, res_w, res_h, state);
+                    canvas.draw_path(&path, &p);
                 }
                 if let Some(s) = stroke.as_ref().and_then(make_stroke_paint) {
                     canvas.draw_path(&path, &s);
                 }
             }
         }
-        EvaluatedLayerKind::Path { d, fill, stroke } => {
-            if let Some(path) = state.get_or_parse_svg_path(d) {
+        EvaluatedLayerKind::Path {
+            d,
+            trim_start,
+            trim_end,
+            trim_offset,
+            fill,
+            stroke,
+        } => {
+            if let Some(raw_path) = state.get_or_parse_svg_path(d) {
+                let path = trim_skia_path(&raw_path, *trim_start, *trim_end, *trim_offset);
                 if let Some(f) = fill {
-                    canvas.draw_path(&path, &make_fill_paint(f));
+                    let p = make_fill_paint(f, fctx, res_w, res_h, state);
+                    canvas.draw_path(&path, &p);
                 }
                 if let Some(s) = stroke.as_ref().and_then(make_stroke_paint) {
                     canvas.draw_path(&path, &s);
@@ -820,6 +1362,8 @@ fn draw_layer_local_content(
             height,
             fit,
             radius,
+            src_rect,
+            sprite_sheet,
         } => {
             canvas.save();
             let rect = Rect::from_wh(*width, *height);
@@ -829,12 +1373,43 @@ fn draw_layer_local_content(
                 canvas.clip_rect(rect, ClipOp::Intersect, true);
             }
             if let Some(img) = state.raster_images.get(asset_id) {
-                draw_fitted_image(canvas, img, *width, *height, *fit);
+                let crop = resolve_image_src_rect(img, src_rect.as_ref(), sprite_sheet.as_ref());
+                draw_fitted_image(canvas, img, *width, *height, *fit, crop);
             } else if let Some(dom) = state.get_svg_dom(asset_id, assets) {
                 dom.set_container_size(Size::new(*width, *height));
                 dom.render(canvas);
             }
             canvas.restore();
+        }
+        EvaluatedLayerKind::ImageSequence {
+            asset_id,
+            width,
+            height,
+            fit,
+            radius,
+            frame_index,
+            src_rect,
+        } => {
+            if let Some(idx) = *frame_index {
+                if let Some(shared) = assets.load_sequence_frame(asset_id, idx) {
+                    if let Some(img) = shared.to_skia_image() {
+                        canvas.save();
+                        let rect = Rect::from_wh(*width, *height);
+                        if *radius > 0.0 {
+                            canvas.clip_rrect(
+                                RRect::new_rect_xy(rect, *radius, *radius),
+                                ClipOp::Intersect,
+                                true,
+                            );
+                        } else {
+                            canvas.clip_rect(rect, ClipOp::Intersect, true);
+                        }
+                        let crop = resolve_image_src_rect(&img, src_rect.as_ref(), None);
+                        draw_fitted_image(canvas, &img, *width, *height, *fit, crop);
+                        canvas.restore();
+                    }
+                }
+            }
         }
         EvaluatedLayerKind::Video {
             asset_id,
@@ -866,7 +1441,7 @@ fn draw_layer_local_content(
                     } else {
                         canvas.clip_rect(rect, ClipOp::Intersect, true);
                     }
-                    draw_fitted_image(canvas, &img, *width, *height, *fit);
+                    draw_fitted_image(canvas, &img, *width, *height, *fit, None);
                     canvas.restore();
                 }
             }
@@ -878,9 +1453,40 @@ fn draw_layer_local_content(
     }
 }
 
-fn draw_fitted_image(canvas: &Canvas, img: &Image, dst_w: f32, dst_h: f32, fit: FitMode) {
-    let iw = img.width() as f32;
-    let ih = img.height() as f32;
+fn resolve_image_src_rect(
+    img: &Image,
+    src_rect: Option<&EvaluatedSourceRect>,
+    sprite_sheet: Option<&EvaluatedSpriteSheet>,
+) -> Option<Rect> {
+    if let Some(r) = src_rect {
+        if r.width > 0.0 && r.height > 0.0 {
+            return Some(Rect::from_xywh(r.x, r.y, r.width, r.height));
+        }
+    }
+    if let Some(ss) = sprite_sheet {
+        let cols = ss.cols.max(1);
+        let rows = ss.rows.max(1);
+        let cw = (img.width() as f32) / (cols as f32);
+        let ch = (img.height() as f32) / (rows as f32);
+        let col = ss.cell_index % cols;
+        let row = (ss.cell_index / cols).min(rows - 1);
+        return Some(Rect::from_xywh((col as f32) * cw, (row as f32) * ch, cw, ch));
+    }
+    None
+}
+
+fn draw_fitted_image(
+    canvas: &Canvas,
+    img: &Image,
+    dst_w: f32,
+    dst_h: f32,
+    fit: FitMode,
+    src_rect: Option<Rect>,
+) {
+    let (iw, ih) = match &src_rect {
+        Some(r) => (r.width(), r.height()),
+        None => (img.width() as f32, img.height() as f32),
+    };
     if iw <= 0.0 || ih <= 0.0 || dst_w <= 0.0 || dst_h <= 0.0 {
         return;
     }
@@ -899,8 +1505,14 @@ fn draw_fitted_image(canvas: &Canvas, img: &Image, dst_w: f32, dst_h: f32, fit: 
             Rect::from_xywh((dst_w - w) * 0.5, (dst_h - h) * 0.5, w, h)
         }
     };
-    let sampling = SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear);
-    canvas.draw_image_rect_with_sampling_options(img, None, dst, sampling, &Paint::default());
+    // Use SrcRectConstraint::Strict when cropping sprite sheets to prevent adjacent-cell bleed
+    let sampling = if src_rect.is_some() {
+        SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::None)
+    } else {
+        SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear)
+    };
+    let src_arg = src_rect.as_ref().map(|r| (r, SrcRectConstraint::Strict));
+    canvas.draw_image_rect_with_sampling_options(img, src_arg, dst, sampling, &Paint::default());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -917,7 +1529,7 @@ fn get_or_build_paragraph<'a>(
     align: TextAlign,
     letter_spacing: f32,
     stroke: Option<&EvaluatedStroke>,
-    shadow: Option<&DropShadowSpec>,
+    shadow: Option<&EvaluatedShadow>,
     max_lines: Option<usize>,
 ) -> &'a CachedParagraph {
     let key = ParagraphCacheKey {
@@ -947,7 +1559,7 @@ fn get_or_build_paragraph<'a>(
         },
         letter_spacing_bits: letter_spacing.to_bits(),
         stroke: stroke.map(StrokeCacheKey::from_eval),
-        shadow: shadow.map(ShadowCacheKey::from_spec),
+        shadow: shadow.map(ShadowCacheKey::from_eval),
         max_lines,
     };
 
@@ -987,7 +1599,7 @@ fn build_cached_paragraph(
     align: TextAlign,
     letter_spacing: f32,
     stroke: Option<&EvaluatedStroke>,
-    shadow: Option<&DropShadowSpec>,
+    shadow: Option<&EvaluatedShadow>,
     max_lines: Option<usize>,
 ) -> CachedParagraph {
     let layout_width = max_width.unwrap_or(10_000.0);

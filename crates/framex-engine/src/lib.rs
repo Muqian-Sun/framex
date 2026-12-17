@@ -18,8 +18,8 @@ use framex_media::{
     MediaError, MixedAudio, VideoDecoderPool, VideoStreamEncoder,
 };
 use framex_render::{
-    compose_grid_png, encode_rgba_png, probe_gpu, ActiveBackend, AssetPool, DecodedVideoFrame,
-    RenderError, RenderSession,
+    compose_grid_png, encode_rgba_png, probe_gpu, validate_scene_sksl, ActiveBackend, AssetPool,
+    DecodedVideoFrame, RenderError, RenderSession,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -130,7 +130,9 @@ impl SessionAssetCache {
 }
 
 fn asset_fingerprint(scene: &SceneDocument, cache_budget_mb: usize) -> String {
-    let mut parts = Vec::with_capacity(scene.images.len() + scene.fonts.len() + 2);
+    let mut parts = Vec::with_capacity(
+        scene.images.len() + scene.image_sequences.len() + scene.fonts.len() + 2,
+    );
     parts.push(format!("b:{cache_budget_mb}"));
     for img in &scene.images {
         let mtime = fs::metadata(&img.path)
@@ -140,6 +142,17 @@ fn asset_fingerprint(scene: &SceneDocument, cache_budget_mb: usize) -> String {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         parts.push(format!("i:{}={}@{}", img.id, img.path, mtime));
+    }
+    for seq in &scene.image_sequences {
+        let first = seq.resolve_path(0).unwrap_or_default();
+        let last = seq.resolve_path(seq.frame_count().saturating_sub(1)).unwrap_or_default();
+        parts.push(format!(
+            "seq:{}={}#{}#{}",
+            seq.id,
+            seq.frame_count(),
+            first,
+            last
+        ));
     }
     for font in &scene.fonts {
         let mtime = fs::metadata(&font.path)
@@ -173,7 +186,9 @@ pub fn probe_host() -> HostProbeReport {
 }
 
 pub fn validate_document(scene: &SceneDocument, check_files: bool) -> Vec<Diagnostic> {
-    validate_scene(scene, check_files)
+    let mut diags = validate_scene(scene, check_files);
+    diags.extend(validate_scene_sksl(scene));
+    diags
 }
 
 fn fetch_video_frames_for_eval(
@@ -225,7 +240,7 @@ pub fn render_still_with_cache(
 ) -> Result<StillResult, EngineError> {
     init_ffmpeg_logging();
     let t0 = Instant::now();
-    let diags = validate_scene(scene, true);
+    let diags = validate_document(scene, true);
     if !diags.is_empty() {
         return Err(EngineError::Validation(diags));
     }
@@ -314,7 +329,7 @@ pub fn render_grid_with_cache(
 ) -> Result<GridResult, EngineError> {
     init_ffmpeg_logging();
     let t0 = Instant::now();
-    let diags = validate_scene(scene, true);
+    let diags = validate_document(scene, true);
     if !diags.is_empty() {
         return Err(EngineError::Validation(diags));
     }
@@ -554,7 +569,7 @@ where
     init_ffmpeg_logging();
     let t0 = Instant::now();
 
-    let mut diags = validate_scene(scene, true);
+    let mut diags = validate_document(scene, true);
     diags.extend(validate_render_options(scene, options));
     if !diags.is_empty() {
         return Err(EngineError::Validation(diags));
@@ -1734,6 +1749,7 @@ mod tests {
             blend_mode: BlendMode::SrcOver,
             filter: None,
             clip: None,
+            matte: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(90.0),
@@ -1764,6 +1780,7 @@ mod tests {
                     blend_mode: BlendMode::SrcOver,
                     filter: None,
                     clip: None,
+                    matte: None,
                     kind: LayerKind::Video {
                         asset_id: va.id,
                         width: AnimatedNumber::constant(160.0),
@@ -1799,6 +1816,7 @@ mod tests {
             },
             fonts: vec![],
             images: vec![],
+            image_sequences: vec![],
             videos,
             audio_tracks: vec![],
             frame_keys: Some(frame_keys),
@@ -1964,6 +1982,7 @@ mod tests {
             background: Some(ColorRgba::BLACK),
             fonts: vec![],
             images: vec![],
+            image_sequences: vec![],
             videos: vec![],
             audio_tracks: vec![],
             frame_keys: None,
@@ -1978,6 +1997,7 @@ mod tests {
                     blend_mode: BlendMode::SrcOver,
                     filter: None,
                     clip: None,
+                    matte: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
@@ -1998,6 +2018,7 @@ mod tests {
                     blend_mode: BlendMode::SrcOver,
                     filter: None,
                     clip: None,
+                    matte: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
@@ -2052,6 +2073,7 @@ mod tests {
             background: Some(ColorRgba::BLACK),
             fonts: vec![],
             images: vec![],
+            image_sequences: vec![],
             videos: vec![VideoAsset {
                 id: "shared".into(),
                 path: clip_mp4.to_string_lossy().into(),
@@ -2069,6 +2091,7 @@ mod tests {
                     blend_mode: BlendMode::SrcOver,
                     filter: None,
                     clip: None,
+                    matte: None,
                     kind: LayerKind::Video {
                         asset_id: "shared".into(),
                         width: AnimatedNumber::constant(160.0),
@@ -2095,6 +2118,7 @@ mod tests {
                     blend_mode: BlendMode::SrcOver,
                     filter: None,
                     clip: None,
+                    matte: None,
                     kind: LayerKind::Video {
                         asset_id: "shared".into(),
                         width: AnimatedNumber::constant(160.0),
@@ -2200,6 +2224,7 @@ mod tests {
             background: Some(ColorRgba::new(12, 18, 32, 255)),
             fonts: vec![],
             images: vec![],
+            image_sequences: vec![],
             videos: vec![],
             audio_tracks: vec![],
             frame_keys: None,
@@ -2223,6 +2248,7 @@ mod tests {
                 blend_mode: BlendMode::SrcOver,
                 filter: None,
                 clip: None,
+                matte: None,
                 kind: LayerKind::Rect {
                     width: AnimatedNumber::constant(80.0),
                     height: AnimatedNumber::constant(80.0),

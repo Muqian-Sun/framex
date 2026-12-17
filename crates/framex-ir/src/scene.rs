@@ -134,6 +134,92 @@ pub struct ImageAsset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageSequenceAsset {
+    pub id: String,
+    /// Explicit ordered frame paths (takes precedence when non-empty).
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Optional printf-style path template such as "/dir/frame_%04d.png" or "/dir/frame_%d.png".
+    #[serde(default)]
+    pub path_template: Option<String>,
+    #[serde(default)]
+    pub start_number: u32,
+    #[serde(default)]
+    pub count: u32,
+}
+
+impl ImageSequenceAsset {
+    pub fn frame_count(&self) -> usize {
+        if !self.paths.is_empty() {
+            self.paths.len()
+        } else if self.path_template.is_some() {
+            self.count as usize
+        } else {
+            0
+        }
+    }
+
+    pub fn resolve_path(&self, index: usize) -> Option<String> {
+        if !self.paths.is_empty() {
+            return self.paths.get(index).cloned();
+        }
+        let tpl = self.path_template.as_deref()?;
+        if index >= self.count as usize {
+            return None;
+        }
+        let num = self.start_number.saturating_add(index as u32);
+        format_sequence_template(tpl, num)
+    }
+}
+
+/// Formats `%d` or `%0Nd` placeholders inside an image sequence path template.
+pub fn format_sequence_template(tpl: &str, num: u32) -> Option<String> {
+    let bytes = tpl.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+                i += 2;
+                continue;
+            }
+            let start = i;
+            let mut j = i + 1;
+            let mut zero_pad = false;
+            if j < bytes.len() && bytes[j] == b'0' {
+                zero_pad = true;
+                j += 1;
+            }
+            let digits_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'd' {
+                let width: usize = if j > digits_start {
+                    tpl[digits_start..j].parse().ok()?
+                } else {
+                    0
+                };
+                let formatted = if zero_pad && width > 0 {
+                    format!("{num:0>width$}")
+                } else if width > 0 {
+                    format!("{num:>width$}")
+                } else {
+                    num.to_string()
+                };
+                let mut out = String::with_capacity(tpl.len() + 8);
+                out.push_str(&tpl[..start]);
+                out.push_str(&formatted);
+                out.push_str(&tpl[j + 1..]);
+                return Some(out.replace("%%", "%"));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoAsset {
     pub id: String,
     pub path: String,
@@ -160,23 +246,66 @@ pub struct AudioTrack {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnimatedPoint2 {
+    #[serde(default = "anim_zero")]
+    pub x: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub y: AnimatedNumber,
+}
+
+impl AnimatedPoint2 {
+    pub fn constant(x: f64, y: f64) -> Self {
+        Self {
+            x: AnimatedNumber::constant(x),
+            y: AnimatedNumber::constant(y),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CornerPinSpec {
+    /// Optional source quad corners (TL, TR, BR, BL) in layer-local coordinates.
+    /// Defaults to [(0, 0), (w, 0), (w, h), (0, h)] derived from layer intrinsic bounds.
+    #[serde(default)]
+    pub src: Option<[Point2; 4]>,
+    /// Animatable destination quad corners (TL, TR, BR, BL) in layer-local coordinates.
+    pub dst: [AnimatedPoint2; 4],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransformSpec {
     #[serde(default = "anim_zero")]
     pub x: AnimatedNumber,
     #[serde(default = "anim_zero")]
     pub y: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub z: AnimatedNumber,
     #[serde(default = "anim_one")]
     pub scale_x: AnimatedNumber,
     #[serde(default = "anim_one")]
     pub scale_y: AnimatedNumber,
     #[serde(default = "anim_zero")]
+    pub skew_x_deg: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub skew_y_deg: AnimatedNumber,
+    #[serde(default = "anim_zero")]
     pub rotation_deg: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub rotate_x_deg: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub rotate_y_deg: AnimatedNumber,
+    /// CSS-style perspective distance in logical px (0 = orthographic / disabled).
+    #[serde(default = "anim_zero")]
+    pub perspective: AnimatedNumber,
     #[serde(default = "anim_zero")]
     pub anchor_x: AnimatedNumber,
     #[serde(default = "anim_zero")]
     pub anchor_y: AnimatedNumber,
     #[serde(default = "anim_one")]
     pub opacity: AnimatedNumber,
+    /// Optional 4-point projective homography (Corner Pin).
+    #[serde(default)]
+    pub corner_pin: Option<CornerPinSpec>,
 }
 
 fn anim_zero() -> AnimatedNumber {
@@ -191,12 +320,19 @@ impl Default for TransformSpec {
         Self {
             x: anim_zero(),
             y: anim_zero(),
+            z: anim_zero(),
             scale_x: anim_one(),
             scale_y: anim_one(),
+            skew_x_deg: anim_zero(),
+            skew_y_deg: anim_zero(),
             rotation_deg: anim_zero(),
+            rotate_x_deg: anim_zero(),
+            rotate_y_deg: anim_zero(),
+            perspective: anim_zero(),
             anchor_x: anim_zero(),
             anchor_y: anim_zero(),
             opacity: anim_one(),
+            corner_pin: None,
         }
     }
 }
@@ -206,6 +342,17 @@ impl Default for TransformSpec {
 pub enum BlendMode {
     #[default]
     SrcOver,
+    Clear,
+    Src,
+    Dst,
+    DstOver,
+    SrcIn,
+    DstIn,
+    SrcOut,
+    DstOut,
+    SrcATop,
+    DstATop,
+    Xor,
     Multiply,
     Screen,
     Overlay,
@@ -222,44 +369,169 @@ pub enum BlendMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DropShadowSpec {
-    pub offset_x: f32,
-    pub offset_y: f32,
-    pub blur: f32,
-    pub color: ColorRgba,
+    #[serde(default = "anim_zero")]
+    pub offset_x: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub offset_y: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub blur: AnimatedNumber,
+    pub color: AnimatedColor,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColorAdjustSpec {
+    /// Additive brightness offset in [-1.0, 1.0] (0.0 = unchanged).
+    #[serde(default = "anim_zero")]
+    pub brightness: AnimatedNumber,
+    /// Contrast multiplier around midpoint 0.5 (1.0 = unchanged).
+    #[serde(default = "anim_one")]
+    pub contrast: AnimatedNumber,
+    /// Saturation multiplier (1.0 = unchanged, 0.0 = grayscale).
+    #[serde(default = "anim_one")]
+    pub saturation: AnimatedNumber,
+    /// Hue rotation in degrees (0.0 = unchanged).
+    #[serde(default = "anim_zero")]
+    pub hue_rotate_deg: AnimatedNumber,
+    /// Exposure adjustment in EV stops (multiplier = 2^exposure; 0.0 = unchanged).
+    #[serde(default = "anim_zero")]
+    pub exposure: AnimatedNumber,
+    /// Optional raw 4x5 row-major ColorMatrix (20 floats) post-composed onto the adjustments.
+    #[serde(default)]
+    pub matrix: Option<[f32; 20]>,
+}
+
+impl Default for ColorAdjustSpec {
+    fn default() -> Self {
+        Self {
+            brightness: anim_zero(),
+            contrast: anim_one(),
+            saturation: anim_one(),
+            hue_rotate_deg: anim_zero(),
+            exposure: anim_zero(),
+            matrix: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutlineFilterSpec {
+    /// Morphological dilate radius in logical px (e.g. 2.0 for crisp white die-cut paper edge).
+    pub width: AnimatedNumber,
+    pub color: AnimatedColor,
+    /// Optional softening blur sigma applied to the dilated silhouette.
+    #[serde(default = "anim_zero")]
+    pub blur: AnimatedNumber,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ShaderUniformValue {
+    Float { value: AnimatedNumber },
+    Vec2 { x: AnimatedNumber, y: AnimatedNumber },
+    Vec3 { x: AnimatedNumber, y: AnimatedNumber, z: AnimatedNumber },
+    Vec4 { x: AnimatedNumber, y: AnimatedNumber, z: AnimatedNumber, w: AnimatedNumber },
+    Color { value: AnimatedColor },
+    Int { value: i32 },
+}
+
+fn default_shader_child() -> String {
+    "image".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkslShaderSpec {
+    /// SkSL source code compiled via Skia RuntimeEffect (cross-platform GPU + CPU).
+    pub sksl: String,
+    /// Child shader uniform name receiving the filtered layer content (default: `"image"`).
+    #[serde(default = "default_shader_child")]
+    pub child_name: String,
+    /// Maximum pixel displacement radius for sampling `child_name` (expands filter bounds).
+    #[serde(default)]
+    pub sample_radius: f32,
+    #[serde(default)]
+    pub uniforms: std::collections::HashMap<String, ShaderUniformValue>,
+    /// Optional additional `uniform shader` bindings referencing `scene.images` asset IDs.
+    #[serde(default)]
+    pub image_uniforms: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LayerFilter {
     #[serde(default = "anim_zero")]
     pub blur_sigma: AnimatedNumber,
+    #[serde(default)]
     pub shadow: Option<DropShadowSpec>,
+    #[serde(default)]
+    pub color_adjust: Option<ColorAdjustSpec>,
+    #[serde(default)]
+    pub outline: Option<OutlineFilterSpec>,
+    #[serde(default)]
+    pub shader: Option<SkslShaderSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClipSpec {
     Rect {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
+        #[serde(default = "anim_zero")]
+        x: AnimatedNumber,
+        #[serde(default = "anim_zero")]
+        y: AnimatedNumber,
+        width: AnimatedNumber,
+        height: AnimatedNumber,
+        #[serde(default = "anim_zero")]
+        radius: AnimatedNumber,
         #[serde(default)]
-        radius: f32,
+        invert: bool,
     },
     Circle {
-        cx: f32,
-        cy: f32,
-        radius: f32,
+        #[serde(default = "anim_zero")]
+        cx: AnimatedNumber,
+        #[serde(default = "anim_zero")]
+        cy: AnimatedNumber,
+        radius: AnimatedNumber,
+        #[serde(default)]
+        invert: bool,
     },
     SvgPath {
-        d: String,
+        d: AnimatedString,
+        #[serde(default)]
+        invert: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatteMode {
+    #[default]
+    Alpha,
+    AlphaInverted,
+    Luma,
+    LumaInverted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatteSpec {
+    #[serde(default)]
+    pub mode: MatteMode,
+    /// Arbitrary layer/group rendered as a soft-edged Alpha or Luma mask for its host layer.
+    pub layer: Box<LayerNode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageTileMode {
+    #[default]
+    Repeat,
+    Clamp,
+    Mirror,
+    Decal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GradientStop {
-    pub offset: f32,
-    pub color: ColorRgba,
+    pub offset: AnimatedNumber,
+    pub color: AnimatedColor,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,23 +539,41 @@ pub struct GradientStop {
 pub enum PaintFill {
     Solid { color: AnimatedColor },
     LinearGradient {
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
+        x0: AnimatedNumber,
+        y0: AnimatedNumber,
+        x1: AnimatedNumber,
+        y1: AnimatedNumber,
         stops: Vec<GradientStop>,
     },
     RadialGradient {
-        cx: f32,
-        cy: f32,
-        radius: f32,
+        cx: AnimatedNumber,
+        cy: AnimatedNumber,
+        radius: AnimatedNumber,
         stops: Vec<GradientStop>,
     },
     SweepGradient {
-        cx: f32,
-        cy: f32,
+        cx: AnimatedNumber,
+        cy: AnimatedNumber,
         stops: Vec<GradientStop>,
     },
+    ImagePattern {
+        asset_id: String,
+        #[serde(default)]
+        tile_x: ImageTileMode,
+        #[serde(default)]
+        tile_y: ImageTileMode,
+        #[serde(default = "anim_one")]
+        scale_x: AnimatedNumber,
+        #[serde(default = "anim_one")]
+        scale_y: AnimatedNumber,
+        #[serde(default = "anim_zero")]
+        offset_x: AnimatedNumber,
+        #[serde(default = "anim_zero")]
+        offset_y: AnimatedNumber,
+        #[serde(default = "anim_zero")]
+        rotation_deg: AnimatedNumber,
+    },
+    Sksl(SkslShaderSpec),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -314,6 +604,8 @@ pub struct StrokeSpec {
     pub join: StrokeJoin,
     #[serde(default)]
     pub dash: Vec<f32>,
+    #[serde(default = "anim_zero")]
+    pub dash_offset: AnimatedNumber,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -367,6 +659,24 @@ pub struct Point2 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceRectSpec {
+    #[serde(default = "anim_zero")]
+    pub x: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub y: AnimatedNumber,
+    pub width: AnimatedNumber,
+    pub height: AnimatedNumber,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpriteSheetSpec {
+    pub cols: u32,
+    pub rows: u32,
+    #[serde(default = "anim_zero")]
+    pub cell_index: AnimatedNumber,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LayerKind {
     Group {
@@ -386,14 +696,26 @@ pub enum LayerKind {
         stroke: Option<StrokeSpec>,
     },
     Polygon {
-        points: Vec<Point2>,
+        points: Vec<AnimatedPoint2>,
         #[serde(default)]
         closed: bool,
+        #[serde(default = "anim_zero")]
+        trim_start: AnimatedNumber,
+        #[serde(default = "anim_one")]
+        trim_end: AnimatedNumber,
+        #[serde(default = "anim_zero")]
+        trim_offset: AnimatedNumber,
         fill: Option<PaintFill>,
         stroke: Option<StrokeSpec>,
     },
     Path {
-        d: String,
+        d: AnimatedString,
+        #[serde(default = "anim_zero")]
+        trim_start: AnimatedNumber,
+        #[serde(default = "anim_one")]
+        trim_end: AnimatedNumber,
+        #[serde(default = "anim_zero")]
+        trim_offset: AnimatedNumber,
         fill: Option<PaintFill>,
         stroke: Option<StrokeSpec>,
     },
@@ -430,6 +752,31 @@ pub enum LayerKind {
         fit: FitMode,
         #[serde(default = "anim_zero")]
         radius: AnimatedNumber,
+        /// Optional explicit source pixel crop rectangle (takes precedence over sprite_sheet).
+        #[serde(default)]
+        src_rect: Option<SourceRectSpec>,
+        /// Optional uniform grid sprite-sheet selector (`cols x rows` + animatable `cell_index`).
+        #[serde(default)]
+        sprite_sheet: Option<SpriteSheetSpec>,
+    },
+    ImageSequence {
+        asset_id: String,
+        width: AnimatedNumber,
+        height: AnimatedNumber,
+        #[serde(default)]
+        fit: FitMode,
+        #[serde(default = "anim_zero")]
+        radius: AnimatedNumber,
+        /// Optional sequence playback FPS (defaults to scene fps).
+        #[serde(default)]
+        fps: Option<f64>,
+        /// Optional explicit animated frame index (overrides fps-based playback when set).
+        #[serde(default)]
+        frame_index: Option<AnimatedNumber>,
+        #[serde(default)]
+        overflow: VideoOverflow,
+        #[serde(default)]
+        src_rect: Option<SourceRectSpec>,
     },
     Video {
         asset_id: String,
@@ -478,8 +825,12 @@ pub struct LayerNode {
     pub transform: TransformSpec,
     #[serde(default)]
     pub blend_mode: BlendMode,
+    #[serde(default)]
     pub filter: Option<LayerFilter>,
+    #[serde(default)]
     pub clip: Option<ClipSpec>,
+    #[serde(default)]
+    pub matte: Option<MatteSpec>,
     pub kind: LayerKind,
 }
 
@@ -500,6 +851,8 @@ pub struct SceneDocument {
     pub fonts: Vec<FontAsset>,
     #[serde(default)]
     pub images: Vec<ImageAsset>,
+    #[serde(default)]
+    pub image_sequences: Vec<ImageSequenceAsset>,
     #[serde(default)]
     pub videos: Vec<VideoAsset>,
     #[serde(default)]

@@ -212,6 +212,97 @@ class TestFramexPythonSdk(unittest.TestCase):
                 self.assertEqual(res["frames_rendered"], 20)
                 self.assertTrue(out_crf.is_file() and out_crf.stat().st_size > 1500)
 
+    def test_p0_25d_matte_sequence_sksl_and_trim_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="framex-py-p0-") as td:
+            tmp = Path(td)
+            with FramexSession() as session:
+                # Generate 2 PNG frames via still() for sprite/sequence inputs
+                p1 = tmp / "f_001.png"
+                p2 = tmp / "f_002.png"
+                Composition("s1", 64, 64, 30, 2, background="#EF4444", session=session).still(p1, frame=0)
+                Composition("s2", 64, 64, 30, 2, background="#22C55E", session=session).still(p2, frame=0)
+
+                # Fail-closed SkSL compile error check
+                bad = Composition("bad-sksl", 320, 180, 30, 6, session=session)
+                with bad.sequence(0, 6) as s:
+                    s.rect(width=100, height=100, fill="#FFFFFF", shader={"sksl": "invalid {{ sksl"})
+                with self.assertRaises(FramexError) as ctx:
+                    bad.validate()
+                self.assertTrue(any(d.code == "SKSL_COMPILE_ERROR" for d in ctx.exception.diagnostics))
+
+                comp = (
+                    Composition("PyP0Showcase", 640, 360, 30, 12, background="#090F1D", session=session)
+                    .image("sheet", p1)
+                    .image_sequence("frames", path_template=tmp / "f_%03d.png", start_number=1, count=2)
+                )
+                with comp.sequence(0, 12) as s:
+                    s.rect(
+                        x=40,
+                        y=40,
+                        width=200,
+                        height=120,
+                        radius=16,
+                        anchor_x=100,
+                        anchor_y=60,
+                        perspective=600,
+                        rotate_y=anim.interpolate([0, 11], [-25, 25]),
+                        skew_x=6,
+                        fill={
+                            "linear": {
+                                "x0": 0,
+                                "y0": 0,
+                                "x1": anim.interpolate([0, 11], [100, 200]),
+                                "y1": 120,
+                                "stops": [(0.0, "#38BDF8"), (1.0, "#6366F1")],
+                            }
+                        },
+                        outline={"width": 3, "color": "#FFFFFF"},
+                        color_adjust={"contrast": 1.1, "saturation": 1.15},
+                        shadow={"offset_x": anim.interpolate([0, 11], [-8, 8]), "offset_y": 10, "blur": 16, "color": "rgba(0,0,0,0.45)"},
+                        shader={
+                            "sksl": "uniform shader image; uniform float u_tint; half4 main(float2 p) { half4 c = image.eval(p); return half4(c.r, c.g, clamp(c.b + u_tint * c.a, 0.0, 1.0), c.a); }",
+                            "uniforms": {"u_tint": anim.interpolate([0, 11], [0.0, 0.25])},
+                        },
+                    )
+                    s.rect(
+                        width=240,
+                        height=140,
+                        corner_pin={"dst": [(340, 30), (590, 50), (610, 190), (320, 170)]},
+                        clip={"kind": "circle", "cx": 120, "cy": 70, "radius": anim.interpolate([0, 11], [10, 45]), "invert": True},
+                        matte={"mode": "luma", "build": lambda m: m.rect(width=240, height=140, fill="#FFFFFF")},
+                        fill={"image": {"asset_id": "sheet", "tile_x": "repeat", "tile_y": "repeat", "scale_x": 0.5, "scale_y": 0.5}},
+                    )
+                    s.image(
+                        asset_id="sheet",
+                        x=40,
+                        y=220,
+                        width=100,
+                        height=100,
+                        sprite_sheet={"cols": 2, "rows": 2, "cell_index": lambda f: f % 4},
+                    )
+                    s.image_sequence(asset_id="frames", x=160, y=220, width=100, height=100, overflow="loop")
+                    s.path(
+                        d=lambda f: f"M 300 {250 + f * 2} L 600 {250 - f * 2}",
+                        trim_start=0.0,
+                        trim_end=anim.interpolate([0, 11], [0.2, 1.0]),
+                        stroke={"color": "#34D399", "width": 6, "dash": [14, 10], "dash_offset": anim.interpolate([0, 11], [0, 48])},
+                    )
+                    s.polygon(
+                        points=[(300, 310), (anim.interpolate([0, 11], [420, 480]), 280), (600, 310)],
+                        closed=False,
+                        trim_end=anim.interpolate([0, 11], [0.3, 1.0]),
+                        stroke={"color": "#F59E0B", "width": 4},
+                    )
+
+                comp.validate()
+                out_mp4 = tmp / "p0_py.mp4"
+                res = comp.render(
+                    [{"path": out_mp4, "codec": "h264", "encoder": "software", "preset": "ultrafast"}],
+                    backend="auto",
+                )
+                self.assertEqual(res["frames_rendered"], 12)
+                self.assertTrue(out_mp4.is_file() and out_mp4.stat().st_size > 1500)
+
 
 if __name__ == "__main__":
     unittest.main()

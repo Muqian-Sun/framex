@@ -87,6 +87,7 @@ mod tests {
             background: None,
             fonts: vec![],
             images: vec![],
+            image_sequences: vec![],
             videos: vec![],
             audio_tracks: vec![],
             frame_keys: Some(vec![None; 10]), // mismatch
@@ -101,12 +102,15 @@ mod tests {
                     blend_mode: BlendMode::SrcOver,
                     filter: None,
                     clip: None,
+                    matte: None,
                     kind: LayerKind::Image {
                         asset_id: "missing_img".into(),
                         width: AnimatedNumber::constant(100.0),
                         height: AnimatedNumber::constant(100.0),
                         fit: FitMode::Contain,
                         radius: AnimatedNumber::constant(0.0),
+                        src_rect: None,
+                        sprite_sheet: None,
                     },
                 },
                 LayerNode {
@@ -119,6 +123,7 @@ mod tests {
                     blend_mode: BlendMode::SrcOver,
                     filter: None,
                     clip: None,
+                    matte: None,
                     kind: LayerKind::Video {
                         asset_id: "missing_vid".into(),
                         width: AnimatedNumber::constant(100.0),
@@ -186,5 +191,30 @@ mod tests {
         let decoded = decode_request(&bytes).unwrap();
         assert_eq!(decoded.sdk_name, "framex-ts");
         assert!(decode_request(b"plain text cli junk").is_err());
+    }
+
+    #[test]
+    fn sequence_template_and_p0_validation_work() {
+        assert_eq!(
+            format_sequence_template("/tmp/frame_%04d.png", 7).as_deref(),
+            Some("/tmp/frame_0007.png")
+        );
+        assert_eq!(
+            format_sequence_template("/tmp/100%%_f_%d.webp", 12).as_deref(),
+            Some("/tmp/100%_f_12.webp")
+        );
+        assert_eq!(format_sequence_template("/tmp/no_placeholder.png", 1), None);
+
+        let seq = ImageSequenceAsset {
+            id: "anim".into(),
+            paths: vec![],
+            path_template: Some("/tmp/f_%03d.png".into()),
+            start_number: 1,
+            count: 5,
+        };
+        assert_eq!(seq.frame_count(), 5);
+        assert_eq!(seq.resolve_path(0).as_deref(), Some("/tmp/f_001.png"));
+        assert_eq!(seq.resolve_path(4).as_deref(), Some("/tmp/f_005.png"));
+        assert_eq!(seq.resolve_path(5), None);
     }
 }

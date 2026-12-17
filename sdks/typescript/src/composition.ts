@@ -8,14 +8,17 @@ import { FramexSession, invokeRuntime } from './runtime.js';
 import type {
   AnimatedColor,
   AnimatedNumber,
+  AnimatedPoint2,
   AnimatedString,
   AudioTrack,
   BackendPreference,
   BlendMode,
   ClipSpec,
+  ColorAdjustSpec,
   ColorInput,
   ColorOrAnim,
   ColorRgba,
+  CornerPinSpec,
   DropShadowSpec,
   EasingSpec,
   Extrapolation,
@@ -23,9 +26,13 @@ import type {
   GradientStop,
   GridResult,
   HostProbeReport,
+  ImageTileMode,
   LayerFilter,
   LayerNode,
+  MatteMode,
+  MatteSpec,
   NumberOrAnim,
+  OutlineFilterSpec,
   OutputSpec,
   PaintFill,
   Point2,
@@ -33,7 +40,11 @@ import type {
   RenderOptions,
   RenderResult,
   SceneDocument,
+  ShaderUniformValue,
+  SkslShaderSpec,
+  SourceRectSpec,
   SpringConfig,
+  SpriteSheetSpec,
   StillResult,
   StringOrAnim,
   StrokeCap,
@@ -171,28 +182,157 @@ function toAnimStr(val: StringOrAnim | undefined, duration: number): AnimatedStr
   return val;
 }
 
+export type Point2Input =
+  | { x: NumberOrAnim; y: NumberOrAnim }
+  | [NumberOrAnim, NumberOrAnim];
+
+export interface CornerPinInput {
+  src?: [Point2, Point2, Point2, Point2];
+  dst: [Point2Input, Point2Input, Point2Input, Point2Input];
+}
+
+export interface ShadowInput {
+  offsetX?: NumberOrAnim;
+  offsetY?: NumberOrAnim;
+  blur: NumberOrAnim;
+  color: ColorOrAnim;
+}
+
+export interface ColorAdjustInput {
+  brightness?: NumberOrAnim;
+  contrast?: NumberOrAnim;
+  saturation?: NumberOrAnim;
+  hueRotate?: NumberOrAnim;
+  exposure?: NumberOrAnim;
+  matrix?: number[];
+}
+
+export interface OutlineInput {
+  width: NumberOrAnim;
+  color: ColorOrAnim;
+  blur?: NumberOrAnim;
+}
+
+export type ShaderUniformInput =
+  | NumberOrAnim
+  | [NumberOrAnim, NumberOrAnim]
+  | [NumberOrAnim, NumberOrAnim, NumberOrAnim]
+  | [NumberOrAnim, NumberOrAnim, NumberOrAnim, NumberOrAnim]
+  | { color: ColorOrAnim }
+  | { int: number }
+  | ShaderUniformValue;
+
+export interface SkslShaderInput {
+  sksl: string;
+  childName?: string;
+  sampleRadius?: number;
+  uniforms?: Record<string, ShaderUniformInput>;
+  imageUniforms?: Record<string, string>;
+}
+
+export type ClipInput =
+  | {
+      kind: 'rect';
+      x?: NumberOrAnim;
+      y?: NumberOrAnim;
+      width: NumberOrAnim;
+      height: NumberOrAnim;
+      radius?: NumberOrAnim;
+      invert?: boolean;
+    }
+  | {
+      kind: 'circle';
+      cx?: NumberOrAnim;
+      cy?: NumberOrAnim;
+      radius: NumberOrAnim;
+      invert?: boolean;
+    }
+  | { kind: 'svg_path'; d: StringOrAnim; invert?: boolean };
+
+export type MatteInput =
+  | { mode?: MatteMode; build: (matteSeq: SequenceBuilder) => void }
+  | { mode?: MatteMode; layer: LayerNode };
+
+export interface SourceRectInput {
+  x?: NumberOrAnim;
+  y?: NumberOrAnim;
+  width: NumberOrAnim;
+  height: NumberOrAnim;
+}
+
+export interface SpriteSheetInput {
+  cols: number;
+  rows: number;
+  cellIndex: NumberOrAnim;
+}
+
 export interface CommonLayerProps {
   id?: string;
   x?: NumberOrAnim;
   y?: NumberOrAnim;
+  z?: NumberOrAnim;
   scaleX?: NumberOrAnim;
   scaleY?: NumberOrAnim;
+  skewX?: NumberOrAnim;
+  skewY?: NumberOrAnim;
   rotation?: NumberOrAnim;
+  rotateX?: NumberOrAnim;
+  rotateY?: NumberOrAnim;
+  perspective?: NumberOrAnim;
   anchorX?: NumberOrAnim;
   anchorY?: NumberOrAnim;
   opacity?: NumberOrAnim;
+  cornerPin?: CornerPinInput;
   blendMode?: BlendMode;
   blur?: NumberOrAnim;
-  shadow?: { offsetX?: number; offsetY?: number; blur: number; color: ColorInput };
-  clip?: ClipSpec;
+  shadow?: ShadowInput;
+  colorAdjust?: ColorAdjustInput;
+  outline?: OutlineInput;
+  shader?: SkslShaderInput;
+  clip?: ClipInput;
+  matte?: MatteInput;
   cacheKey?: string;
 }
 
 export type FillInput =
   | ColorOrAnim
-  | { linear: { x0: number; y0: number; x1: number; y1: number; stops: Array<[number, ColorInput]> } }
-  | { radial: { cx: number; cy: number; radius: number; stops: Array<[number, ColorInput]> } }
-  | { sweep: { cx: number; cy: number; stops: Array<[number, ColorInput]> } };
+  | {
+      linear: {
+        x0: NumberOrAnim;
+        y0: NumberOrAnim;
+        x1: NumberOrAnim;
+        y1: NumberOrAnim;
+        stops: Array<[NumberOrAnim, ColorOrAnim]>;
+      };
+    }
+  | {
+      radial: {
+        cx: NumberOrAnim;
+        cy: NumberOrAnim;
+        radius: NumberOrAnim;
+        stops: Array<[NumberOrAnim, ColorOrAnim]>;
+      };
+    }
+  | {
+      sweep: {
+        cx: NumberOrAnim;
+        cy: NumberOrAnim;
+        stops: Array<[NumberOrAnim, ColorOrAnim]>;
+      };
+    }
+  | {
+      image: {
+        assetId: string;
+        tileX?: ImageTileMode;
+        tileY?: ImageTileMode;
+        scaleX?: NumberOrAnim;
+        scaleY?: NumberOrAnim;
+        offsetX?: NumberOrAnim;
+        offsetY?: NumberOrAnim;
+        rotation?: NumberOrAnim;
+      };
+    }
+  | { sksl: SkslShaderInput };
 
 export interface StrokeInput {
   color: ColorOrAnim;
@@ -200,23 +340,213 @@ export interface StrokeInput {
   cap?: StrokeCap;
   join?: StrokeJoin;
   dash?: number[];
+  dashOffset?: NumberOrAnim;
 }
 
-function toPaintFill(fill: FillInput | undefined): PaintFill | null {
+function toAnimPoint(pt: Point2Input, duration: number): AnimatedPoint2 {
+  if (Array.isArray(pt)) {
+    return { x: toAnimNum(pt[0], 0, duration), y: toAnimNum(pt[1], 0, duration) };
+  }
+  return { x: toAnimNum(pt.x, 0, duration), y: toAnimNum(pt.y, 0, duration) };
+}
+
+function toCornerPin(cp: CornerPinInput | undefined, duration: number): CornerPinSpec | null {
+  if (!cp) return null;
+  return {
+    src: cp.src ?? null,
+    dst: [
+      toAnimPoint(cp.dst[0], duration),
+      toAnimPoint(cp.dst[1], duration),
+      toAnimPoint(cp.dst[2], duration),
+      toAnimPoint(cp.dst[3], duration),
+    ],
+  };
+}
+
+function toShaderUniform(val: ShaderUniformInput, duration: number): ShaderUniformValue {
+  if (Array.isArray(val)) {
+    if (val.length === 2) {
+      return { type: 'vec2', x: toAnimNum(val[0], 0, duration), y: toAnimNum(val[1], 0, duration) };
+    }
+    if (val.length === 3) {
+      return {
+        type: 'vec3',
+        x: toAnimNum(val[0], 0, duration),
+        y: toAnimNum(val[1], 0, duration),
+        z: toAnimNum(val[2], 0, duration),
+      };
+    }
+    return {
+      type: 'vec4',
+      x: toAnimNum(val[0], 0, duration),
+      y: toAnimNum(val[1], 0, duration),
+      z: toAnimNum(val[2], 0, duration),
+      w: toAnimNum(val[3], 0, duration),
+    };
+  }
+  if (typeof val === 'object' && val !== null) {
+    if ('type' in val) return val as ShaderUniformValue;
+    if ('color' in val) {
+      return {
+        type: 'color',
+        value: toAnimColor((val as { color: ColorOrAnim }).color, { r: 255, g: 255, b: 255, a: 255 }),
+      };
+    }
+    if ('int' in val) {
+      return { type: 'int', value: Math.trunc((val as { int: number }).int) };
+    }
+  }
+  return { type: 'float', value: toAnimNum(val as NumberOrAnim, 0, duration) };
+}
+
+function toSkslShader(spec: SkslShaderInput | undefined, duration: number): SkslShaderSpec | null {
+  if (!spec) return null;
+  const uniforms: Record<string, ShaderUniformValue> = {};
+  if (spec.uniforms) {
+    for (const [k, v] of Object.entries(spec.uniforms)) {
+      uniforms[k] = toShaderUniform(v, duration);
+    }
+  }
+  return {
+    sksl: spec.sksl,
+    child_name: spec.childName ?? 'image',
+    sample_radius: spec.sampleRadius ?? 0,
+    uniforms,
+    image_uniforms: spec.imageUniforms ?? {},
+  };
+}
+
+function toColorAdjust(ca: ColorAdjustInput | undefined, duration: number): ColorAdjustSpec | null {
+  if (!ca) return null;
+  return {
+    brightness: toAnimNum(ca.brightness, 0, duration),
+    contrast: toAnimNum(ca.contrast, 1, duration),
+    saturation: toAnimNum(ca.saturation, 1, duration),
+    hue_rotate_deg: toAnimNum(ca.hueRotate, 0, duration),
+    exposure: toAnimNum(ca.exposure, 0, duration),
+    matrix: ca.matrix ?? null,
+  };
+}
+
+function toOutline(ol: OutlineInput | undefined, duration: number): OutlineFilterSpec | null {
+  if (!ol) return null;
+  return {
+    width: toAnimNum(ol.width, 0, duration),
+    color: toAnimColor(ol.color, { r: 255, g: 255, b: 255, a: 255 }),
+    blur: toAnimNum(ol.blur, 0, duration),
+  };
+}
+
+function toClip(clip: ClipInput | undefined, duration: number): ClipSpec | null {
+  if (!clip) return null;
+  if (clip.kind === 'rect') {
+    return {
+      kind: 'rect',
+      x: toAnimNum(clip.x, 0, duration),
+      y: toAnimNum(clip.y, 0, duration),
+      width: toAnimNum(clip.width, 0, duration),
+      height: toAnimNum(clip.height, 0, duration),
+      radius: toAnimNum(clip.radius, 0, duration),
+      invert: clip.invert ?? false,
+    };
+  }
+  if (clip.kind === 'circle') {
+    return {
+      kind: 'circle',
+      cx: toAnimNum(clip.cx, 0, duration),
+      cy: toAnimNum(clip.cy, 0, duration),
+      radius: toAnimNum(clip.radius, 0, duration),
+      invert: clip.invert ?? false,
+    };
+  }
+  return {
+    kind: 'svg_path',
+    d: toAnimStr(clip.d, duration),
+    invert: clip.invert ?? false,
+  };
+}
+
+function toSourceRect(src: SourceRectInput | undefined, duration: number): SourceRectSpec | null {
+  if (!src) return null;
+  return {
+    x: toAnimNum(src.x, 0, duration),
+    y: toAnimNum(src.y, 0, duration),
+    width: toAnimNum(src.width, 0, duration),
+    height: toAnimNum(src.height, 0, duration),
+  };
+}
+
+function toSpriteSheet(ss: SpriteSheetInput | undefined, duration: number): SpriteSheetSpec | null {
+  if (!ss) return null;
+  return {
+    cols: ss.cols,
+    rows: ss.rows,
+    cell_index: toAnimNum(ss.cellIndex, 0, duration),
+  };
+}
+
+function toPaintFill(fill: FillInput | undefined, duration: number): PaintFill | null {
   if (fill === undefined) return null;
-  if (typeof fill === 'object' && 'linear' in fill) {
-    const stops: GradientStop[] = fill.linear.stops.map(([offset, c]) => ({ offset, color: parseColor(c) }));
-    return { kind: 'linear_gradient', x0: fill.linear.x0, y0: fill.linear.y0, x1: fill.linear.x1, y1: fill.linear.y1, stops };
+  if (typeof fill === 'object' && fill !== null) {
+    if ('linear' in fill) {
+      const stops: GradientStop[] = fill.linear.stops.map(([offset, c]) => ({
+        offset: toAnimNum(offset, 0, duration),
+        color: toAnimColor(c, { r: 255, g: 255, b: 255, a: 255 }),
+      }));
+      return {
+        kind: 'linear_gradient',
+        x0: toAnimNum(fill.linear.x0, 0, duration),
+        y0: toAnimNum(fill.linear.y0, 0, duration),
+        x1: toAnimNum(fill.linear.x1, 0, duration),
+        y1: toAnimNum(fill.linear.y1, 0, duration),
+        stops,
+      };
+    }
+    if ('radial' in fill) {
+      const stops: GradientStop[] = fill.radial.stops.map(([offset, c]) => ({
+        offset: toAnimNum(offset, 0, duration),
+        color: toAnimColor(c, { r: 255, g: 255, b: 255, a: 255 }),
+      }));
+      return {
+        kind: 'radial_gradient',
+        cx: toAnimNum(fill.radial.cx, 0, duration),
+        cy: toAnimNum(fill.radial.cy, 0, duration),
+        radius: toAnimNum(fill.radial.radius, 0, duration),
+        stops,
+      };
+    }
+    if ('sweep' in fill) {
+      const stops: GradientStop[] = fill.sweep.stops.map(([offset, c]) => ({
+        offset: toAnimNum(offset, 0, duration),
+        color: toAnimColor(c, { r: 255, g: 255, b: 255, a: 255 }),
+      }));
+      return {
+        kind: 'sweep_gradient',
+        cx: toAnimNum(fill.sweep.cx, 0, duration),
+        cy: toAnimNum(fill.sweep.cy, 0, duration),
+        stops,
+      };
+    }
+    if ('image' in fill) {
+      const im = fill.image;
+      return {
+        kind: 'image_pattern',
+        asset_id: im.assetId,
+        tile_x: im.tileX ?? 'repeat',
+        tile_y: im.tileY ?? 'repeat',
+        scale_x: toAnimNum(im.scaleX, 1, duration),
+        scale_y: toAnimNum(im.scaleY, 1, duration),
+        offset_x: toAnimNum(im.offsetX, 0, duration),
+        offset_y: toAnimNum(im.offsetY, 0, duration),
+        rotation_deg: toAnimNum(im.rotation, 0, duration),
+      };
+    }
+    if ('sksl' in fill) {
+      const spec = toSkslShader(fill.sksl, duration)!;
+      return { kind: 'sksl', ...spec };
+    }
   }
-  if (typeof fill === 'object' && 'radial' in fill) {
-    const stops: GradientStop[] = fill.radial.stops.map(([offset, c]) => ({ offset, color: parseColor(c) }));
-    return { kind: 'radial_gradient', cx: fill.radial.cx, cy: fill.radial.cy, radius: fill.radial.radius, stops };
-  }
-  if (typeof fill === 'object' && 'sweep' in fill) {
-    const stops: GradientStop[] = fill.sweep.stops.map(([offset, c]) => ({ offset, color: parseColor(c) }));
-    return { kind: 'sweep_gradient', cx: fill.sweep.cx, cy: fill.sweep.cy, stops };
-  }
-  return { kind: 'solid', color: toAnimColor(fill, { r: 255, g: 255, b: 255, a: 255 }) };
+  return { kind: 'solid', color: toAnimColor(fill as ColorOrAnim, { r: 255, g: 255, b: 255, a: 255 }) };
 }
 
 function toStroke(s: StrokeInput | undefined, duration: number): StrokeSpec | null {
@@ -227,16 +557,17 @@ function toStroke(s: StrokeInput | undefined, duration: number): StrokeSpec | nu
     cap: s.cap ?? 'round',
     join: s.join ?? 'round',
     dash: s.dash ?? [],
+    dash_offset: toAnimNum(s.dashOffset, 0, duration),
   };
 }
 
-function toShadow(sh: CommonLayerProps['shadow']): DropShadowSpec | null {
+function toShadow(sh: ShadowInput | undefined, duration: number): DropShadowSpec | null {
   if (!sh) return null;
   return {
-    offset_x: sh.offsetX ?? 0,
-    offset_y: sh.offsetY ?? 0,
-    blur: sh.blur,
-    color: parseColor(sh.color),
+    offset_x: toAnimNum(sh.offsetX, 0, duration),
+    offset_y: toAnimNum(sh.offsetY, 0, duration),
+    blur: toAnimNum(sh.blur, 0, duration),
+    color: toAnimColor(sh.color, { r: 0, g: 0, b: 0, a: 255 }),
   };
 }
 
@@ -253,20 +584,55 @@ export class SequenceBuilder {
     this.nextId = nextId;
   }
 
+  private buildMatte(matte: MatteInput | undefined): MatteSpec | null {
+    if (!matte) return null;
+    const mode: MatteMode = matte.mode ?? 'alpha';
+    if ('layer' in matte) {
+      return { mode, layer: matte.layer };
+    }
+    const matteLayers: LayerNode[] = [];
+    matte.build(new SequenceBuilder(matteLayers, this.from, this.duration, this.nextId));
+    const layer: LayerNode =
+      matteLayers.length === 1
+        ? matteLayers[0]!
+        : {
+            ...this.buildCommon({}),
+            kind: { type: 'group', children: matteLayers },
+          };
+    return { mode, layer };
+  }
+
   private buildCommon(props: CommonLayerProps): Omit<LayerNode, 'kind'> {
     const transform: TransformSpec = {
       x: toAnimNum(props.x, 0, this.duration),
       y: toAnimNum(props.y, 0, this.duration),
+      z: toAnimNum(props.z, 0, this.duration),
       scale_x: toAnimNum(props.scaleX, 1, this.duration),
       scale_y: toAnimNum(props.scaleY, 1, this.duration),
+      skew_x_deg: toAnimNum(props.skewX, 0, this.duration),
+      skew_y_deg: toAnimNum(props.skewY, 0, this.duration),
       rotation_deg: toAnimNum(props.rotation, 0, this.duration),
+      rotate_x_deg: toAnimNum(props.rotateX, 0, this.duration),
+      rotate_y_deg: toAnimNum(props.rotateY, 0, this.duration),
+      perspective: toAnimNum(props.perspective, 0, this.duration),
       anchor_x: toAnimNum(props.anchorX, 0, this.duration),
       anchor_y: toAnimNum(props.anchorY, 0, this.duration),
       opacity: toAnimNum(props.opacity, 1, this.duration),
+      corner_pin: toCornerPin(props.cornerPin, this.duration),
     };
     const filter: LayerFilter | null =
-      props.blur !== undefined || props.shadow !== undefined
-        ? { blur_sigma: toAnimNum(props.blur, 0, this.duration), shadow: toShadow(props.shadow) }
+      props.blur !== undefined ||
+      props.shadow !== undefined ||
+      props.colorAdjust !== undefined ||
+      props.outline !== undefined ||
+      props.shader !== undefined
+        ? {
+            blur_sigma: toAnimNum(props.blur, 0, this.duration),
+            shadow: toShadow(props.shadow, this.duration),
+            color_adjust: toColorAdjust(props.colorAdjust, this.duration),
+            outline: toOutline(props.outline, this.duration),
+            shader: toSkslShader(props.shader, this.duration),
+          }
         : null;
     return {
       id: props.id ?? this.nextId(),
@@ -277,7 +643,8 @@ export class SequenceBuilder {
       transform,
       blend_mode: props.blendMode ?? 'src_over',
       filter,
-      clip: props.clip ?? null,
+      clip: toClip(props.clip, this.duration),
+      matte: this.buildMatte(props.matte),
     };
   }
 
@@ -297,7 +664,7 @@ export class SequenceBuilder {
         width: toAnimNum(props.width, 0, this.duration),
         height: toAnimNum(props.height, 0, this.duration),
         radius: toAnimNum(props.radius, 0, this.duration),
-        fill: toPaintFill(props.fill),
+        fill: toPaintFill(props.fill, this.duration),
         stroke: toStroke(props.stroke, this.duration),
       },
     });
@@ -310,7 +677,7 @@ export class SequenceBuilder {
       kind: {
         type: 'circle',
         radius: toAnimNum(props.radius, 0, this.duration),
-        fill: toPaintFill(props.fill),
+        fill: toPaintFill(props.fill, this.duration),
         stroke: toStroke(props.stroke, this.duration),
       },
     });
@@ -318,28 +685,51 @@ export class SequenceBuilder {
   }
 
   polygon(
-    props: CommonLayerProps & { points: Point2[]; closed?: boolean; fill?: FillInput; stroke?: StrokeInput },
+    props: CommonLayerProps & {
+      points: Point2Input[];
+      closed?: boolean;
+      trimStart?: NumberOrAnim;
+      trimEnd?: NumberOrAnim;
+      trimOffset?: NumberOrAnim;
+      fill?: FillInput;
+      stroke?: StrokeInput;
+    },
   ): this {
     this.layers.push({
       ...this.buildCommon(props),
       kind: {
         type: 'polygon',
-        points: props.points,
+        points: props.points.map((pt) => toAnimPoint(pt, this.duration)),
         closed: props.closed ?? false,
-        fill: toPaintFill(props.fill),
+        trim_start: toAnimNum(props.trimStart, 0, this.duration),
+        trim_end: toAnimNum(props.trimEnd, 1, this.duration),
+        trim_offset: toAnimNum(props.trimOffset, 0, this.duration),
+        fill: toPaintFill(props.fill, this.duration),
         stroke: toStroke(props.stroke, this.duration),
       },
     });
     return this;
   }
 
-  path(props: CommonLayerProps & { d: string; fill?: FillInput; stroke?: StrokeInput }): this {
+  path(
+    props: CommonLayerProps & {
+      d: StringOrAnim;
+      trimStart?: NumberOrAnim;
+      trimEnd?: NumberOrAnim;
+      trimOffset?: NumberOrAnim;
+      fill?: FillInput;
+      stroke?: StrokeInput;
+    },
+  ): this {
     this.layers.push({
       ...this.buildCommon(props),
       kind: {
         type: 'path',
-        d: props.d,
-        fill: toPaintFill(props.fill),
+        d: toAnimStr(props.d, this.duration),
+        trim_start: toAnimNum(props.trimStart, 0, this.duration),
+        trim_end: toAnimNum(props.trimEnd, 1, this.duration),
+        trim_offset: toAnimNum(props.trimOffset, 0, this.duration),
+        fill: toPaintFill(props.fill, this.duration),
         stroke: toStroke(props.stroke, this.duration),
       },
     });
@@ -395,7 +785,7 @@ export class SequenceBuilder {
         align: props.align ?? 'left',
         letter_spacing: props.letterSpacing ?? 0,
         stroke: toStroke(props.stroke, this.duration),
-        shadow: toShadow(props.textShadow),
+        shadow: toShadow(props.textShadow, this.duration),
         max_lines: props.maxLines ?? null,
       },
     });
@@ -409,6 +799,8 @@ export class SequenceBuilder {
       height: NumberOrAnim;
       fit?: FitMode;
       radius?: NumberOrAnim;
+      srcRect?: SourceRectInput;
+      spriteSheet?: SpriteSheetInput;
     },
   ): this {
     this.layers.push({
@@ -420,6 +812,39 @@ export class SequenceBuilder {
         height: toAnimNum(props.height, 0, this.duration),
         fit: props.fit ?? 'contain',
         radius: toAnimNum(props.radius, 0, this.duration),
+        src_rect: toSourceRect(props.srcRect, this.duration),
+        sprite_sheet: toSpriteSheet(props.spriteSheet, this.duration),
+      },
+    });
+    return this;
+  }
+
+  imageSequence(
+    props: CommonLayerProps & {
+      assetId: string;
+      width: NumberOrAnim;
+      height: NumberOrAnim;
+      fit?: FitMode;
+      radius?: NumberOrAnim;
+      fps?: number;
+      frameIndex?: NumberOrAnim;
+      overflow?: VideoOverflow;
+      srcRect?: SourceRectInput;
+    },
+  ): this {
+    this.layers.push({
+      ...this.buildCommon(props),
+      kind: {
+        type: 'image_sequence',
+        asset_id: props.assetId,
+        width: toAnimNum(props.width, 0, this.duration),
+        height: toAnimNum(props.height, 0, this.duration),
+        fit: props.fit ?? 'contain',
+        radius: toAnimNum(props.radius, 0, this.duration),
+        fps: props.fps ?? null,
+        frame_index: props.frameIndex !== undefined ? toAnimNum(props.frameIndex, 0, this.duration) : null,
+        overflow: props.overflow ?? 'hold',
+        src_rect: toSourceRect(props.srcRect, this.duration),
       },
     });
     return this;
@@ -497,6 +922,7 @@ export class Composition {
         spec.background === undefined || spec.background === null ? null : parseColor(spec.background),
       fonts: [],
       images: [],
+      image_sequences: [],
       videos: [],
       audio_tracks: [],
       frame_keys: null,
@@ -516,6 +942,29 @@ export class Composition {
 
   image(id: string, filePath: string): this {
     this.doc.images.push({ id, path: path.resolve(filePath) });
+    return this;
+  }
+
+  imageSequence(
+    id: string,
+    spec:
+      | string[]
+      | { paths: string[] }
+      | { pathTemplate: string; startNumber?: number; count: number },
+  ): this {
+    if (Array.isArray(spec)) {
+      this.doc.image_sequences.push({ id, paths: spec.map((p) => path.resolve(p)) });
+    } else if ('paths' in spec) {
+      this.doc.image_sequences.push({ id, paths: spec.paths.map((p) => path.resolve(p)) });
+    } else {
+      this.doc.image_sequences.push({
+        id,
+        paths: [],
+        path_template: path.resolve(spec.pathTemplate),
+        start_number: spec.startNumber ?? 0,
+        count: spec.count,
+      });
+    }
     return this;
   }
 

@@ -1,14 +1,16 @@
 //! Thread-safe Arc-shared asset pool (decoded images, SVG data, custom fonts) and byte-budgeted LRU layer cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
-use framex_ir::SceneDocument;
+use framex_ir::{
+    Diagnostic, ImageSequenceAsset, LayerKind, LayerNode, PaintFill, SceneDocument, SkslShaderSpec,
+};
 use lru::LruCache;
 use skia_safe::textlayout::{FontCollection, TypefaceFontProvider};
-use skia_safe::{AlphaType, ColorType, Data, FontMgr, Image, ImageInfo};
+use skia_safe::{AlphaType, ColorType, Data, FontMgr, Image, ImageInfo, RuntimeEffect};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -29,6 +31,8 @@ pub enum RenderError {
     ReadPixels,
     #[error("failed to encode PNG")]
     PngEncode,
+    #[error("SkSL compile error at '{path}': {detail}")]
+    SkslCompile { path: String, detail: String },
     #[error("GPU backend unavailable: {0}")]
     GpuUnavailable(String),
 }
@@ -163,11 +167,122 @@ impl SharedLayerCache {
     }
 }
 
+/// Thread-safe byte-budgeted LRU cache for streaming `ImageSequence` frames (on-demand decode,
+/// avoiding eagerly loading hundreds of sequence frames into RAM).
+pub struct SharedImageSequenceCache {
+    budget_bytes: usize,
+    inner: Mutex<SeqCacheInner>,
+}
+
+struct SeqCacheInner {
+    used_bytes: usize,
+    hits: u64,
+    misses: u64,
+    lru: LruCache<(String, usize), Arc<SharedRgbaImage>>,
+}
+
+impl SharedImageSequenceCache {
+    pub fn new(budget_bytes: usize) -> Self {
+        let cap = NonZeroUsize::new(2048).expect("non-zero");
+        Self {
+            budget_bytes: budget_bytes.max(32 * 1024 * 1024),
+            inner: Mutex::new(SeqCacheInner {
+                used_bytes: 0,
+                hits: 0,
+                misses: 0,
+                lru: LruCache::new(cap),
+            }),
+        }
+    }
+
+    pub fn get(&self, asset_id: &str, index: usize) -> Option<Arc<SharedRgbaImage>> {
+        let mut guard = self.inner.lock().expect("sequence cache poisoned");
+        let key = (asset_id.to_string(), index);
+        if let Some(val) = guard.lru.get(&key).cloned() {
+            guard.hits += 1;
+            Some(val)
+        } else {
+            guard.misses += 1;
+            None
+        }
+    }
+
+    pub fn insert(&self, asset_id: String, index: usize, img: Arc<SharedRgbaImage>) {
+        let bytes = img.byte_len();
+        if bytes > self.budget_bytes {
+            return;
+        }
+        let mut guard = self.inner.lock().expect("sequence cache poisoned");
+        let key = (asset_id, index);
+        if let Some(old) = guard.lru.put(key, img) {
+            guard.used_bytes = guard.used_bytes.saturating_sub(old.byte_len());
+        }
+        guard.used_bytes += bytes;
+        while guard.used_bytes > self.budget_bytes {
+            if let Some((_, evicted)) = guard.lru.pop_lru() {
+                guard.used_bytes = guard.used_bytes.saturating_sub(evicted.byte_len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn stats(&self) -> (u64, u64, usize) {
+        let guard = self.inner.lock().expect("sequence cache poisoned");
+        (guard.hits, guard.misses, guard.used_bytes)
+    }
+}
+
+/// Decodes an encoded image file (PNG/JPEG/WebP/etc.) into premultiplied RGBA8888 pixels.
+fn decode_raster_file(path: &str, id: &str) -> Result<SharedRgbaImage, RenderError> {
+    let bytes = fs::read(path).map_err(|source| RenderError::AssetIo {
+        path: path.to_string(),
+        source,
+    })?;
+    decode_raster_bytes(&bytes, path, id)
+}
+
+fn decode_raster_bytes(bytes: &[u8], path: &str, id: &str) -> Result<SharedRgbaImage, RenderError> {
+    let data = Data::new_copy(bytes);
+    let img = skia_safe::Image::from_encoded(data).ok_or_else(|| RenderError::ImageDecode {
+        id: id.to_string(),
+        path: path.to_string(),
+    })?;
+    let w = img.width() as u32;
+    let h = img.height() as u32;
+    let info = ImageInfo::new(
+        (w as i32, h as i32),
+        ColorType::RGBA8888,
+        AlphaType::Premul,
+        None,
+    );
+    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+    if !img.read_pixels(
+        &info,
+        &mut pixels,
+        (w as usize) * 4,
+        (0, 0),
+        skia_safe::image::CachingHint::Disallow,
+    ) {
+        return Err(RenderError::ImageDecode {
+            id: id.to_string(),
+            path: path.to_string(),
+        });
+    }
+    Ok(SharedRgbaImage {
+        width: w,
+        height: h,
+        pixels,
+    })
+}
+
 /// Immutable asset pool loaded once per render job and shared via `Arc` across all threads.
 pub struct AssetPool {
     pub images: HashMap<String, StoredImageAsset>,
+    pub image_sequences: HashMap<String, ImageSequenceAsset>,
     pub fonts: Vec<(String, Arc<Vec<u8>>)>,
     pub layer_cache: SharedLayerCache,
+    pub sequence_cache: SharedImageSequenceCache,
 }
 
 impl AssetPool {
@@ -189,43 +304,16 @@ impl AssetPool {
             if is_svg {
                 images.insert(asset.id.clone(), StoredImageAsset::Svg(Arc::new(bytes)));
             } else {
-                let data = Data::new_copy(&bytes);
-                let img = skia_safe::Image::from_encoded(data).ok_or_else(|| {
-                    RenderError::ImageDecode {
-                        id: asset.id.clone(),
-                        path: asset.path.clone(),
-                    }
-                })?;
-                let w = img.width() as u32;
-                let h = img.height() as u32;
-                let info = ImageInfo::new(
-                    (w as i32, h as i32),
-                    ColorType::RGBA8888,
-                    AlphaType::Premul,
-                    None,
-                );
-                let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
-                if !img.read_pixels(
-                    &info,
-                    &mut pixels,
-                    (w as usize) * 4,
-                    (0, 0),
-                    skia_safe::image::CachingHint::Disallow,
-                ) {
-                    return Err(RenderError::ImageDecode {
-                        id: asset.id.clone(),
-                        path: asset.path.clone(),
-                    });
-                }
-                images.insert(
-                    asset.id.clone(),
-                    StoredImageAsset::Raster(Arc::new(SharedRgbaImage {
-                        width: w,
-                        height: h,
-                        pixels,
-                    })),
-                );
+                let decoded = decode_raster_bytes(&bytes, &asset.path, &asset.id)?;
+                images.insert(asset.id.clone(), StoredImageAsset::Raster(Arc::new(decoded)));
             }
+        }
+
+        // Image sequences are NOT eagerly decoded — only descriptors are stored here and individual
+        // frames are streamed on demand through `sequence_cache` (bounded byte-budget LRU).
+        let mut image_sequences = HashMap::with_capacity(scene.image_sequences.len());
+        for seq in &scene.image_sequences {
+            image_sequences.insert(seq.id.clone(), seq.clone());
         }
 
         let mut fonts = Vec::with_capacity(scene.fonts.len());
@@ -245,11 +333,28 @@ impl AssetPool {
             fonts.push((font.family.clone(), Arc::new(bytes)));
         }
 
+        let budget_bytes = cache_budget_mb.saturating_mul(1024 * 1024);
         Ok(Arc::new(Self {
             images,
+            image_sequences,
             fonts,
-            layer_cache: SharedLayerCache::new(cache_budget_mb * 1024 * 1024),
+            layer_cache: SharedLayerCache::new(budget_bytes),
+            sequence_cache: SharedImageSequenceCache::new(budget_bytes),
         }))
+    }
+
+    /// Loads (or retrieves from byte-budgeted LRU cache) one frame of a declared `ImageSequence`.
+    pub fn load_sequence_frame(&self, asset_id: &str, index: usize) -> Option<Arc<SharedRgbaImage>> {
+        if let Some(hit) = self.sequence_cache.get(asset_id, index) {
+            return Some(hit);
+        }
+        let seq = self.image_sequences.get(asset_id)?;
+        let path = seq.resolve_path(index)?;
+        let decoded = decode_raster_file(&path, asset_id).ok()?;
+        let arc = Arc::new(decoded);
+        self.sequence_cache
+            .insert(asset_id.to_string(), index, Arc::clone(&arc));
+        Some(arc)
     }
 
     /// Creates a thread-local Skia FontCollection registering all custom scene fonts + system fallback.
@@ -268,4 +373,112 @@ impl AssetPool {
         fc.set_default_font_manager(sys_fm, None);
         fc
     }
+}
+
+/// Fail-closed validation of every SkSL `RuntimeEffect` shader declared in a `SceneDocument`.
+pub fn validate_scene_sksl(scene: &SceneDocument) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let mut compiled: HashMap<String, Result<RuntimeEffect, String>> = HashMap::new();
+
+    fn check_spec(
+        spec: &SkslShaderSpec,
+        path: &str,
+        is_layer_filter: bool,
+        compiled: &mut HashMap<String, Result<RuntimeEffect, String>>,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        if spec.sksl.trim().is_empty() {
+            return;
+        }
+        if !compiled.contains_key(&spec.sksl) {
+            let res = RuntimeEffect::make_for_shader(&spec.sksl, None);
+            compiled.insert(spec.sksl.clone(), res);
+        }
+        match compiled.get(&spec.sksl).unwrap() {
+            Err(err) => {
+                diags.push(Diagnostic::new(
+                    format!("{path}.sksl"),
+                    "SKSL_COMPILE_ERROR",
+                    err.trim().to_string(),
+                ));
+            }
+            Ok(effect) => {
+                if is_layer_filter && effect.find_child(&spec.child_name).is_none() {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.child_name"),
+                        "SKSL_MISSING_CHILD_SHADER",
+                        format!(
+                            "layer filter SkSL shader must declare `uniform shader {};`",
+                            spec.child_name
+                        ),
+                    ));
+                }
+                for uname in spec.image_uniforms.keys() {
+                    if effect.find_child(uname).is_none() {
+                        diags.push(Diagnostic::new(
+                            format!("{path}.image_uniforms.{uname}"),
+                            "SKSL_MISSING_CHILD_SHADER",
+                            format!("SkSL shader does not declare `uniform shader {uname};`"),
+                        ));
+                    }
+                }
+                let mut seen_uniforms = HashSet::new();
+                for uname in spec.uniforms.keys() {
+                    if seen_uniforms.insert(uname.as_str()) && effect.find_uniform(uname).is_none() {
+                        diags.push(Diagnostic::new(
+                            format!("{path}.uniforms.{uname}"),
+                            "SKSL_UNKNOWN_UNIFORM",
+                            format!("SkSL shader does not declare uniform '{uname}'"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_fill(
+        fill: &Option<PaintFill>,
+        path: &str,
+        compiled: &mut HashMap<String, Result<RuntimeEffect, String>>,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        if let Some(PaintFill::Sksl(spec)) = fill {
+            check_spec(spec, path, false, compiled, diags);
+        }
+    }
+
+    fn walk_layer(
+        layer: &LayerNode,
+        path: &str,
+        compiled: &mut HashMap<String, Result<RuntimeEffect, String>>,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        if let Some(f) = &layer.filter {
+            if let Some(sh) = &f.shader {
+                check_spec(sh, &format!("{path}.filter.shader"), true, compiled, diags);
+            }
+        }
+        if let Some(m) = &layer.matte {
+            walk_layer(&m.layer, &format!("{path}.matte.layer"), compiled, diags);
+        }
+        match &layer.kind {
+            LayerKind::Group { children } => {
+                for (i, ch) in children.iter().enumerate() {
+                    walk_layer(ch, &format!("{path}.children[{i}]"), compiled, diags);
+                }
+            }
+            LayerKind::Rect { fill, .. }
+            | LayerKind::Circle { fill, .. }
+            | LayerKind::Polygon { fill, .. }
+            | LayerKind::Path { fill, .. } => {
+                walk_fill(fill, &format!("{path}.fill"), compiled, diags);
+            }
+            _ => {}
+        }
+    }
+
+    for (i, layer) in scene.layers.iter().enumerate() {
+        walk_layer(layer, &format!("scene.layers[{i}]"), &mut compiled, &mut diags);
+    }
+    diags
 }

@@ -7,6 +7,17 @@ from typing import Literal, TypedDict
 
 BlendMode = Literal[
     "src_over",
+    "clear",
+    "src",
+    "dst",
+    "dst_over",
+    "src_in",
+    "dst_in",
+    "src_out",
+    "dst_out",
+    "src_a_top",
+    "dst_a_top",
+    "xor",
     "multiply",
     "screen",
     "overlay",
@@ -20,6 +31,9 @@ BlendMode = Literal[
     "exclusion",
     "plus",
 ]
+
+MatteMode = Literal["alpha", "alpha_inverted", "luma", "luma_inverted"]
+ImageTileMode = Literal["repeat", "clamp", "mirror", "decal"]
 
 Extrapolation = Literal["clamp", "extend", "identity"]
 StrokeCap = Literal["butt", "round", "square"]
