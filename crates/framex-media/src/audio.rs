@@ -158,48 +158,81 @@ pub fn mix_audio_tracks(
             }
 
             let inv_len = 1.0 / (blk_len as f32);
-            for k in 0..blk_len {
-                let i = blk + k;
-                let t = (k as f32) * inv_len;
-                let mut l = decoded[i * 2];
-                let mut r = decoded[i * 2 + 1];
-
-                if let Some((fl, fr, _)) = &mut lp_pair {
-                    l = fl.run(l);
-                    r = fr.run(r);
-                }
-                if let Some((fl, fr, _)) = &mut hp_pair {
-                    l = fl.run(l);
-                    r = fr.run(r);
-                }
-
-                // Exact W3C Web Audio StereoPannerNode stereo panning law
-                let pan = pan0 + (pan1 - pan0) * t;
-                let (pl, pr) = if pan.abs() <= 1e-5 {
-                    (l, r)
-                } else if pan <= 0.0 {
-                    let x = (pan + 1.0) * std::f32::consts::FRAC_PI_2;
-                    let gl = x.cos();
-                    let gr = x.sin();
-                    (l + r * gl, r * gr)
+            let pan_static = (pan1 - pan0).abs() <= 1e-6;
+            let pan_center = pan_static && pan0.abs() <= 1e-5;
+            let (static_gl, static_gr) = if pan_static && !pan_center {
+                let x = if pan0 <= 0.0 {
+                    (pan0 + 1.0) * std::f32::consts::FRAC_PI_2
                 } else {
-                    let x = pan * std::f32::consts::FRAC_PI_2;
-                    let gl = x.cos();
-                    let gr = x.sin();
-                    (l * gl, r + l * gr)
+                    pan0 * std::f32::consts::FRAC_PI_2
                 };
+                (x.cos(), x.sin())
+            } else {
+                (1.0, 1.0)
+            };
+            let has_fade = (fade_in_n > 0 && blk < fade_in_n)
+                || (fade_out_n > 0 && blk_end + fade_out_n >= n_frames);
 
-                let mut g = vol0 + (vol1 - vol0) * t;
-                if fade_in_n > 0 && i < fade_in_n {
-                    g *= (i as f32) / (fade_in_n as f32);
+            if lp_pair.is_none() && hp_pair.is_none() && pan_center && !has_fade {
+                let dv = (vol1 - vol0) * inv_len;
+                for k in 0..blk_len {
+                    let i = blk + k;
+                    let g = vol0 + dv * (k as f32);
+                    let s = i * 2;
+                    let d = (dst_offset_samples + i) * 2;
+                    mix[d] += decoded[s] * g;
+                    mix[d + 1] += decoded[s + 1] * g;
                 }
-                if fade_out_n > 0 && i + fade_out_n >= n_frames {
-                    g *= ((n_frames - i) as f32) / (fade_out_n as f32);
-                }
+            } else {
+                for k in 0..blk_len {
+                    let i = blk + k;
+                    let t = (k as f32) * inv_len;
+                    let mut l = decoded[i * 2];
+                    let mut r = decoded[i * 2 + 1];
 
-                let d = (dst_offset_samples + i) * 2;
-                mix[d] += pl * g;
-                mix[d + 1] += pr * g;
+                    if let Some((fl, fr, _)) = &mut lp_pair {
+                        l = fl.run(l);
+                        r = fr.run(r);
+                    }
+                    if let Some((fl, fr, _)) = &mut hp_pair {
+                        l = fl.run(l);
+                        r = fr.run(r);
+                    }
+
+                    // Exact W3C Web Audio StereoPannerNode stereo panning law
+                    let (pl, pr) = if pan_center {
+                        (l, r)
+                    } else if pan_static {
+                        if pan0 <= 0.0 {
+                            (l + r * static_gl, r * static_gr)
+                        } else {
+                            (l * static_gl, r + l * static_gr)
+                        }
+                    } else {
+                        let pan = pan0 + (pan1 - pan0) * t;
+                        if pan.abs() <= 1e-5 {
+                            (l, r)
+                        } else if pan <= 0.0 {
+                            let x = (pan + 1.0) * std::f32::consts::FRAC_PI_2;
+                            (l + r * x.cos(), r * x.sin())
+                        } else {
+                            let x = pan * std::f32::consts::FRAC_PI_2;
+                            (l * x.cos(), r + l * x.sin())
+                        }
+                    };
+
+                    let mut g = vol0 + (vol1 - vol0) * t;
+                    if fade_in_n > 0 && i < fade_in_n {
+                        g *= (i as f32) / (fade_in_n as f32);
+                    }
+                    if fade_out_n > 0 && i + fade_out_n >= n_frames {
+                        g *= ((n_frames - i) as f32) / (fade_out_n as f32);
+                    }
+
+                    let d = (dst_offset_samples + i) * 2;
+                    mix[d] += pl * g;
+                    mix[d + 1] += pr * g;
+                }
             }
             blk = blk_end;
         }

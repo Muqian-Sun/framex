@@ -1424,4 +1424,127 @@ mod tests {
             "camera 3D rotate_y must foreshorten scene: f0={area_f0}, f3={area_f3}"
         );
     }
+
+    #[test]
+    fn u16_motion_blur_accum_matches_exact_integer_division_for_all_sample_counts() {
+        for n in 2u32..=32 {
+            let max_acc = (255 * n) as usize;
+            let accum: Vec<u16> = (0..=max_acc).map(|v| v as u16).collect();
+            let mut dst = vec![0u8; accum.len()];
+            backend::finalize_u16_accum(&accum, n, false, &mut dst);
+            let half = n / 2;
+            for (v, &got) in dst.iter().enumerate() {
+                let expected = (((v as u32) + half) / n).min(255) as u8;
+                assert_eq!(got, expected, "mismatch for n={n}, acc={v}: got={got}, expected={expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_f16_motion_blur_matches_cpu_exact_accum_opaque_and_transparent() {
+        if !probe_gpu().available {
+            return;
+        }
+        let make_mb_scene = |transparent: bool, samples: u32| {
+            let mut scene = empty_scene(
+                320,
+                180,
+                10,
+                vec![LayerNode {
+                    id: "mover".into(),
+                    from: 0,
+                    duration: 10,
+                    visible: true,
+                    cache_key: None,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::Interpolate {
+                            input_range: vec![0.0, 5.0],
+                            output_range: vec![20.0, 220.0],
+                            easing: Easing::Linear,
+                            extrapolate_left: Extrapolation::Clamp,
+                            extrapolate_right: Extrapolation::Clamp,
+                        },
+                        y: AnimatedNumber::constant(50.0),
+                        ..Default::default()
+                    },
+                    blend_mode: BlendMode::SrcOver,
+                    filter: None,
+                    clip: None,
+                    matte: None,
+                    motion_blur: None,
+                    kind: LayerKind::Rect {
+                        width: AnimatedNumber::constant(48.0),
+                        height: AnimatedNumber::constant(80.0),
+                        radius: AnimatedNumber::constant(0.0),
+                        fill: Some(PaintFill::Solid {
+                            color: AnimatedColor::solid(ColorRgba::new(240, 140, 40, 220)),
+                        }),
+                        stroke: None,
+                    },
+                }],
+            );
+            scene.background = if transparent {
+                None
+            } else {
+                Some(ColorRgba::new(10, 20, 36, 255))
+            };
+            scene.motion_blur = Some(MotionBlurSpec {
+                samples,
+                shutter_angle: 180.0,
+                shutter_phase: -90.0,
+            });
+            scene
+        };
+
+        for (transparent, samples_n) in [(false, 8u32), (true, 7u32)] {
+            let scene = make_mb_scene(transparent, samples_n);
+            let assets = AssetPool::load(&scene, 32).unwrap();
+            let mut cpu = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, assets.clone()).unwrap();
+            let mut gpu = RenderSession::new(320, 180, 1.0, BackendPreference::Gpu, assets).unwrap();
+            assert_ne!(gpu.active_backend(), ActiveBackend::Cpu);
+
+            let samples: Vec<(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)> = (0..samples_n)
+                .map(|k| (evaluate_frame_sample(&scene, 2, k, samples_n), HashMap::new()))
+                .collect();
+
+            let px_cpu = cpu.render_samples_to_rgba(&samples, transparent).unwrap();
+            let px_gpu = gpu.render_samples_to_rgba(&samples, transparent).unwrap();
+            assert_eq!(px_cpu.len(), px_gpu.len());
+
+            let mut max_diff = 0i32;
+            let mut trail_pixels = 0usize;
+            for (c, g) in px_cpu.chunks_exact(4).zip(px_gpu.chunks_exact(4)) {
+                if (!transparent && c[0] > 40 && c[0] < 200)
+                    || (transparent && c[3] > 20 && c[3] < 200)
+                {
+                    trail_pixels += 1;
+                }
+                for ch in 0..4 {
+                    max_diff = max_diff.max((c[ch] as i32 - g[ch] as i32).abs());
+                }
+            }
+            assert!(trail_pixels > 200, "expected motion blur trail pixels, got {trail_pixels}");
+            assert!(
+                max_diff <= 3,
+                "GPU F16 motion blur diverged from CPU (transparent={transparent}, n={samples_n}): max_diff={max_diff}"
+            );
+
+            // Also verify async YUV420 readback works directly with multi-sample GPU motion blur!
+            if !transparent && gpu.supports_async_gpu_yuv() {
+                gpu.enable_ring_buffers(2);
+                gpu.enqueue_async_yuv420_samples(42, &samples).unwrap();
+                let mut got_yuv = false;
+                gpu.poll_async_yuv420::<RenderError, _>(true, |tag, frame_opt| {
+                    assert_eq!(tag, 42);
+                    let yuv = frame_opt.expect("expected valid async YUV420 frame");
+                    let (y, ys) = yuv.y_plane();
+                    assert!(ys >= 320 && y.len() >= ys * 180);
+                    got_yuv = true;
+                    Ok(())
+                })
+                .unwrap();
+                assert!(got_yuv, "GPU async YUV420 motion blur callback must fire");
+            }
+        }
+    }
 }

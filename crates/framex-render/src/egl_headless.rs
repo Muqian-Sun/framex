@@ -419,6 +419,26 @@ mod linux_impl {
             )
             .ok_or(RenderError::SurfaceInit { width, height })
         }
+
+        pub(crate) fn create_surface_f16(&mut self, width: u32, height: u32) -> Option<Surface> {
+            let info = ImageInfo::new(
+                (width as i32, height as i32),
+                ColorType::RGBAF16,
+                AlphaType::Premul,
+                None,
+            );
+            let mut rctx: skia_safe::gpu::RecordingContext = self.direct_context.clone().into();
+            skia_safe::gpu::ganesh::surface_ganesh::render_target(
+                &mut rctx,
+                skia_safe::gpu::Budgeted::Yes,
+                &info,
+                None,
+                skia_safe::gpu::SurfaceOrigin::TopLeft,
+                None,
+                false,
+                false,
+            )
+        }
     }
 
     pub(crate) fn probe_egl_headless() -> Option<(String, String)> {

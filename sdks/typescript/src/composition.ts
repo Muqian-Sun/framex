@@ -20,6 +20,7 @@ import type {
   ColorOrAnim,
   ColorRgba,
   CornerPinSpec,
+  Diagnostic,
   DropShadowSpec,
   EasingSpec,
   Extrapolation,
@@ -1224,7 +1225,7 @@ export class Composition {
     return this.doc;
   }
 
-  async validate(opts: { session?: FramexSession } = {}): Promise<{ valid: boolean; diagnostics: unknown[] }> {
+  async validate(opts: { session?: FramexSession } = {}): Promise<{ valid: boolean; diagnostics: Diagnostic[] }> {
     return invokeRuntime(
       { op: 'validate', scene: this.doc },
       { runtimePath: this.runtimePath, session: opts.session ?? this.session },

@@ -1147,7 +1147,6 @@ where
     let use_zero_copy_avframe = encoders.len() == 1 && direct_yuv_fmt.is_some();
     let decouple_gpu_simd = will_try_gpu && direct_yuv_fmt.is_some();
     let has_videos = !scene.videos.is_empty();
-    let has_motion_blur = scene_has_motion_blur(scene);
 
     let producer_count = if will_try_gpu {
         1
@@ -1261,7 +1260,7 @@ where
                         session.fallback_reason().map(String::from),
                     ));
 
-                    let mut use_async_yuv = !has_motion_blur && session.supports_async_gpu_yuv();
+                    let mut use_async_yuv = session.supports_async_gpu_yuv();
                     let ring_depth = if use_async_yuv {
                         session.enable_ring_buffers(3).max(1)
                     } else {
@@ -1344,14 +1343,13 @@ where
                                 if aborted_ref.load(Ordering::Relaxed) {
                                     return Ok(false);
                                 }
-                                let eval = evaluate_frame(scene, start_frame + off);
-                                let vframes = fetch_video_frames_for_eval(&eval, vpool)?;
+                                let samples =
+                                    evaluate_frame_samples(scene, start_frame + off, Some(vpool))?;
                                 let Ok(mut rgba_buf) = rgba_free_rx.recv() else {
                                     return Ok(false);
                                 };
-                                session.render_into_rgba_buf(
-                                    &eval,
-                                    &vframes,
+                                session.render_samples_into_rgba_buf(
+                                    &samples,
                                     needs_unpremul,
                                     &mut rgba_buf,
                                 )?;
@@ -1367,8 +1365,7 @@ where
                          offset: u32,
                          samples: &FrameSamples|
                          -> Result<bool, EngineError> {
-                            if use_async_yuv && samples.len() == 1 {
-                                let (eval, vframes) = &samples[0];
+                            if use_async_yuv {
                                 // Drain any already-completed async readbacks before enqueuing
                                 drain_ready(session, false, &mut use_async_yuv, &mut async_failed_offsets)?;
                                 let mut empty_polls = 0u32;
@@ -1394,7 +1391,7 @@ where
                                     }
                                 }
                                 if use_async_yuv {
-                                    if session.enqueue_async_yuv420(offset, eval, vframes).is_ok() {
+                                    if session.enqueue_async_yuv420_samples(offset, samples).is_ok() {
                                         // Non-blocking poll in case driver completed immediately
                                         drain_ready(
                                             session,

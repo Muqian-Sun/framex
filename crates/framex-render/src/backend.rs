@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use framex_ir::{BackendPreference, EvaluatedFrame, VideoFrameKey};
 use skia_safe::gpu::{SubmitInfo, SyncCpu};
 use skia_safe::image::{AsyncReadResult, RescaleGamma, RescaleMode};
-use skia_safe::{surfaces, AlphaType, ColorType, IRect, ISize, ImageInfo, Surface, YUVColorSpace};
+use skia_safe::{
+    surfaces, AlphaType, BlendMode as SkBlendMode, Color, ColorType, IRect, ISize, ImageInfo,
+    Paint, Surface, YUVColorSpace,
+};
 
 use crate::assets::{AssetPool, DecodedVideoFrame, RenderError};
 use crate::draw::{draw_evaluated_frame, ThreadDrawState};
@@ -224,6 +227,26 @@ impl MetalGpuContext {
         )
         .ok_or(RenderError::SurfaceInit { width, height })
     }
+
+    fn create_surface_f16(&mut self, width: u32, height: u32) -> Option<Surface> {
+        let info = ImageInfo::new(
+            (width as i32, height as i32),
+            ColorType::RGBAF16,
+            AlphaType::Premul,
+            None,
+        );
+        let mut rctx: skia_safe::gpu::RecordingContext = self.direct_context.clone().into();
+        skia_safe::gpu::ganesh::surface_ganesh::render_target(
+            &mut rctx,
+            skia_safe::gpu::Budgeted::Yes,
+            &info,
+            None,
+            skia_safe::gpu::SurfaceOrigin::TopLeft,
+            None,
+            false,
+            false,
+        )
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -333,6 +356,26 @@ impl VulkanGpuContext {
         )
         .ok_or(RenderError::SurfaceInit { width, height })
     }
+
+    fn create_surface_f16(&mut self, width: u32, height: u32) -> Option<Surface> {
+        let info = ImageInfo::new(
+            (width as i32, height as i32),
+            ColorType::RGBAF16,
+            AlphaType::Premul,
+            None,
+        );
+        let mut rctx: skia_safe::gpu::RecordingContext = self.direct_context.clone().into();
+        skia_safe::gpu::ganesh::surface_ganesh::render_target(
+            &mut rctx,
+            skia_safe::gpu::Budgeted::Yes,
+            &info,
+            None,
+            skia_safe::gpu::SurfaceOrigin::TopLeft,
+            None,
+            false,
+            false,
+        )
+    }
 }
 
 /// Borrowed planar BT.709-Limited YUV420 frame produced directly on the GPU via Skia async readback.
@@ -380,6 +423,9 @@ pub struct RenderSession {
     async_in_flight: usize,
     ring_cursor: usize,
     surfaces: Vec<Surface>,
+    /// Lazily allocated GPU RGBAF16 offscreen accumulator for zero-readback GPU motion blur.
+    mb_gpu_accum: Option<Surface>,
+    mb_gpu_accum_failed: bool,
     #[cfg(target_os = "macos")]
     metal_ctx: Option<MetalGpuContext>,
     #[cfg(not(target_os = "macos"))]
@@ -387,8 +433,10 @@ pub struct RenderSession {
     #[cfg(target_os = "linux")]
     egl_ctx: Option<crate::egl_headless::EglGpuContext>,
     readback_buf: Vec<u8>,
-    /// Lazily allocated temporal accumulator for cinema shutter-angle motion blur.
-    mb_accum: Vec<u32>,
+    /// Lazily allocated CPU temporal accumulator (u16 supports up to 257 samples with 2x less RAM/bandwidth).
+    mb_accum: Vec<u16>,
+    /// Persistent finalized RGBA output buffer for zero-alloc `render_samples_and_consume`.
+    mb_out_buf: Vec<u8>,
 }
 
 impl Drop for RenderSession {
@@ -405,6 +453,7 @@ impl Drop for RenderSession {
         if let Ok(mut q) = self.async_completed.lock() {
             q.clear();
         }
+        self.mb_gpu_accum = None;
         self.surfaces.clear();
     }
 }
@@ -439,9 +488,12 @@ impl RenderSession {
                             async_in_flight: 0,
                             ring_cursor: 0,
                             surfaces: vec![surface],
+                            mb_gpu_accum: None,
+                            mb_gpu_accum_failed: false,
                             metal_ctx: Some(mctx),
                             readback_buf: vec![0u8; (pw as usize) * (ph as usize) * 4],
                             mb_accum: Vec::new(),
+                            mb_out_buf: Vec::new(),
                         });
                     }
                     Err(e) => {
@@ -474,11 +526,14 @@ impl RenderSession {
                             async_in_flight: 0,
                             ring_cursor: 0,
                             surfaces: vec![surface],
+                            mb_gpu_accum: None,
+                            mb_gpu_accum_failed: false,
                             vulkan_ctx: Some(vctx),
                             #[cfg(target_os = "linux")]
                             egl_ctx: None,
                             readback_buf: vec![0u8; (pw as usize) * (ph as usize) * 4],
                             mb_accum: Vec::new(),
+                            mb_out_buf: Vec::new(),
                         });
                     }
                     Err(e) => format!("Vulkan surface init failed: {e}"),
@@ -504,10 +559,13 @@ impl RenderSession {
                                 async_in_flight: 0,
                                 ring_cursor: 0,
                                 surfaces: vec![surface],
+                                mb_gpu_accum: None,
+                                mb_gpu_accum_failed: false,
                                 vulkan_ctx: None,
                                 egl_ctx: Some(ectx),
                                 readback_buf: vec![0u8; (pw as usize) * (ph as usize) * 4],
                                 mb_accum: Vec::new(),
+                                mb_out_buf: Vec::new(),
                             });
                         }
                         Err(e) => {
@@ -569,6 +627,8 @@ impl RenderSession {
             async_in_flight: 0,
             ring_cursor: 0,
             surfaces: vec![surface],
+            mb_gpu_accum: None,
+            mb_gpu_accum_failed: true,
             #[cfg(target_os = "macos")]
             metal_ctx: None,
             #[cfg(not(target_os = "macos"))]
@@ -577,6 +637,7 @@ impl RenderSession {
             egl_ctx: None,
             readback_buf: Vec::new(),
             mb_accum: Vec::new(),
+            mb_out_buf: Vec::new(),
         })
     }
 
@@ -652,6 +713,148 @@ impl RenderSession {
         }
     }
 
+    /// Lazily allocates a GPU `RGBAF16` accumulation target for VRAM-resident motion blur.
+    fn ensure_gpu_mb_accum(&mut self) -> bool {
+        if self.backend == ActiveBackend::Cpu || self.mb_gpu_accum_failed {
+            return false;
+        }
+        if self.mb_gpu_accum.is_some() {
+            return true;
+        }
+        let w = self.width;
+        let h = self.height;
+        #[cfg(target_os = "macos")]
+        let surf = self.metal_ctx.as_mut().and_then(|c| c.create_surface_f16(w, h));
+        #[cfg(target_os = "linux")]
+        let surf = self
+            .vulkan_ctx
+            .as_mut()
+            .and_then(|c| c.create_surface_f16(w, h))
+            .or_else(|| self.egl_ctx.as_mut().and_then(|c| c.create_surface_f16(w, h)));
+        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+        let surf = self.vulkan_ctx.as_mut().and_then(|c| c.create_surface_f16(w, h));
+
+        if let Some(s) = surf {
+            self.mb_gpu_accum = Some(s);
+            true
+        } else {
+            self.mb_gpu_accum_failed = true;
+            false
+        }
+    }
+
+    /// Accumulates `samples` (N >= 2) entirely on the GPU using a 16-bit half-float (`RGBAF16`)
+    /// additive accumulator surface (`BlendMode::Plus` weighted by `1/N`) with ZERO per-sample
+    /// PCIe readbacks. Leaves the averaged half-float result in `self.mb_gpu_accum`.
+    fn accumulate_samples_on_gpu(
+        &mut self,
+        scratch_surface_idx: usize,
+        samples: &[(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)],
+    ) -> bool {
+        if !self.ensure_gpu_mb_accum() {
+            return false;
+        }
+        let n = samples.len();
+        if n == 0 {
+            return false;
+        }
+        let weight = 1.0f32 / (n as f32);
+        let mut accum = match self.mb_gpu_accum.take() {
+            Some(s) => s,
+            None => return false,
+        };
+
+        {
+            let ac = accum.canvas();
+            ac.reset_matrix();
+            ac.clear(Color::TRANSPARENT);
+        }
+
+        let mut add_paint = Paint::default();
+        add_paint.set_blend_mode(SkBlendMode::Plus);
+        add_paint.set_alpha_f(weight);
+
+        for (eval, vframes) in samples {
+            {
+                #[cfg(target_os = "macos")]
+                let mut gpu_ctx = self.metal_ctx.as_mut().map(|m| &mut m.direct_context);
+                #[cfg(target_os = "linux")]
+                let mut gpu_ctx = self
+                    .vulkan_ctx
+                    .as_mut()
+                    .map(|v| &mut v.direct_context)
+                    .or_else(|| self.egl_ctx.as_mut().map(|e| &mut e.direct_context));
+                #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+                let mut gpu_ctx = self.vulkan_ctx.as_mut().map(|v| &mut v.direct_context);
+
+                let canvas = self.surfaces[scratch_surface_idx].canvas();
+                draw_evaluated_frame(
+                    canvas,
+                    eval,
+                    self.scale,
+                    &self.assets,
+                    &mut self.state,
+                    vframes,
+                    gpu_ctx.as_deref_mut(),
+                );
+            }
+            let sample_img = self.surfaces[scratch_surface_idx].image_snapshot();
+            accum.canvas().draw_image(&sample_img, (0.0, 0.0), Some(&add_paint));
+        }
+
+        self.mb_gpu_accum = Some(accum);
+        true
+    }
+
+    /// Accumulates `samples` in `RGBAF16` VRAM and resolves onto `self.surfaces[surface_idx]`
+    /// (RGBA8888) so GPU async YUV420 readback can run directly on the ring surface.
+    fn render_samples_onto_gpu_surface(
+        &mut self,
+        surface_idx: usize,
+        samples: &[(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)],
+    ) -> bool {
+        if !self.accumulate_samples_on_gpu(surface_idx, samples) {
+            return false;
+        }
+        let resolved_img = match self.mb_gpu_accum.as_mut() {
+            Some(accum) => accum.image_snapshot(),
+            None => return false,
+        };
+        let mut copy_paint = Paint::default();
+        copy_paint.set_blend_mode(SkBlendMode::Src);
+        let dst_canvas = self.surfaces[surface_idx].canvas();
+        dst_canvas.reset_matrix();
+        dst_canvas.draw_image(&resolved_img, (0.0, 0.0), Some(&copy_paint));
+        true
+    }
+
+    fn enqueue_surface_async_yuv420(&mut self, idx: usize, frame_tag: u32) {
+        let completed = Arc::clone(&self.async_completed);
+        let src_rect = IRect::from_wh(self.width as i32, self.height as i32);
+        let dst_size = ISize::new(self.width as i32, self.height as i32);
+        self.surfaces[idx].async_rescale_and_read_pixels_yuv420(
+            YUVColorSpace::Rec709_Limited,
+            None,
+            src_rect,
+            dst_size,
+            RescaleGamma::Src,
+            RescaleMode::Nearest,
+            move |res| {
+                if let Ok(mut q) = completed.lock() {
+                    q.push_back((frame_tag, res));
+                }
+            },
+        );
+
+        if let Some(ctx) = self.direct_context_mut() {
+            ctx.submit(SubmitInfo {
+                sync: SyncCpu::No,
+                ..Default::default()
+            });
+        }
+        self.async_in_flight += 1;
+    }
+
     /// Draws `eval` onto the next GPU ring surface, schedules GPU-shader RGBA -> BT.709 YUV420
     /// async readback (62.5% less PCIe bandwidth than RGBA!), and submits non-blockingly.
     pub fn enqueue_async_yuv420(
@@ -690,30 +893,33 @@ impl RenderSession {
             );
         }
 
-        let completed = Arc::clone(&self.async_completed);
-        let src_rect = IRect::from_wh(self.width as i32, self.height as i32);
-        let dst_size = ISize::new(self.width as i32, self.height as i32);
-        self.surfaces[idx].async_rescale_and_read_pixels_yuv420(
-            YUVColorSpace::Rec709_Limited,
-            None,
-            src_rect,
-            dst_size,
-            RescaleGamma::Src,
-            RescaleMode::Nearest,
-            move |res| {
-                if let Ok(mut q) = completed.lock() {
-                    q.push_back((frame_tag, res));
-                }
-            },
-        );
+        self.enqueue_surface_async_yuv420(idx, frame_tag);
+        Ok(())
+    }
 
-        if let Some(ctx) = self.direct_context_mut() {
-            ctx.submit(SubmitInfo {
-                sync: SyncCpu::No,
-                ..Default::default()
-            });
+    /// Enqueues 1 or N motion-blur temporal samples onto the GPU async YUV420 readback ring.
+    /// For N >= 2, accumulates all sub-frames in VRAM (`RGBAF16`) and performs a single GPU
+    /// async YUV420 readback (zero per-sample PCIe roundtrips and zero CPU RGBA->YUV work).
+    pub fn enqueue_async_yuv420_samples(
+        &mut self,
+        frame_tag: u32,
+        samples: &[(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)],
+    ) -> Result<(), RenderError> {
+        if samples.is_empty() || !self.supports_async_gpu_yuv() {
+            return Err(RenderError::ReadPixels);
         }
-        self.async_in_flight += 1;
+        if samples.len() == 1 {
+            return self.enqueue_async_yuv420(frame_tag, &samples[0].0, &samples[0].1);
+        }
+        if !self.ensure_gpu_mb_accum() {
+            return Err(RenderError::ReadPixels);
+        }
+        let idx = self.ring_cursor % self.surfaces.len();
+        self.ring_cursor = self.ring_cursor.wrapping_add(1);
+        if !self.render_samples_onto_gpu_surface(idx, samples) {
+            return Err(RenderError::ReadPixels);
+        }
+        self.enqueue_surface_async_yuv420(idx, frame_tag);
         Ok(())
     }
 
@@ -913,9 +1119,12 @@ impl RenderSession {
         Ok(out)
     }
 
-    /// Renders 1 or N temporal sub-frame samples and averages them in premultiplied RGBA8888 space
+    /// Renders 1 or N temporal sub-frame samples and averages them in premultiplied RGBA space
     /// (exact physical shutter integral for motion blur across CPU, Metal, Vulkan, and EGL).
-    /// When `samples.len() == 1`, dispatches straight to `render_into_rgba_buf` with zero overhead.
+    /// - When `samples.len() == 1`, dispatches straight to `render_into_rgba_buf` with zero overhead.
+    /// - On GPU backends, accumulates all N samples in VRAM (`RGBAF16`) and performs a single readback.
+    /// - On CPU (or drivers without `RGBAF16` RT), accumulates in SIMD-friendly `u16` buffers with
+    ///   branchless power-of-two shift / exact 20-bit fixed-point reciprocal division.
     pub fn render_samples_into_rgba_buf(
         &mut self,
         samples: &[(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)],
@@ -930,6 +1139,34 @@ impl RenderSession {
         }
 
         let needed = (self.width as usize) * (self.height as usize) * 4;
+        if dst_buf.len() != needed {
+            dst_buf.resize(needed, 0);
+        }
+
+        // Fast VRAM-resident GPU accumulation path (1 readback per frame instead of N!).
+        // Reads directly from the RGBAF16 accumulator so unpremultiplication happens at full
+        // half-float precision without 8-bit premul quantization banding on transparent trails.
+        if self.backend != ActiveBackend::Cpu && self.accumulate_samples_on_gpu(0, samples) {
+            let alpha_type = if unpremul {
+                AlphaType::Unpremul
+            } else {
+                AlphaType::Premul
+            };
+            let info = ImageInfo::new(
+                (self.width as i32, self.height as i32),
+                ColorType::RGBA8888,
+                alpha_type,
+                None,
+            );
+            if let Some(accum) = self.mb_gpu_accum.as_mut() {
+                if accum.read_pixels(&info, dst_buf, (self.width as usize) * 4, (0, 0)) {
+                    return Ok((self.width, self.height));
+                }
+            }
+            return Err(RenderError::ReadPixels);
+        }
+
+        // CPU (or non-F16 fallback) path using compact u16 accumulators (2x less bandwidth, auto-SIMD)
         if self.mb_accum.len() != needed {
             self.mb_accum.resize(needed, 0);
         } else {
@@ -973,9 +1210,7 @@ impl RenderSession {
                 if let Some(pixmap) = self.surfaces[0].peek_pixels() {
                     if let Some(bytes) = pixmap.bytes() {
                         if pixmap.row_bytes() == (self.width as usize) * 4 && bytes.len() == needed {
-                            for (acc, &px) in self.mb_accum.iter_mut().zip(bytes.iter()) {
-                                *acc += px as u32;
-                            }
+                            accum_u8_into_u16(&mut self.mb_accum, bytes);
                             accumulated_zero_copy = true;
                         }
                     }
@@ -993,41 +1228,17 @@ impl RenderSession {
                 ) {
                     return Err(RenderError::ReadPixels);
                 }
-                for (acc, &px) in self.mb_accum.iter_mut().zip(self.readback_buf.iter()) {
-                    *acc += px as u32;
-                }
+                accum_u8_into_u16(&mut self.mb_accum, &self.readback_buf);
             }
         }
 
-        if dst_buf.len() != needed {
-            dst_buf.resize(needed, 0);
-        }
         let n = samples.len() as u32;
-        let half = n / 2;
-        if !unpremul {
-            for (dst, &acc) in dst_buf.iter_mut().zip(self.mb_accum.iter()) {
-                *dst = ((acc + half) / n).min(255) as u8;
-            }
-        } else {
-            for (dst_px, acc_px) in dst_buf.chunks_exact_mut(4).zip(self.mb_accum.chunks_exact(4)) {
-                let a = ((acc_px[3] + half) / n).min(255);
-                if a == 0 {
-                    dst_px.copy_from_slice(&[0, 0, 0, 0]);
-                } else {
-                    let pr = ((acc_px[0] + half) / n).min(a);
-                    let pg = ((acc_px[1] + half) / n).min(a);
-                    let pb = ((acc_px[2] + half) / n).min(a);
-                    dst_px[0] = ((pr * 255 + a / 2) / a).min(255) as u8;
-                    dst_px[1] = ((pg * 255 + a / 2) / a).min(255) as u8;
-                    dst_px[2] = ((pb * 255 + a / 2) / a).min(255) as u8;
-                    dst_px[3] = a as u8;
-                }
-            }
-        }
+        finalize_u16_accum(&self.mb_accum, n, unpremul, dst_buf);
         Ok((self.width, self.height))
     }
 
-    /// Renders 1 or N temporal samples and invokes `consumer` with the finalized RGBA slice.
+    /// Renders 1 or N temporal samples and invokes `consumer` with the finalized RGBA slice,
+    /// reusing an internal buffer to avoid per-frame multi-megabyte heap allocations.
     pub fn render_samples_and_consume<R, F>(
         &mut self,
         samples: &[(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)],
@@ -1040,9 +1251,19 @@ impl RenderSession {
         if samples.len() == 1 {
             return self.render_and_consume(&samples[0].0, &samples[0].1, unpremul, consumer);
         }
-        let mut buf = Vec::new();
-        let (w, h) = self.render_samples_into_rgba_buf(samples, unpremul, &mut buf)?;
-        Ok(consumer(&buf, w, h))
+        let mut buf = std::mem::take(&mut self.mb_out_buf);
+        let res = self.render_samples_into_rgba_buf(samples, unpremul, &mut buf);
+        match res {
+            Ok((w, h)) => {
+                let out = consumer(&buf, w, h);
+                self.mb_out_buf = buf;
+                Ok(out)
+            }
+            Err(e) => {
+                self.mb_out_buf = buf;
+                Err(e)
+            }
+        }
     }
 
     /// Convenience helper returning owned RGBA bytes for 1 or N temporal samples.
@@ -1054,5 +1275,106 @@ impl RenderSession {
         let mut out = Vec::new();
         self.render_samples_into_rgba_buf(samples, unpremul, &mut out)?;
         Ok(out)
+    }
+}
+
+#[inline]
+fn accum_u8_into_u16(accum: &mut [u16], src: &[u8]) {
+    let mut a_chunks = accum.chunks_exact_mut(16);
+    let mut s_chunks = src.chunks_exact(16);
+    for (ac, sc) in a_chunks.by_ref().zip(s_chunks.by_ref()) {
+        for i in 0..16 {
+            ac[i] = ac[i].wrapping_add(sc[i] as u16);
+        }
+    }
+    for (a, &s) in a_chunks
+        .into_remainder()
+        .iter_mut()
+        .zip(s_chunks.remainder().iter())
+    {
+        *a = a.wrapping_add(s as u16);
+    }
+}
+
+/// Bit-exact rounded division `((acc + n/2) / n).min(255)` for `n in 2..=32` using SIMD-friendly
+/// bit-shift (powers of two) or 20-bit fixed-point reciprocal multiplication (eliminating scalar `div`).
+pub(crate) fn finalize_u16_accum(accum: &[u16], n: u32, unpremul: bool, dst_buf: &mut [u8]) {
+    debug_assert!(n >= 1);
+    let half = n / 2;
+    let is_pow2 = n.is_power_of_two();
+    let shift = n.trailing_zeros();
+    // Exact for all n <= 32 and acc <= 32 * 255 = 8160 (max error 8176/2^20 = 0.0078 < 1/32 = 0.03125)
+    let recip20: u32 = if n <= 32 && !is_pow2 {
+        ((1u32 << 20) + n - 1) / n
+    } else {
+        0
+    };
+
+    if !unpremul {
+        if is_pow2 {
+            let half16 = half as u16;
+            let mut d_chunks = dst_buf.chunks_exact_mut(16);
+            let mut a_chunks = accum.chunks_exact(16);
+            for (dc, ac) in d_chunks.by_ref().zip(a_chunks.by_ref()) {
+                for i in 0..16 {
+                    dc[i] = ((ac[i].wrapping_add(half16)) >> shift).min(255) as u8;
+                }
+            }
+            for (d, &a) in d_chunks
+                .into_remainder()
+                .iter_mut()
+                .zip(a_chunks.remainder().iter())
+            {
+                *d = ((a.wrapping_add(half16)) >> shift).min(255) as u8;
+            }
+        } else if recip20 != 0 {
+            let mut d_chunks = dst_buf.chunks_exact_mut(16);
+            let mut a_chunks = accum.chunks_exact(16);
+            for (dc, ac) in d_chunks.by_ref().zip(a_chunks.by_ref()) {
+                for i in 0..16 {
+                    let q = (((ac[i] as u32) + half) * recip20) >> 20;
+                    dc[i] = q.min(255) as u8;
+                }
+            }
+            for (d, &a) in d_chunks
+                .into_remainder()
+                .iter_mut()
+                .zip(a_chunks.remainder().iter())
+            {
+                let q = (((a as u32) + half) * recip20) >> 20;
+                *d = q.min(255) as u8;
+            }
+        } else {
+            for (dst, &acc) in dst_buf.iter_mut().zip(accum.iter()) {
+                *dst = (((acc as u32) + half) / n).min(255) as u8;
+            }
+        }
+    } else {
+        let div_n = |v: u16| -> u32 {
+            if is_pow2 {
+                (((v as u32) + half) >> shift).min(255)
+            } else if recip20 != 0 {
+                ((((v as u32) + half) * recip20) >> 20).min(255)
+            } else {
+                (((v as u32) + half) / n).min(255)
+            }
+        };
+        for (dst_px, acc_px) in dst_buf.chunks_exact_mut(4).zip(accum.chunks_exact(4)) {
+            let a = div_n(acc_px[3]);
+            if a == 0 {
+                dst_px.copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                // Unpremultiply directly from the full-precision sum `acc_rgb / acc_a` (exact
+                // cancellation of `1/n`), avoiding 8-bit premul quantization banding on low-alpha trails.
+                let acc_a = acc_px[3] as u32;
+                let pr = (acc_px[0] as u32).min(acc_a);
+                let pg = (acc_px[1] as u32).min(acc_a);
+                let pb = (acc_px[2] as u32).min(acc_a);
+                dst_px[0] = ((pr * 255 + acc_a / 2) / acc_a).min(255) as u8;
+                dst_px[1] = ((pg * 255 + acc_a / 2) / acc_a).min(255) as u8;
+                dst_px[2] = ((pb * 255 + acc_a / 2) / acc_a).min(255) as u8;
+                dst_px[3] = a as u8;
+            }
+        }
     }
 }

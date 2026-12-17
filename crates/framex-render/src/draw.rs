@@ -128,6 +128,7 @@ pub struct ThreadDrawState {
     svg_doms: HashMap<String, svg::Dom>,
     lotties: HashMap<String, LottieInstance>,
     cached_layers: HashMap<String, (Arc<CachedLayerEntry>, Image)>,
+    sequence_images: LruCache<(String, usize), (Image, bool)>,
     parsed_paths: LruCache<String, Path>,
     paragraphs: LruCache<ParagraphCacheKey, CachedParagraph>,
     compiled_effects: LruCache<String, RuntimeEffect>,
@@ -150,6 +151,7 @@ impl ThreadDrawState {
             svg_doms: HashMap::new(),
             lotties: HashMap::new(),
             cached_layers: HashMap::new(),
+            sequence_images: LruCache::new(NonZeroUsize::new(16).expect("non-zero")),
             parsed_paths: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
             paragraphs: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
             compiled_effects: LruCache::new(NonZeroUsize::new(64).expect("non-zero")),
@@ -190,6 +192,36 @@ impl ThreadDrawState {
             }
         }
         self.lotties.get_mut(id)
+    }
+
+    fn get_or_load_sequence_image(
+        &mut self,
+        asset_id: &str,
+        idx: usize,
+        assets: &AssetPool,
+        gpu_ctx: Option<&mut DirectContext>,
+    ) -> Option<Image> {
+        // On CPU, `SharedRgbaImage::to_skia_image()` is already zero-copy (`Data::new_with_owner`),
+        // so go directly through `assets.sequence_cache` to share budget & LRU stats across threads.
+        // On GPU, promote to a resident Ganesh texture lazily on 2nd hit (held/looped frames) so
+        // streaming 1-shot sequence frames avoid eager upload allocation overhead.
+        let Some(ctx) = gpu_ctx else {
+            let shared = assets.load_sequence_frame(asset_id, idx)?;
+            return shared.to_skia_image();
+        };
+        let key = (asset_id.to_string(), idx);
+        if let Some((cached, promoted)) = self.sequence_images.get_mut(&key) {
+            if !*promoted {
+                let tex = maybe_promote_to_gpu(cached.clone(), Some(ctx));
+                *cached = tex;
+                *promoted = true;
+            }
+            return Some(cached.clone());
+        }
+        let shared = assets.load_sequence_frame(asset_id, idx)?;
+        let sk_img = shared.to_skia_image()?;
+        self.sequence_images.put(key, (sk_img.clone(), false));
+        Some(sk_img)
     }
 
     fn get_or_parse_svg_path(&mut self, d: &str) -> Option<Path> {
@@ -934,6 +966,20 @@ fn draw_layer(
     canvas.restore();
 }
 
+#[inline]
+fn blend_preserves_transparent_src(mode: BlendMode) -> bool {
+    !matches!(
+        mode,
+        BlendMode::Clear
+            | BlendMode::Src
+            | BlendMode::SrcIn
+            | BlendMode::DstIn
+            | BlendMode::SrcOut
+            | BlendMode::DstATop
+            | BlendMode::Modulate
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_layer_with_matte(
     canvas: &Canvas,
@@ -961,12 +1007,25 @@ fn draw_layer_with_matte(
         return;
     };
 
+    // Bound both matte isolation layers tightly to the host layer's local bounds whenever the
+    // outer blend mode leaves transparent source pixels as a no-op (avoids allocating 2x full-4K
+    // 31.6 MB offscreen surfaces for small matted cards/badges!).
+    let matte_bounds = if blend_preserves_transparent_src(effective_blend) {
+        compute_layer_local_bounds(layer, state)
+    } else {
+        None
+    };
+
     // Isolate host layer so DstIn / DstOut matte compositing only affects this layer,
     // while carrying the host layer's opacity & blend mode when restoring back onto the scene.
     let mut outer_paint = Paint::default();
     outer_paint.set_alpha_f(effective_opacity.clamp(0.0, 1.0));
     outer_paint.set_blend_mode(to_sk_blend(effective_blend));
-    canvas.save_layer(&SaveLayerRec::default().paint(&outer_paint));
+    let outer_rec = match &matte_bounds {
+        Some(b) => SaveLayerRec::default().bounds(b).paint(&outer_paint),
+        None => SaveLayerRec::default().paint(&outer_paint),
+    };
+    canvas.save_layer(&outer_rec);
 
     draw_layer_local_content(
         canvas,
@@ -997,7 +1056,11 @@ fn draw_layer_with_matte(
             matte_paint.set_color_filter(ColorFilter::luma());
         }
     }
-    canvas.save_layer(&SaveLayerRec::default().paint(&matte_paint));
+    let matte_rec = match &matte_bounds {
+        Some(b) => SaveLayerRec::default().bounds(b).paint(&matte_paint),
+        None => SaveLayerRec::default().paint(&matte_paint),
+    };
+    canvas.save_layer(&matte_rec);
     if let Some(ml) = &matte.layer {
         draw_layer(canvas, ml, fctx, assets, state, video_frames, gpu_ctx);
     }
@@ -1078,6 +1141,9 @@ fn compute_layer_local_bounds(layer: &EvaluatedLayer, state: &mut ThreadDrawStat
             shadow,
             max_lines,
         } => {
+            if max_width.is_none() && *align != TextAlign::Left {
+                return None;
+            }
             let cached = get_or_build_paragraph(
                 state,
                 text,
@@ -1262,7 +1328,23 @@ fn draw_layer_local_content(
         }
     }
 
-    let tight_bounds = compute_layer_local_bounds(layer, state);
+    // Compute tight local bounds lazily: only when save_layer, SkSL fill/shader, or MeshWarp
+    // actually needs bounds (avoids double ParagraphCacheKey allocation + SVG bounds on every plain layer!).
+    let needs_bounds_for_fill = matches!(
+        &layer.kind,
+        EvaluatedLayerKind::Polygon {
+            fill: Some(EvaluatedFill::Sksl(_)),
+            ..
+        } | EvaluatedLayerKind::Path {
+            fill: Some(EvaluatedFill::Sksl(_)),
+            ..
+        } | EvaluatedLayerKind::MeshWarp { .. }
+    );
+    let tight_bounds = if needs_save_layer || needs_bounds_for_fill {
+        compute_layer_local_bounds(layer, state)
+    } else {
+        None
+    };
     let (res_w, res_h) = match &tight_bounds {
         Some(b) if b.width() > 0.0 && b.height() > 0.0 => (b.width(), b.height()),
         _ => (fctx.scene_w as f32, fctx.scene_h as f32),
@@ -1492,23 +1574,26 @@ fn draw_layer_local_content(
             src_rect,
         } => {
             if let Some(idx) = *frame_index {
-                if let Some(shared) = assets.load_sequence_frame(asset_id, idx) {
-                    if let Some(img) = shared.to_skia_image() {
-                        canvas.save();
-                        let rect = Rect::from_wh(*width, *height);
-                        if *radius > 0.0 {
-                            canvas.clip_rrect(
-                                RRect::new_rect_xy(rect, *radius, *radius),
-                                ClipOp::Intersect,
-                                true,
-                            );
-                        } else {
-                            canvas.clip_rect(rect, ClipOp::Intersect, true);
-                        }
-                        let crop = resolve_image_src_rect(&img, src_rect.as_ref(), None);
-                        draw_fitted_image(canvas, &img, *width, *height, *fit, crop);
-                        canvas.restore();
+                if let Some(img) = state.get_or_load_sequence_image(
+                    asset_id,
+                    idx,
+                    assets,
+                    gpu_ctx.as_deref_mut(),
+                ) {
+                    canvas.save();
+                    let rect = Rect::from_wh(*width, *height);
+                    if *radius > 0.0 {
+                        canvas.clip_rrect(
+                            RRect::new_rect_xy(rect, *radius, *radius),
+                            ClipOp::Intersect,
+                            true,
+                        );
+                    } else {
+                        canvas.clip_rect(rect, ClipOp::Intersect, true);
                     }
+                    let crop = resolve_image_src_rect(&img, src_rect.as_ref(), None);
+                    draw_fitted_image(canvas, &img, *width, *height, *fit, crop);
+                    canvas.restore();
                 }
             }
         }
@@ -1602,7 +1687,9 @@ fn draw_layer_local_content(
                                 )
                             }
                         };
-                        if let Some(img) = inst.render_to_image(tw, th, lottie_frame) {
+                        if let Some(img) =
+                            inst.render_to_image_gpu(tw, th, lottie_frame, gpu_ctx.as_deref_mut())
+                        {
                             canvas.save();
                             let rect = Rect::from_wh(*width, *height);
                             if *radius > 0.0 {

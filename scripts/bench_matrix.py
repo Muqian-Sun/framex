@@ -211,6 +211,100 @@ def build_pip_scene(src_clip: Path, width: int, height: int, total_frames: int =
     return comp
 
 
+def build_motion_blur_scene(
+    name: str,
+    width: int,
+    height: int,
+    total_frames: int,
+    *,
+    samples: int = 8,
+    session: FramexSession | None = None,
+) -> Composition:
+    comp = Composition(name, width, height, 30, total_frames, background="#090F1D", session=session).motion_blur(
+        samples=samples
+    )
+    sx = width / 1920.0
+    sy = height / 1080.0
+    with comp.sequence(0, total_frames) as s:
+        for i in range(4):
+            s.rect(
+                x=anim.interpolate([0, max(1, total_frames - 1)], [(100 + i * 80) * sx, (1400 - i * 60) * sx], easing=Easing.cubic_in_out),
+                y=(140 + i * 210) * sy,
+                width=360 * sx,
+                height=150 * sy,
+                radius=24 * sx,
+                fill="#38BDF8" if i % 2 == 0 else "#A855F7",
+            )
+    return comp
+
+
+def build_matte_cards_scene(
+    width: int,
+    height: int,
+    total_frames: int = 60,
+    *,
+    session: FramexSession | None = None,
+) -> Composition:
+    comp = Composition("MatteCards", width, height, 30, total_frames, background="#090F1D", session=session)
+    sx = width / 1920.0
+    sy = height / 1080.0
+    with comp.sequence(0, total_frames) as s:
+        for i in range(4):
+            s.rect(
+                x=(120 + (i % 2) * 900) * sx,
+                y=(140 + (i // 2) * 460) * sy,
+                width=420 * sx,
+                height=240 * sy,
+                radius=20 * sx,
+                fill="#38BDF8" if i % 2 == 0 else "#F43F5E",
+                matte={
+                    "mode": "luma" if i % 2 == 0 else "alpha",
+                    "build": lambda m, idx=i: m.circle(
+                        x=210 * sx,
+                        y=120 * sy,
+                        radius=anim.interpolate([0, max(1, total_frames - 1)], [40 * sx, 140 * sx]),
+                        fill="#FFFFFF",
+                    ),
+                },
+            )
+    return comp
+
+
+def build_sksl_filter_scene(
+    total_frames: int = 90,
+    *,
+    session: FramexSession | None = None,
+) -> Composition:
+    sksl = (
+        "uniform shader image; uniform float u_time; uniform float u_amp; "
+        "half4 main(float2 p) { "
+        "float wave = sin(p.y * 0.04 + u_time * 6.0) * u_amp; "
+        "half4 c = image.eval(float2(p.x + wave, p.y)); "
+        "return half4(c.r, c.g * 0.95, clamp(c.b + 0.08 * c.a, 0.0, 1.0), c.a); "
+        "}"
+    )
+    comp = Composition("SkslWave1080p", 1920, 1080, 30, total_frames, background="#090F1D", session=session)
+    with comp.sequence(0, total_frames) as s:
+        s.rect(
+            x=240,
+            y=180,
+            width=1440,
+            height=720,
+            radius=32,
+            fill={
+                "linear": {
+                    "x0": 0,
+                    "y0": 0,
+                    "x1": 1440,
+                    "y1": 720,
+                    "stops": [(0.0, "#0EA5E9"), (1.0, "#8B5CF6")],
+                }
+            },
+            shader={"sksl": sksl, "sample_radius": 14.0, "uniforms": {"u_amp": 10.0}},
+        )
+    return comp
+
+
 def run_case(label: str, fn: Any) -> dict[str, Any]:
     t0 = time.perf_counter()
     res = fn()
@@ -439,6 +533,72 @@ def main() -> None:
                 run_case(
                     "agent_still_session",
                     lambda: ctext.still(tmp / "qc_still_warm.png", frame=60, session=session),
+                )
+            )
+
+            # 11. P0/P1 Motion Blur (GPU F16 async YUV vs CPU u16), 4K Tight-Bounds Mattes & SkSL
+            mb1080 = build_motion_blur_scene("MB1080", 1920, 1080, 60, samples=8, session=session)
+            results.append(
+                run_case(
+                    "1080p_mb_8x_cpu",
+                    lambda: _summarize_render(
+                        mb1080.render(
+                            [{"path": tmp / "mb1080_cpu.mp4", "codec": "h264", "encoder": "software", "preset": "fast"}],
+                            backend="cpu",
+                        )
+                    ),
+                )
+            )
+            if has_gpu or has_hw_enc:
+                results.append(
+                    run_case(
+                        "1080p_mb_8x_gpu",
+                        lambda: _summarize_render(
+                            mb1080.render(
+                                [{"path": tmp / "mb1080_gpu.mp4", "codec": "h264", "encoder": "auto"}],
+                                backend="auto",
+                            )
+                        ),
+                    )
+                )
+                mb4k = build_motion_blur_scene("MB4K", 1920, 1080, 30, samples=8, session=session)
+                results.append(
+                    run_case(
+                        "4k_mb_8x_gpu",
+                        lambda: _summarize_render(
+                            mb4k.render(
+                                [{"path": tmp / "mb4k_gpu.mp4", "codec": "h264", "encoder": "auto"}],
+                                scale=2,
+                                backend="auto",
+                            )
+                        ),
+                    )
+                )
+
+            mat4k = build_matte_cards_scene(1920, 1080, 60, session=session)
+            results.append(
+                run_case(
+                    "4k_matte_cards_cpu",
+                    lambda: _summarize_render(
+                        mat4k.render(
+                            [{"path": tmp / "mat4k_cpu.mp4", "codec": "h264", "encoder": "software", "preset": "fast"}],
+                            scale=2,
+                            backend="cpu",
+                        )
+                    ),
+                )
+            )
+
+            sksl_comp = build_sksl_filter_scene(90, session=session)
+            results.append(
+                run_case(
+                    "1080p_sksl_filter",
+                    lambda: _summarize_render(
+                        sksl_comp.render(
+                            [{"path": tmp / "sksl.mp4", "codec": "h264", "encoder": "auto"}],
+                            backend="auto",
+                        )
+                    ),
                 )
             )
 

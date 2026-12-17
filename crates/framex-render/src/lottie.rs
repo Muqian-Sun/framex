@@ -5,9 +5,12 @@
 //! C++ source builds on macOS/Windows.
 
 use std::ffi::{c_char, CStr};
+use std::num::NonZeroUsize;
 use std::ptr;
 use std::sync::OnceLock;
 
+use lru::LruCache;
+use skia_safe::gpu::{Budgeted, DirectContext, Mipmapped};
 use skia_safe::{AlphaType, ColorType, Data, Image, ImageInfo};
 use thorvg_sys as sys;
 
@@ -46,6 +49,10 @@ pub struct LottieInstance {
     buffer: Vec<u32>,
     buf_w: u32,
     buf_h: u32,
+    /// Caches `(image, gpu_promoted)` keyed by `(w, h, frame_milli, is_gpu)`.
+    /// GPU texture promotion is deferred until a frame is actually reused (2nd hit) so streaming
+    /// unique animated frames never pay eager `texture_from_image` upload overhead.
+    frame_cache: LruCache<(u32, u32, i32, bool), (Image, bool)>,
     pub nat_w: f32,
     pub nat_h: f32,
     pub total_frames: f32,
@@ -125,6 +132,7 @@ impl LottieInstance {
                 buffer: Vec::new(),
                 buf_w: 0,
                 buf_h: 0,
+                frame_cache: LruCache::new(NonZeroUsize::new(4).expect("non-zero")),
                 nat_w,
                 nat_h,
                 total_frames,
@@ -175,9 +183,43 @@ impl LottieInstance {
 
     /// Rasterizes `frame` into a premultiplied RGBA8888 Skia `Image` of size `target_w x target_h`.
     pub fn render_to_image(&mut self, target_w: u32, target_h: u32, frame: f32) -> Option<Image> {
+        self.render_to_image_gpu(target_w, target_h, frame, None)
+    }
+
+    /// Rasterizes `frame` with LRU frame caching (keyed by quantized 0.001-frame units matching
+    /// ThorVG's frame epsilon) and optional GPU texture promotion so held/low-fps Lottie layers
+    /// skip repeated ThorVG rasterization and PCIe uploads.
+    pub fn render_to_image_gpu(
+        &mut self,
+        target_w: u32,
+        target_h: u32,
+        frame: f32,
+        gpu_ctx: Option<&mut DirectContext>,
+    ) -> Option<Image> {
         let w = target_w.clamp(1, 4096);
         let h = target_h.clamp(1, 4096);
         let needed = (w as usize).checked_mul(h as usize)?;
+        let clamped_f = frame.clamp(0.0, (self.total_frames - 1.0).max(0.0));
+        let frame_milli = (clamped_f * 1000.0).round() as i32;
+        let is_gpu = gpu_ctx.is_some();
+        let cache_key = (w, h, frame_milli, is_gpu);
+
+        if let Some((cached, promoted)) = self.frame_cache.get_mut(&cache_key) {
+            if !*promoted {
+                if let Some(ctx) = gpu_ctx {
+                    if let Some(tex) = skia_safe::gpu::ganesh::images::texture_from_image(
+                        ctx,
+                        cached,
+                        Mipmapped::No,
+                        Budgeted::Yes,
+                    ) {
+                        *cached = tex;
+                        *promoted = true;
+                    }
+                }
+            }
+            return Some(cached.clone());
+        }
 
         unsafe {
             if self.buf_w != w || self.buf_h != h || self.buffer.len() != needed {
@@ -201,7 +243,6 @@ impl LottieInstance {
                 }
             }
 
-            let clamped_f = frame.clamp(0.0, (self.total_frames - 1.0).max(0.0));
             // `TVG_RESULT_INSUFFICIENT_CONDITION` simply means frame delta < 0.001 (unchanged).
             let _ = sys::tvg_animation_set_frame(self.anim, clamped_f);
             let _ = sys::tvg_canvas_update(self.canvas);
@@ -236,7 +277,9 @@ impl LottieInstance {
             AlphaType::Premul,
             None,
         );
-        skia_safe::images::raster_from_data(&info, data, (w as usize) * 4)
+        let raster_img = skia_safe::images::raster_from_data(&info, data, (w as usize) * 4)?;
+        self.frame_cache.put(cache_key, (raster_img.clone(), false));
+        Some(raster_img)
     }
 }
 

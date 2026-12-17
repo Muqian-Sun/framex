@@ -1,68 +1,159 @@
 # framex
 
-跨平台（macOS / Linux / Windows）、无 GPU 与 GPU 双轨自适应的高性能原生 Rust 视频渲染引擎。
+跨平台（macOS / Linux / Windows）、无 GPU 与 GPU 双轨自适应的高性能原生 Rust 程序化视频渲染引擎，面向 **AI Agent / 代码驱动视频生成** 工作流，彻底替代 Remotion / Headless Chromium，在 **720p / 1080p / 1440p / 4K 全画质** 与各类动效负载下实现原生满速渲染。
 
-- **SDK-Only 契约（面向 AI Agent）**：对外仅允许通过官方 **TypeScript SDK (`@framex/sdk`)** 与 **Python SDK (`framex`)** 调用；私有引擎二进制 `framex-runtime` 支持单次 `--sdk-ipc` 与常驻 **`--sdk-session`（`FramexSession` 复用热进程与资产池，消除 Agent `validate → still → grid → render` 迭代冷启动）**，经 `FRMX` 协议握手 + MessagePack 二进制通信，拒绝裸命令行直调。
-- **零 Chromium · 进程内 FFmpeg 8 FFI**：基于 `skia-safe` + `yuvutils-rs`（ARM NEON / x86 AVX2 SIMD）+ `rsmpeg` 进程内直连 `libavcodec` / `libavformat` / `libswscale` / `libswresample`，在 **720p / 1080p / 1440p / 4K 全画质** 彻底消除浏览器与跨进程管道瓶颈。
+- **SDK-Only 契约（面向 AI Agent）**：对外仅通过官方 **TypeScript SDK (`@framex/sdk`)** 与 **Python SDK (`framex`)** 调用；私有引擎二进制 `framex-runtime` 支持单次 `--sdk-ipc` 与常驻 **`--sdk-session`（`FramexSession` 复用热进程、GPU 探测结果与资产池，消除 Agent `validate → still → grid → render` 迭代冷启动）**，经 `FRMX` 协议握手 + MessagePack 二进制通信，拒绝裸命令行直调。
+- **零 Chromium · 进程内 FFmpeg 8 FFI**：基于 `skia-safe` + `thorvg-sys`（跨平台 Lottie）+ `biquad`（音频 DSP）+ `yuvutils-rs`（ARM NEON / x86 AVX2 SIMD）+ `rsmpeg` 进程内直连 `libavcodec` / `libavformat` / `libswscale` / `libswresample`，零浏览器、零管道拷贝。
 - **有 GPU 吃满 GPU，无 GPU 吃满全核 CPU**：
-  - **有 GPU**：macOS Metal / Linux **Vulkan → Headless EGL（零 X11/Wayland，自动发现容器 NVIDIA GLVND）** / Windows Vulkan 硬件 GPU 离屏光栅化（自动过滤 `llvmpipe` 等软光栅）+ **三缓冲 GPU 异步 YUV420 着色器直出回读**（PCIe 回读带宽直降 62.5%，免 CPU RGBA→YUV）+ 独立顺序视频预解码线程 + VideoToolbox / NVENC / QSV / AMF / MediaFoundation 硬件编码（支持 `crf` / 码率与原生 NV12）+ 硬件解码；驱动异常自动无感降级 CPU。
-  - **无 GPU**：`Arc` 全局共享素材 + 紧包围盒局部空间 LRU `cacheLayer` + 线程级 `Paragraph` 排版缓存 & SVG `Path` 缓存 + `peek_pixels()` 零拷贝读取 + Worker 线程内 SIMD 直写零拷贝 `AVFrame` 环形池（0 中间拷贝）+ 独立顺序视频预解码（消除多核 N× 重复解码）+ 全局 `mimalloc` + 去重加权均衡分片 `libx264` 与进程内无损合流 + 多路输出独立编码线程。
-- **完整多媒体能力**：画风零耦合的 Skia 2D 特效（高斯模糊、阴影、混合模式、SVG、CJK 富文本）、外部视频素材嵌套（硬件解码 + 零 `mmap` 缓冲复用 + Skia `Data::new_with_owner` 零拷贝 + 多轨 48 kHz 立体声混音）、单遍多规格并发输出、透明通道视频（**WebM VP9 `yuva420p`** + **ProRes 4444 `.mov`**）。
+  - **有 GPU**：macOS Metal / Linux **Vulkan → Headless EGL（零 X11/Wayland，自动发现容器 NVIDIA GLVND）** / Windows Vulkan 硬件离屏光栅化（自动过滤 `llvmpipe` 等软光栅）+ **三缓冲 GPU 异步 YUV420 着色器直出回读**（PCIe 回读带宽直降 62.5%，免 CPU RGBA→YUV）+ **VRAM 内 `RGBAF16` 运动模糊累加直连异步 YUV420**（消除每子帧回读，4K 8× 运动模糊提速 **12×**）+ 独立顺序视频预解码线程 + VideoToolbox / NVENC / QSV / AMF / MediaFoundation 硬件编码（支持 `crf` / 码率与原生 NV12）+ 硬件解码；驱动异常自动无感降级 CPU。
+  - **无 GPU**：`Arc` 全局共享素材 + 紧包围盒局部空间 LRU `cacheLayer` & 紧包围盒 Matte 离屏隔离 + 线程级 `Paragraph` 排版缓存 & SVG `Path` 缓存 + `u16` 定点位移零分配运动模糊累加 + `peek_pixels()` 零拷贝读取 + Worker 线程内 SIMD 直写零拷贝 `AVFrame` 环形池 + 独立顺序视频预解码 + 全局 `mimalloc` + 去重加权均衡分片 `libx264` 与进程内无损合流 + 多路输出独立编码线程。
+- **完整影视级 2D / 2.5D 合成与多媒体能力**：
+  - **2.5D & 形变**：`M44` 透视旋转（`rotateX/Y`、`z`、`perspective`）、斜切（`skewX/Y`）、四点透视 **Corner Pin**、全局 2D/3D **Camera**（平移/缩放/3D 倾角）、**Mesh Warp**（Coons Patch 12 控制点曲面 & 任意 `cols×rows` 网格变形）。
+  - **遮罩、特效与着色器**：动画可反转裁剪（Rect/Circle/SVG Path）、**Alpha / Luma / Inverted Mattes**、**SkSL `RuntimeEffect`** 自定义片元着色器（支持 `u_time`/`u_frame`/`u_resolution` 与图像 uniform，校验期 fail-closed 编译检查）、色彩矩阵调色（`brightness/contrast/saturation/hueRotate/exposure/matrix`）、形态学描边（`outline`）、高斯模糊、投影、25 种混合模式。
+  - **动态矢量、Lottie 与序列帧**：SVG 动态路径与 **`PathMeasure` 路径修剪（`trimStart/End/Offset`）** + 虚线相位动画、**ThorVG 原生跨平台 Lottie**（带帧级 LRU 缓存与按需 GPU 纹理提升）、Sprite Sheet 裁剪与字节预算 LRU 流式 **ImageSequence**。
+  - **影视快门运动模糊 & 音频 DSP**：全局或按图层选择性 **Shutter-Angle Motion Blur**（2–32 子采样，支持快门角度/相位）、嵌套视频画中画 + 多轨 48 kHz 立体声混音（动态音量包络、W3C 立体声声像 `pan`、实时动态 `biquad` 低通/高通滤波器）、单遍多规格并发输出、透明通道视频（**WebM VP9 `yuva420p`** + **ProRes 4444 `.mov`**）。
 
-## 4K (`3840×2160`) 多端实测性能
+---
 
-### macOS（本机 Apple M2 · 8 核 / 16GB RAM · 180 帧）
+## AI Agent 快速上手（`FramexSession` 热会话闭环）
 
-| 模式 | 180 帧耗时（实测） | 吞吐（实测） | 推算 3000 帧（100s） | 说明 |
-| --- | ---: | ---: | ---: | --- |
-| **无 GPU 纯 CPU** (`libx264 fast`, `chunks=2`, 空闲负载) | **4.23 s** | **42.56–43.99 fps** | ~70 s | 零拷贝 `AVFrame` + 分片无损拼接 |
-| **CPU-4w + H.264 VideoToolbox** (零拷贝 NV12) | **3.54 s** | **50.83 fps** | ~59 s | 达 M2 H.264 硬件上限 (`51.7 fps`) 的 98.3% |
-| **CPU-4w / Metal GPU + HEVC VideoToolbox** (零拷贝 NV12) | **2.46–2.48 s** | **72.5–73.2 fps** | ~41 s | 达 M2 HEVC 硬件上限 (`74.0 fps`) 的 99% |
-| **单遍双路异构并发** (Metal GPU + 4K VT + 1080p x264) | **3.60 s** | **49.97 fps** | ~60 s | GPU + Media Engine + CPU 三路并行 |
-| **4K 嵌套画中画** (4K H.264 VT 硬解 + SIMD + Metal + 4K HEVC VT) | **12.80 s** | **14.07 fps** | ~3.5 min | 端到端 4K 硬解→合成→4K 硬编（高负载下实测） |
-| **Agent 审图拼图 (`grid`, 6 帧 SDK 端到端)** | **0.31–0.56 s** | — | — | 内核耗时 `251–486 ms` |
+### Python SDK (`framex`)
 
-### Linux & Windows 云端实机（FFmpeg 8.1 + `mimalloc` + 零拷贝 `AVFrame`）
+```python
+from framex import Composition, Easing, FramexSession, anim
+
+with FramexSession() as session:
+    comp = (
+        Composition("Demo", 1920, 1080, 30, 120, background="#090F1D", session=session)
+        .motion_blur(samples=8)
+    )
+    with comp.sequence(0, 120) as s:
+        s.rect(
+            x=anim.interpolate([0, 119], [120, 1280], easing=Easing.expo_out),
+            y=340,
+            width=480,
+            height=280,
+            radius=28,
+            fill="#38BDF8",
+            shadow={"offset_y": 14, "blur": 28, "color": "rgba(56,189,248,0.35)"},
+        )
+        s.text(
+            text="framex · Native Rust + Skia + FFmpeg 8",
+            x=120,
+            y=160,
+            font_size=56,
+            font_weight=700,
+            color="#F8FAFC",
+        )
+
+    comp.validate()                                        # 1. Fail-closed 静态 + SkSL/Lottie 校验
+    comp.grid("qc_grid.png", [0, 30, 60, 90, 119], cols=3) # 2. ~0.3s 生成审图拼图供 Agent 视觉自检
+    comp.render([{"path": "out.mp4", "codec": "h264", "crf": 20}])  # 3. 硬件/多核满速出片
+```
+
+### TypeScript SDK (`@framex/sdk`)
+
+```ts
+import { Composition, Easing, FramexSession, anim } from '@framex/sdk';
+
+const session = new FramexSession();
+try {
+  const comp = new Composition({
+    id: 'Demo', width: 1920, height: 1080, fps: 30, totalFrames: 120,
+    background: '#090F1D', session,
+  })
+    .motionBlur({ samples: 8 })
+    .sequence(0, 120, (s) => {
+      s.rect({
+        x: anim.interpolate([0, 119], [120, 1280], { easing: Easing.expoOut }),
+        y: 340, width: 480, height: 280, radius: 28, fill: '#38BDF8',
+      });
+      s.text({
+        text: 'framex · Native Rust + Skia + FFmpeg 8',
+        x: 120, y: 160, fontSize: 56, fontWeight: 700, color: '#F8FAFC',
+      });
+    });
+
+  await comp.validate();
+  await comp.grid('qc_grid.png', [0, 30, 60, 90, 119], { cols: 3 });
+  await comp.render({ outputs: [{ path: 'out.mp4', codec: 'h264', crf: 20 }] });
+} finally {
+  await session.close();
+}
+```
+
+---
+
+## 全画质与多端实测性能
+
+### 1. Linux & Windows 云端 CI / 实机 4K (`3840×2160`) 实测
 
 | 平台与实例配置 | 模式 | 耗时（实测） | 吞吐（实测） | 推算 3000 帧 | 说明 |
 | --- | --- | ---: | ---: | ---: | --- |
-| **Linux Colab**（8 vCPU Xeon，纯 CPU，180 帧） | `x264 fast` (`auto chunks=2`) | **7.33 s** | **24.54 fps** | ~2.0 min | 零拷贝 `AVFrame` + AVX2 SIMD + `mimalloc` |
-| **Linux Colab**（8 vCPU Xeon，纯 CPU，180 帧） | `x264 fast + 20% dedup` | **7.15 s** | **25.19 fps** | ~2.0 min | 去重加权均衡分片生效（优化前 `7.60s`） |
+| **Linux CI**（4 vCPU Ubuntu 24.04 无 GPU，90 帧） | `x264 fast` (`chunks=2`) | **2.63 s** | **34.27 fps** | ~1.5 min | 4 核无 GPU Linux 超越实时 4K@30fps |
+| **Windows CI**（4 vCPU Server x64 MSVC 无 GPU，90 帧） | `x264 fast` (`chunks=2`) | **2.66 s** | **33.84 fps** | ~1.5 min | 4 核无 GPU Windows 超越实时 4K@30fps |
 | **Linux Colab**（8 vCPU Xeon，同 Remotion 画质，180 帧） | `x264 slow` (`auto chunks=2`) | **7.99 s** | **22.52 fps** | ~2.2 min | 较同款 Xeon 上 Remotion (`3.6 fps`) 快 **6.26×** |
-| **Linux Colab**（8 vCPU Xeon，6 帧） | `grid` 审图拼图（SDK 端到端） | **0.26 s** | — | — | 内核 `243 ms` |
-| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **HEVC NVENC** (CPU-4w / **Headless EGL GPU**) | **3.10 s / 3.35 s** | **58.13 / 53.72 fps** | ~52–56 s | 轻量矢量达近 **2× 实时 4K@30fps**，HEVC 体积仅 `0.69–0.71 MB` |
-| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **4K 重度模糊光效** (CPU-4w vs **Headless EGL GPU**) | 11.92 s → **4.26 s** | 15.10 → **42.22 fps** | ~71 s | **Headless EGL 真 GPU 点亮，较 4 核 CPU 暴涨 2.80×** |
-| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **4K 嵌套画中画** (`CUDA NVDEC` + **EGL GPU** + `HEVC NVENC`) | 11.62 s → **8.14 s** | 15.49 → **22.10 fps** | ~2.3 min | **全链路 NVIDIA GPU（NVDEC + EGL + NVENC）较 CPU 再快 42.7%** |
-| **Linux CI**（4 vCPU Ubuntu 24.04 裸机无 GPU，90 帧） | `x264 fast` (`chunks=2, 4w`) | **3.53 s** | **25.50 fps** | ~2.0 min | 实测自动过滤 Mesa `llvmpipe` 软光栅，保持多核 CPU 满速 |
-| **Windows CI**（4 vCPU Server x64 MSVC 无 GPU，90 帧） | `x264 fast` (`chunks=2, 4w`) | **2.85 s** | **31.52 fps** | ~1.6 min | 无 GPU 4 核 Windows 超越实时 4K@30fps |
+| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **HEVC NVENC** (CPU-4w / **Headless EGL GPU**) | **3.10 s / 3.35 s** | **58.13 / 53.72 fps** | ~52–56 s | 接近 **2× 实时 4K@30fps** |
+| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **4K 重度模糊光效** (CPU-4w vs **Headless EGL GPU**) | 11.92 s → **4.26 s** | 15.10 → **42.22 fps** | ~71 s | **Headless EGL GPU 较 4 核 CPU 提速 2.80×** |
+| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **4K 嵌套画中画** (`NVDEC` + **EGL GPU** + `NVENC`) | 11.62 s → **8.14 s** | 15.49 → **22.10 fps** | ~2.3 min | **全链路 NVIDIA GPU 较 CPU 再快 42.7%** |
 
-> 注：Linux 端按 `Vulkan → Headless EGL → CPU` 自动探测。在 Google Colab / NVIDIA Docker 等未挂载完整 Vulkan ICD 且缺失 `10_nvidia.json` 的容器里，`framex` 自动发现 `/usr/lib64-nvidia/libEGL_nvidia.so.0` 并零配置点亮 **Headless EGL GPU**（实测识别 `Tesla T4/PCIe/SSE2`，无 X11/Wayland 需求）。
+### 2. macOS Apple Silicon（M2 · 8 核 / 16GB RAM · 4K 180 帧）
 
-## 构建内核
+| 模式 | 180 帧耗时 | 吞吐 | 推算 3000 帧 | 说明 |
+| --- | ---: | ---: | ---: | --- |
+| **无 GPU 纯 CPU** (`libx264 fast`, `chunks=2`) | **4.23 s** | **42.56–43.99 fps** | ~70 s | 零拷贝 `AVFrame` + 分片无损拼接 |
+| **CPU-4w + H.264 VideoToolbox** (零拷贝 NV12) | **3.54 s** | **50.83 fps** | ~59 s | 达 M2 H.264 硬件上限 (`51.7 fps`) 的 98.3% |
+| **Metal GPU + HEVC VideoToolbox** (零拷贝 NV12) | **2.46 s** | **73.2 fps** | ~41 s | 达 M2 HEVC 硬件上限 (`74.0 fps`) 的 99% |
+| **单遍双路异构并发** (Metal + 4K VT + 1080p x264) | **3.60 s** | **49.97 fps** | ~60 s | GPU + Media Engine + CPU 三路并行 |
+
+### 3. 全画质 + P0/P1 专项矩阵（macOS x86_64 · 12 线程 i7 + Radeon Pro 5300M）
+
+| 场景（`scripts/bench_matrix.py`） | 耗时（内核） | 吞吐 | 后端 / 编码器 | 亮点 |
+| --- | ---: | ---: | --- | --- |
+| **720p 纯 CPU** (150 帧) | **0.80 s** | **186.40 fps** | `cpu` / `libx264` | 6.2× 实时，极速短片渲染 |
+| **1080p 文本密集讲解片** (150 帧) | **1.77 s** | **84.98 fps** | `cpu` / `libx264` | `Paragraph` 缓存 + 惰性包围盒 + 紧 `cacheLayer` |
+| **1080p 自动 GPU + 硬编** (150 帧) | **1.31 s** | **114.60 fps** | `metal` / `h264_videotoolbox` | 三缓冲异步 GPU YUV420 直出 |
+| **1080p 重度模糊光效** (120 帧) | **1.36 s** | **88.33 fps** | `metal` / `h264_videotoolbox` | 较纯 CPU (`42.61 fps`) 提速 **2.07×** |
+| **1080p SkSL 位移着色器** (90 帧) | **0.98 s** | **91.94 fps** | `metal` / `h264_videotoolbox` | `RuntimeEffect` 编译缓存 + GPU 管线 |
+| **1080p ThorVG Lottie (60fps)** (120 帧) | **0.84 s** | **142.19 fps** | `metal` / `h264_videotoolbox` | 帧级 LRU + 懒 GPU 纹理提升 |
+| **1080p 8× 快门运动模糊** (60 帧) | **0.83 s** | **72.31 fps** | `metal` / `h264_videotoolbox` | VRAM `RGBAF16` 累加，较 CPU 回读提速 **7.15×** |
+| **4K 8× 快门运动模糊** (30 帧) | **0.93 s** | **32.42 fps** | `metal` / `h264_videotoolbox` | 超越 4K@30fps 实时，较每帧回读提速 **12.19×** |
+| **4K 4× Alpha/Luma Matte 卡片** (60 帧) | **1.26 s / 2.86 s** | **47.74 / 20.94 fps** | `metal` / `cpu` | 紧包围盒遮罩隔离，纯 CPU 提速 **2.10×** |
+| **Agent 热会话审图 (`still` / `grid` 6 帧)** | **0.13 s / 0.34 s** | — | `FramexSession` | 毫秒级迭代自检闭环 |
+
+> 注：Linux 端按 `Vulkan → Headless EGL → CPU` 自动探测。在 Google Colab / NVIDIA Docker 等未挂载完整 Vulkan ICD 且缺失 `10_nvidia.json` 的容器里，`framex` 自动发现 `/usr/lib64-nvidia/libEGL_nvidia.so.0` 并零配置点亮 **Headless EGL GPU**（无 X11/Wayland 需求）。
+
+---
+
+## 构建内核与测试
 
 ```bash
 cargo test --workspace
 cargo build --release -p framex-runtime
 ```
 
-## TypeScript SDK (`sdks/typescript`)
+### TypeScript SDK (`sdks/typescript`)
 
 ```bash
 cd sdks/typescript && npm install && npm run typecheck && npm run build && npm test
 ```
 
-完整示例见 [sdks/typescript/examples/showcase.ts](sdks/typescript/examples/showcase.ts)（支持 `new FramexSession()` 常驻会话复用）。
+完整示例见 [sdks/typescript/examples/showcase.ts](sdks/typescript/examples/showcase.ts)。
 
-## Python SDK (`sdks/python`)
+### Python SDK (`sdks/python`)
 
 ```bash
-cd sdks/python && uv venv && uv pip install -e . && .venv/bin/python -W error -m unittest discover -s tests -v
+cd sdks/python && python -m pip install -e . && python -W error -m unittest discover -s tests -v
 ```
 
-全画质基准测试（720p / 1080p / 1440p / 4K / 文本密集 / 重模糊 / 画中画 / 多路输出 / Agent `FramexSession` 审图）：
+全画质 + P0/P1 基准矩阵：
 
 ```bash
 python scripts/bench_matrix.py
 ```
 
 完整示例见 [sdks/python/examples/showcase.py](sdks/python/examples/showcase.py)。
+
+## 开源许可
+
+本项目以 **GNU GPL v3.0 or later** 开源发布，详见 [LICENSE](LICENSE)。
