@@ -20,7 +20,7 @@ use skia_safe::{
     AlphaType, BlendMode as SkBlendMode, BlurStyle, Canvas, ClipOp, Color, Color4f, ColorFilter,
     ColorMatrix, ColorType, Data, FontMgr, FontStyle, Image, ImageInfo, MaskFilter, Matrix, Paint,
     Path, PathBuilder, PathMeasure, Point, RRect, Rect, RuntimeEffect, SamplingOptions, Size,
-    TileMode, Vertices, M44, V3,
+    TileMode, Vertices, M44,
 };
 
 use crate::assets::{
@@ -29,12 +29,152 @@ use crate::assets::{
 use crate::lottie::LottieInstance;
 
 #[derive(Debug, Clone, Copy)]
+struct Mat4([f32; 16]);
+
+impl Mat4 {
+    #[inline]
+    const fn identity() -> Self {
+        Self([
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ])
+    }
+
+    #[inline]
+    fn translate(x: f32, y: f32, z: f32) -> Self {
+        Self([
+            1.0, 0.0, 0.0, x,
+            0.0, 1.0, 0.0, y,
+            0.0, 0.0, 1.0, z,
+            0.0, 0.0, 0.0, 1.0,
+        ])
+    }
+
+    #[inline]
+    fn scale(sx: f32, sy: f32, sz: f32) -> Self {
+        Self([
+            sx, 0.0, 0.0, 0.0,
+            0.0, sy, 0.0, 0.0,
+            0.0, 0.0, sz, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ])
+    }
+
+    #[inline]
+    fn rotate_x(deg: f32) -> Self {
+        let (s, c) = deg.to_radians().sin_cos();
+        Self([
+            1.0, 0.0, 0.0, 0.0,
+            0.0, c, -s, 0.0,
+            0.0, s, c, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ])
+    }
+
+    #[inline]
+    fn rotate_y(deg: f32) -> Self {
+        let (s, c) = deg.to_radians().sin_cos();
+        Self([
+            c, 0.0, s, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            -s, 0.0, c, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ])
+    }
+
+    #[inline]
+    fn rotate_z(deg: f32) -> Self {
+        let (s, c) = deg.to_radians().sin_cos();
+        Self([
+            c, -s, 0.0, 0.0,
+            s, c, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ])
+    }
+
+    #[inline]
+    fn skew(sx_deg: f32, sy_deg: f32) -> Self {
+        Self([
+            1.0, sx_deg.to_radians().tan(), 0.0, 0.0,
+            sy_deg.to_radians().tan(), 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ])
+    }
+
+    #[inline]
+    fn perspective(d: f32) -> Self {
+        Self([
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, -1.0 / d, 1.0,
+        ])
+    }
+
+    #[inline]
+    fn mul(&self, rhs: &Self) -> Self {
+        let a = &self.0;
+        let b = &rhs.0;
+        let mut out = [0.0f32; 16];
+        for r in 0..4 {
+            let r4 = r * 4;
+            for c in 0..4 {
+                out[r4 + c] = a[r4] * b[c]
+                    + a[r4 + 1] * b[4 + c]
+                    + a[r4 + 2] * b[8 + c]
+                    + a[r4 + 3] * b[12 + c];
+            }
+        }
+        Self(out)
+    }
+
+    #[inline]
+    fn mul_vec4(&self, x: f32, y: f32, z: f32, w: f32) -> [f32; 4] {
+        let m = &self.0;
+        [
+            m[0] * x + m[1] * y + m[2] * z + m[3] * w,
+            m[4] * x + m[5] * y + m[6] * z + m[7] * w,
+            m[8] * x + m[9] * y + m[10] * z + m[11] * w,
+            m[12] * x + m[13] * y + m[14] * z + m[15] * w,
+        ]
+    }
+
+    #[inline]
+    fn to_m44(&self) -> M44 {
+        M44::row_major(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Light25dCtx {
+    dir: [f32; 3],
+    ambient: f32,
+    diffuse: f32,
+    specular: f32,
+    shininess: f32,
+    color_rgb: [f32; 3],
+}
+
+#[derive(Debug, Clone, Copy)]
 struct FrameDrawCtx {
     frame_time: f64,
     fps: f64,
     scene_w: u32,
     scene_h: u32,
     scale: f32,
+    cam_view: Mat4,
+    cam_proj: Mat4,
+    cam_has_3d: bool,
+    parent_rigid: Mat4,
+    parent_proj: Mat4,
+    cam_focus_z: f32,
+    cam_aperture: f32,
+    cam_max_dof_blur: f32,
+    light_25d: Option<Light25dCtx>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -132,6 +272,7 @@ pub struct ThreadDrawState {
     parsed_paths: LruCache<String, Path>,
     paragraphs: LruCache<ParagraphCacheKey, CachedParagraph>,
     compiled_effects: LruCache<String, RuntimeEffect>,
+    scene3d_cache: crate::scene3d::Scene3dThreadCache,
 }
 
 impl ThreadDrawState {
@@ -155,6 +296,7 @@ impl ThreadDrawState {
             parsed_paths: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
             paragraphs: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
             compiled_effects: LruCache::new(NonZeroUsize::new(64).expect("non-zero")),
+            scene3d_cache: crate::scene3d::Scene3dThreadCache::new(),
         }
     }
 
@@ -637,7 +779,7 @@ fn default_corner_pin_src(layer: &EvaluatedLayer, fctx: FrameDrawCtx, state: &mu
         EvaluatedLayerKind::Circle { radius, .. } => {
             Rect::from_ltrb(-*radius, -*radius, *radius, *radius)
         }
-        _ => compute_layer_local_bounds(layer, state)
+        _ => compute_layer_local_bounds(layer, state, 0.0)
             .unwrap_or_else(|| Rect::from_wh(fctx.scene_w as f32, fctx.scene_h as f32)),
     };
     [
@@ -648,66 +790,148 @@ fn default_corner_pin_src(layer: &EvaluatedLayer, fctx: FrameDrawCtx, state: &mu
     ]
 }
 
-#[inline]
-fn apply_transform(
-    canvas: &Canvas,
-    layer: &EvaluatedLayer,
-    fctx: FrameDrawCtx,
-    state: &mut ThreadDrawState,
-) {
-    let t = &layer.transform;
-    canvas.translate((t.x, t.y));
+fn fast_layer_sample_bounds(layer: &EvaluatedLayer) -> Rect {
+    match &layer.kind {
+        EvaluatedLayerKind::Rect { width, height, .. }
+        | EvaluatedLayerKind::Image { width, height, .. }
+        | EvaluatedLayerKind::ImageSequence { width, height, .. }
+        | EvaluatedLayerKind::Video { width, height, .. }
+        | EvaluatedLayerKind::Lottie { width, height, .. } => Rect::from_wh(*width, *height),
+        EvaluatedLayerKind::Scene3d(s3d) => Rect::from_wh(s3d.width, s3d.height),
+        EvaluatedLayerKind::Circle { radius, .. } => {
+            Rect::from_ltrb(-*radius, -*radius, *radius, *radius)
+        }
+        EvaluatedLayerKind::Text {
+            max_width,
+            font_size,
+            ..
+        } => {
+            if let Some(mw) = max_width {
+                Rect::from_wh(*mw, (*font_size * 1.2).max(16.0))
+            } else {
+                Rect::from_xywh(
+                    layer.transform.anchor_x - 40.0,
+                    layer.transform.anchor_y - 20.0,
+                    80.0,
+                    40.0,
+                )
+            }
+        }
+        EvaluatedLayerKind::Polygon { points, .. } if !points.is_empty() => {
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for pt in points {
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+            Rect::from_ltrb(min_x, min_y, max_x, max_y)
+        }
+        EvaluatedLayerKind::MeshWarp { mesh, .. } => {
+            let pts: &[Point2] = match mesh {
+                EvaluatedMeshWarpMode::CoonsPatch { cubics, .. } => cubics.as_slice(),
+                EvaluatedMeshWarpMode::Grid { points, .. } => points.as_slice(),
+            };
+            if pts.is_empty() {
+                Rect::from_xywh(layer.transform.anchor_x, layer.transform.anchor_y, 1.0, 1.0)
+            } else {
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for pt in pts {
+                    min_x = min_x.min(pt.x);
+                    min_y = min_y.min(pt.y);
+                    max_x = max_x.max(pt.x);
+                    max_y = max_y.max(pt.y);
+                }
+                Rect::from_ltrb(min_x, min_y, max_x, max_y)
+            }
+        }
+        _ => Rect::from_xywh(
+            layer.transform.anchor_x - 40.0,
+            layer.transform.anchor_y - 40.0,
+            80.0,
+            80.0,
+        ),
+    }
+}
 
+/// Builds `(has_3d, model_rigid_without_persp, model_full_with_persp)` for a layer transform
+/// around 3D anchor `(anchor_x, anchor_y, anchor_z)`.
+fn build_layer_matrices(t: &EvaluatedTransform) -> (bool, Mat4, Mat4) {
     let has_3d = t.perspective > 1e-2
         || t.rotate_x_deg.abs() > 1e-4
         || t.rotate_y_deg.abs() > 1e-4
-        || t.z.abs() > 1e-4;
+        || t.z.abs() > 1e-4
+        || t.anchor_z.abs() > 1e-4;
     let has_skew = t.skew_x_deg.abs() > 1e-4 || t.skew_y_deg.abs() > 1e-4;
     let has_2d =
         t.rotation_deg.abs() > 1e-4 || (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4;
 
-    if has_3d || has_skew || has_2d {
-        canvas.translate((t.anchor_x, t.anchor_y));
-        if has_3d {
-            // Compose CSS Transforms Level 2 3D transform around anchor using Skia M44
-            let mut m = if t.perspective > 1e-2 {
-                M44::row_major(&[
-                    1.0, 0.0, 0.0, 0.0,
-                    0.0, 1.0, 0.0, 0.0,
-                    0.0, 0.0, 1.0, 0.0,
-                    0.0, 0.0, -1.0 / t.perspective, 1.0,
-                ])
-            } else {
-                M44::new_identity()
-            };
-            if t.z.abs() > 1e-4 {
-                m = M44::concat(&m, &M44::translate(0.0, 0.0, t.z));
-            }
-            if t.rotate_y_deg.abs() > 1e-4 {
-                m = M44::concat(&m, &M44::rotate(V3::new(0.0, 1.0, 0.0), t.rotate_y_deg.to_radians()));
-            }
-            if t.rotate_x_deg.abs() > 1e-4 {
-                m = M44::concat(&m, &M44::rotate(V3::new(1.0, 0.0, 0.0), t.rotate_x_deg.to_radians()));
-            }
-            if t.rotation_deg.abs() > 1e-4 {
-                m = M44::concat(&m, &M44::rotate(V3::new(0.0, 0.0, 1.0), t.rotation_deg.to_radians()));
-            }
-            if has_skew {
-                let sx = t.skew_x_deg.to_radians().tan();
-                let sy = t.skew_y_deg.to_radians().tan();
-                let skew_m = M44::row_major(&[
-                    1.0, sx, 0.0, 0.0,
-                    sy, 1.0, 0.0, 0.0,
-                    0.0, 0.0, 1.0, 0.0,
-                    0.0, 0.0, 0.0, 1.0,
-                ]);
-                m = M44::concat(&m, &skew_m);
-            }
-            if (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4 {
-                m = M44::concat(&m, &M44::scale(t.scale_x, t.scale_y, 1.0));
-            }
-            canvas.concat_44(&m);
-        } else {
+    if !has_3d && !has_skew && !has_2d {
+        let m = Mat4::translate(t.x, t.y, 0.0);
+        return (false, m, m);
+    }
+
+    let mut inner = Mat4::identity();
+    if has_3d {
+        if t.rotate_y_deg.abs() > 1e-4 {
+            inner = inner.mul(&Mat4::rotate_y(t.rotate_y_deg));
+        }
+        if t.rotate_x_deg.abs() > 1e-4 {
+            inner = inner.mul(&Mat4::rotate_x(t.rotate_x_deg));
+        }
+    }
+    if t.rotation_deg.abs() > 1e-4 {
+        inner = inner.mul(&Mat4::rotate_z(t.rotation_deg));
+    }
+    if has_skew {
+        inner = inner.mul(&Mat4::skew(t.skew_x_deg, t.skew_y_deg));
+    }
+    if (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4 {
+        inner = inner.mul(&Mat4::scale(t.scale_x, t.scale_y, 1.0));
+    }
+    if t.anchor_x.abs() > 1e-4 || t.anchor_y.abs() > 1e-4 || t.anchor_z.abs() > 1e-4 {
+        inner = inner.mul(&Mat4::translate(-t.anchor_x, -t.anchor_y, -t.anchor_z));
+    }
+
+    let pre = Mat4::translate(t.x + t.anchor_x, t.y + t.anchor_y, 0.0);
+    let post_z = Mat4::translate(0.0, 0.0, t.z + t.anchor_z);
+    let rigid = pre.mul(&post_z).mul(&inner);
+    let full = if t.perspective > 1e-2 {
+        pre.mul(&Mat4::perspective(t.perspective))
+            .mul(&post_z)
+            .mul(&inner)
+    } else {
+        rigid
+    };
+    (has_3d, rigid, full)
+}
+
+#[inline]
+fn apply_layer_matrix(
+    canvas: &Canvas,
+    layer: &EvaluatedLayer,
+    fctx: FrameDrawCtx,
+    state: &mut ThreadDrawState,
+    model_proj: &Mat4,
+    layer_has_3d: bool,
+) {
+    let t = &layer.transform;
+    if layer_has_3d {
+        canvas.concat_44(&model_proj.to_m44());
+    } else {
+        canvas.translate((t.x, t.y));
+        let has_skew = t.skew_x_deg.abs() > 1e-4 || t.skew_y_deg.abs() > 1e-4;
+        let has_2d = t.rotation_deg.abs() > 1e-4
+            || (t.scale_x - 1.0).abs() > 1e-4
+            || (t.scale_y - 1.0).abs() > 1e-4;
+        if has_skew || has_2d {
+            canvas.translate((t.anchor_x, t.anchor_y));
             if t.rotation_deg.abs() > 1e-4 {
                 canvas.rotate(t.rotation_deg, None);
             }
@@ -717,8 +941,8 @@ fn apply_transform(
             if (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4 {
                 canvas.scale((t.scale_x, t.scale_y));
             }
+            canvas.translate((-t.anchor_x, -t.anchor_y));
         }
-        canvas.translate((-t.anchor_x, -t.anchor_y));
     }
 
     if let Some(cp) = &t.corner_pin {
@@ -743,64 +967,184 @@ fn apply_transform(
     }
 }
 
-fn apply_camera(canvas: &Canvas, cam: &EvaluatedCamera) {
-    let has_3d = cam.rotate_x_deg.abs() > 1e-4
+fn norm3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Computes `(cam_has_3d, cam_view_without_persp, cam_proj_with_persp)` for `scene.camera`.
+/// Unifies 2D pan/zoom/roll with true pinhole multiplane parallax (`z != 0`), `look_at`, and `fov_deg`.
+fn build_camera_matrices(cam: &EvaluatedCamera, scene_h: u32) -> (bool, Mat4, Mat4) {
+    let persp_d = match cam.fov_deg {
+        Some(fov) => {
+            let half_h = (scene_h as f32).max(1.0) * 0.5;
+            let rad = fov.clamp(5.0, 175.0).to_radians() * 0.5;
+            (half_h / rad.tan().max(1e-4)).max(1.0)
+        }
+        None => cam.perspective,
+    };
+
+    if let Some(at) = cam.look_at {
+        let d_cam = if persp_d > 1e-2 { persp_d } else { 1000.0 };
+        let eye = [cam.pivot_x + cam.x, cam.pivot_y + cam.y, d_cam + cam.z];
+        let back_raw = [eye[0] - at.x, eye[1] - at.y, eye[2] - at.z];
+        let back = norm3(back_raw);
+        let up_ref = if back[0].abs() < 1e-4 && back[2].abs() < 1e-4 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let right = norm3(cross3(up_ref, back));
+        let down = norm3(cross3(back, right));
+
+        let tx = -dot3(right, eye);
+        let ty = -dot3(down, eye);
+        let tz = -dot3(back, eye) + d_cam;
+        let look_mat = Mat4([
+            right[0], right[1], right[2], tx,
+            down[0], down[1], down[2], ty,
+            back[0], back[1], back[2], tz,
+            0.0, 0.0, 0.0, 1.0,
+        ]);
+
+        let mut orient = Mat4::identity();
+        if cam.rotate_y_deg.abs() > 1e-4 {
+            orient = orient.mul(&Mat4::rotate_y(-cam.rotate_y_deg));
+        }
+        if cam.rotate_x_deg.abs() > 1e-4 {
+            orient = orient.mul(&Mat4::rotate_x(-cam.rotate_x_deg));
+        }
+        if cam.rotation_deg.abs() > 1e-4 {
+            orient = orient.mul(&Mat4::rotate_z(-cam.rotation_deg));
+        }
+        if (cam.zoom - 1.0).abs() > 1e-4 {
+            orient = orient.mul(&Mat4::scale(cam.zoom, cam.zoom, 1.0));
+        }
+        let view_space = orient.mul(&look_mat);
+        let view = Mat4::translate(cam.pivot_x, cam.pivot_y, 0.0).mul(&view_space);
+        let proj = if persp_d > 1e-2 {
+            Mat4::translate(cam.pivot_x, cam.pivot_y, 0.0)
+                .mul(&Mat4::perspective(persp_d))
+                .mul(&view_space)
+        } else {
+            view
+        };
+        return (true, view, proj);
+    }
+
+    let has_3d = cam.fov_deg.is_some()
+        || persp_d > 1e-2
+        || cam.rotate_x_deg.abs() > 1e-4
         || cam.rotate_y_deg.abs() > 1e-4
         || cam.z.abs() > 1e-4;
     let has_2d = cam.x.abs() > 1e-4
         || cam.y.abs() > 1e-4
         || cam.rotation_deg.abs() > 1e-4
         || (cam.zoom - 1.0).abs() > 1e-4;
+
     if !has_3d && !has_2d {
+        return (false, Mat4::identity(), Mat4::identity());
+    }
+
+    let mut cam_space = Mat4::identity();
+    if cam.z.abs() > 1e-4 {
+        cam_space = cam_space.mul(&Mat4::translate(0.0, 0.0, -cam.z));
+    }
+    if cam.rotate_y_deg.abs() > 1e-4 {
+        cam_space = cam_space.mul(&Mat4::rotate_y(-cam.rotate_y_deg));
+    }
+    if cam.rotate_x_deg.abs() > 1e-4 {
+        cam_space = cam_space.mul(&Mat4::rotate_x(-cam.rotate_x_deg));
+    }
+    if cam.rotation_deg.abs() > 1e-4 {
+        cam_space = cam_space.mul(&Mat4::rotate_z(-cam.rotation_deg));
+    }
+    if (cam.zoom - 1.0).abs() > 1e-4 {
+        cam_space = cam_space.mul(&Mat4::scale(cam.zoom, cam.zoom, 1.0));
+    }
+    cam_space = cam_space.mul(&Mat4::translate(-cam.pivot_x - cam.x, -cam.pivot_y - cam.y, 0.0));
+
+    let pre = Mat4::translate(cam.pivot_x, cam.pivot_y, 0.0);
+    let view = pre.mul(&cam_space);
+    let proj = if has_3d && persp_d > 1e-2 {
+        pre.mul(&Mat4::perspective(persp_d)).mul(&cam_space)
+    } else {
+        view
+    };
+    (has_3d, view, proj)
+}
+
+fn draw_layers_ordered(
+    canvas: &Canvas,
+    layers: &[EvaluatedLayer],
+    preserve_3d: bool,
+    fctx: FrameDrawCtx,
+    assets: &AssetPool,
+    state: &mut ThreadDrawState,
+    video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
+    mut gpu_ctx: Option<&mut DirectContext>,
+) {
+    if !preserve_3d || layers.len() <= 1 {
+        for layer in layers {
+            draw_layer(
+                canvas,
+                layer,
+                fctx,
+                assets,
+                state,
+                video_frames,
+                gpu_ctx.as_deref_mut(),
+            );
+        }
         return;
     }
 
-    canvas.translate((cam.pivot_x, cam.pivot_y));
-    if has_3d {
-        let mut m = if cam.perspective > 1e-2 {
-            M44::row_major(&[
-                1.0, 0.0, 0.0, 0.0,
-                0.0, 1.0, 0.0, 0.0,
-                0.0, 0.0, 1.0, 0.0,
-                0.0, 0.0, -1.0 / cam.perspective, 1.0,
-            ])
-        } else {
-            M44::new_identity()
-        };
-        if cam.z.abs() > 1e-4 {
-            m = M44::concat(&m, &M44::translate(0.0, 0.0, -cam.z));
-        }
-        if cam.rotate_y_deg.abs() > 1e-4 {
-            m = M44::concat(
-                &m,
-                &M44::rotate(V3::new(0.0, 1.0, 0.0), (-cam.rotate_y_deg).to_radians()),
-            );
-        }
-        if cam.rotate_x_deg.abs() > 1e-4 {
-            m = M44::concat(
-                &m,
-                &M44::rotate(V3::new(1.0, 0.0, 0.0), (-cam.rotate_x_deg).to_radians()),
-            );
-        }
-        if cam.rotation_deg.abs() > 1e-4 {
-            m = M44::concat(
-                &m,
-                &M44::rotate(V3::new(0.0, 0.0, 1.0), (-cam.rotation_deg).to_radians()),
-            );
-        }
-        if (cam.zoom - 1.0).abs() > 1e-4 {
-            m = M44::concat(&m, &M44::scale(cam.zoom, cam.zoom, 1.0));
-        }
-        canvas.concat_44(&m);
-    } else {
-        if cam.rotation_deg.abs() > 1e-4 {
-            canvas.rotate(-cam.rotation_deg, None);
-        }
-        if (cam.zoom - 1.0).abs() > 1e-4 {
-            canvas.scale((cam.zoom, cam.zoom));
-        }
+    let mut order: Vec<(usize, f32)> = Vec::with_capacity(layers.len());
+    for (idx, layer) in layers.iter().enumerate() {
+        let (_, rigid, _) = build_layer_matrices(&layer.transform);
+        let bounds = fast_layer_sample_bounds(layer);
+        let cx = (bounds.left + bounds.right) * 0.5;
+        let cy = (bounds.top + bounds.bottom) * 0.5;
+        let vm = fctx.cam_view.mul(&fctx.parent_rigid).mul(&rigid);
+        let v = vm.mul_vec4(cx, cy, 0.0, 1.0);
+        // Smaller `z_cam` is farther from the viewer; draw back-to-front.
+        order.push((idx, v[2]));
     }
-    canvas.translate((-cam.pivot_x - cam.x, -cam.pivot_y - cam.y));
+    order.sort_by(|a, b| {
+        if (a.1 - b.1).abs() <= 1e-4 {
+            a.0.cmp(&b.0)
+        } else {
+            a.1.total_cmp(&b.1)
+        }
+    });
+
+    for (idx, _) in order {
+        draw_layer(
+            canvas,
+            &layers[idx],
+            fctx,
+            assets,
+            state,
+            video_frames,
+            gpu_ctx.as_deref_mut(),
+        );
+    }
 }
 
 pub fn draw_evaluated_frame(
@@ -812,12 +1156,49 @@ pub fn draw_evaluated_frame(
     video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
     mut gpu_ctx: Option<&mut DirectContext>,
 ) {
+    let (cam_has_3d, cam_view, cam_proj, cam_focus_z, cam_aperture, cam_max_dof_blur) =
+        if let Some(cam) = &eval.camera {
+            let (has_3d, view, proj) = build_camera_matrices(cam, eval.height);
+            (
+                has_3d,
+                view,
+                proj,
+                cam.focus_z,
+                cam.aperture,
+                cam.max_dof_blur,
+            )
+        } else {
+            (false, Mat4::identity(), Mat4::identity(), 0.0, 0.0, 32.0)
+        };
+
+    let light_25d = eval.light_25d.as_ref().map(|l| Light25dCtx {
+        dir: norm3([l.direction.x, l.direction.y, l.direction.z]),
+        ambient: l.ambient,
+        diffuse: l.diffuse,
+        specular: l.specular,
+        shininess: l.shininess,
+        color_rgb: [
+            (l.color.r as f32) / 255.0,
+            (l.color.g as f32) / 255.0,
+            (l.color.b as f32) / 255.0,
+        ],
+    });
+
     let fctx = FrameDrawCtx {
         frame_time: eval.frame_time,
         fps: eval.fps,
         scene_w: eval.width,
         scene_h: eval.height,
         scale,
+        cam_view,
+        cam_proj,
+        cam_has_3d,
+        parent_rigid: Mat4::identity(),
+        parent_proj: Mat4::identity(),
+        cam_focus_z,
+        cam_aperture,
+        cam_max_dof_blur,
+        light_25d,
     };
     canvas.save();
     canvas.reset_matrix();
@@ -826,21 +1207,20 @@ pub fn draw_evaluated_frame(
         None => canvas.clear(Color::TRANSPARENT),
     };
     canvas.scale((scale, scale));
-    if let Some(cam) = &eval.camera {
-        apply_camera(canvas, cam);
+    if eval.camera.is_some() {
+        canvas.concat_44(&cam_proj.to_m44());
     }
 
-    for layer in &eval.layers {
-        draw_layer(
-            canvas,
-            layer,
-            fctx,
-            assets,
-            state,
-            video_frames,
-            gpu_ctx.as_deref_mut(),
-        );
-    }
+    draw_layers_ordered(
+        canvas,
+        &eval.layers,
+        eval.preserve_3d,
+        fctx,
+        assets,
+        state,
+        video_frames,
+        gpu_ctx.as_deref_mut(),
+    );
 
     canvas.restore();
 }
@@ -855,8 +1235,117 @@ fn draw_layer(
     video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
     mut gpu_ctx: Option<&mut DirectContext>,
 ) {
+    let (layer_has_3d, model_rigid, model_proj) = build_layer_matrices(&layer.transform);
+    let any_3d = fctx.cam_has_3d || layer_has_3d;
+    let combined_rigid = fctx.cam_view.mul(&fctx.parent_rigid).mul(&model_rigid);
+    let combined_proj = fctx.cam_proj.mul(&fctx.parent_proj).mul(&model_proj);
+
+    let bounds = fast_layer_sample_bounds(layer);
+    let cx = (bounds.left + bounds.right) * 0.5;
+    let cy = (bounds.top + bounds.bottom) * 0.5;
+
+    if any_3d {
+        // Near-plane homogeneous W guard prevents projective flip/explosion behind camera.
+        let cw = combined_proj.mul_vec4(cx, cy, 0.0, 1.0)[3];
+        if cw <= 0.01 {
+            return;
+        }
+        let corners = [
+            (bounds.left, bounds.top),
+            (bounds.right, bounds.top),
+            (bounds.right, bounds.bottom),
+            (bounds.left, bounds.bottom),
+        ];
+        let mut any_visible_w = false;
+        for (px, py) in corners {
+            if combined_proj.mul_vec4(px, py, 0.0, 1.0)[3] > 0.005 {
+                any_visible_w = true;
+                break;
+            }
+        }
+        if !any_visible_w {
+            return;
+        }
+
+        if layer.transform.backface_culling {
+            let p0 = combined_proj.mul_vec4(cx, cy, 0.0, 1.0);
+            let pu = combined_proj.mul_vec4(cx + 1.0, cy, 0.0, 1.0);
+            let pv = combined_proj.mul_vec4(cx, cy + 1.0, 0.0, 1.0);
+            if p0[3] > 1e-4 && pu[3] > 1e-4 && pv[3] > 1e-4 {
+                let x0 = p0[0] / p0[3];
+                let y0 = p0[1] / p0[3];
+                let ux = pu[0] / pu[3] - x0;
+                let uy = pu[1] / pu[3] - y0;
+                let vx = pv[0] / pv[3] - x0;
+                let vy = pv[1] / pv[3] - y0;
+                let det = ux * vy - uy * vx;
+                if det <= 1e-6 {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Per-layer Depth-of-Field blur from view-space Z distance to focal plane.
+    let z_cam = combined_rigid.mul_vec4(cx, cy, 0.0, 1.0)[2];
+    let dof_blur = if fctx.cam_aperture > 1e-5 {
+        ((z_cam - fctx.cam_focus_z).abs() * fctx.cam_aperture).min(fctx.cam_max_dof_blur)
+    } else {
+        0.0
+    };
+
+    // Per-layer 2.5D Blinn-Phong lighting modulation when `scene.light_25d` is active.
+    let light_filter = if layer.receive_light {
+        fctx.light_25d.and_then(|light| {
+            let p0 = combined_rigid.mul_vec4(cx, cy, 0.0, 1.0);
+            let pu = combined_rigid.mul_vec4(cx + 1.0, cy, 0.0, 1.0);
+            let pv = combined_rigid.mul_vec4(cx, cy + 1.0, 0.0, 1.0);
+            let tx = norm3([pu[0] - p0[0], pu[1] - p0[1], pu[2] - p0[2]]);
+            let ty = norm3([pv[0] - p0[0], pv[1] - p0[1], pv[2] - p0[2]]);
+            let mut n = norm3(cross3(tx, ty));
+            if n[2] < 0.0 && !layer.transform.backface_culling {
+                n = [-n[0], -n[1], -n[2]];
+            }
+            let ndotl = dot3(n, light.dir).max(0.0);
+            let h = norm3([light.dir[0], light.dir[1], light.dir[2] + 1.0]);
+            let spec = dot3(n, h).max(0.0).powf(light.shininess) * light.specular;
+            let mr = (light.ambient + light.diffuse * ndotl * light.color_rgb[0]).clamp(0.0, 3.0);
+            let mg = (light.ambient + light.diffuse * ndotl * light.color_rgb[1]).clamp(0.0, 3.0);
+            let mb = (light.ambient + light.diffuse * ndotl * light.color_rgb[2]).clamp(0.0, 3.0);
+            let ar = spec * light.color_rgb[0];
+            let ag = spec * light.color_rgb[1];
+            let ab = spec * light.color_rgb[2];
+            if (mr - 1.0).abs() <= 1e-3
+                && (mg - 1.0).abs() <= 1e-3
+                && (mb - 1.0).abs() <= 1e-3
+                && ar.abs() <= 1e-3
+                && ag.abs() <= 1e-3
+                && ab.abs() <= 1e-3
+            {
+                None
+            } else {
+                let mut cm = ColorMatrix::default();
+                cm.set_row_major(&[
+                    mr, 0.0, 0.0, 0.0, ar,
+                    0.0, mg, 0.0, 0.0, ag,
+                    0.0, 0.0, mb, 0.0, ab,
+                    0.0, 0.0, 0.0, 1.0, 0.0,
+                ]);
+                Some(color_filters::matrix(&cm, None))
+            }
+        })
+    } else {
+        None
+    };
+
+    let child_fctx = FrameDrawCtx {
+        parent_rigid: fctx.parent_rigid.mul(&model_rigid),
+        parent_proj: fctx.parent_proj.mul(&model_proj),
+        ..fctx
+    };
+
     canvas.save();
-    apply_transform(canvas, layer, fctx, state);
+    apply_layer_matrix(canvas, layer, child_fctx, state, &model_proj, layer_has_3d);
 
     // Check cross-thread shared LRU cacheLayer first (baked in local space at tight bounds,
     // preserving both this layer's animated transform and any parent Group transform!)
@@ -870,8 +1359,9 @@ fn draw_layer(
                 }
             } else {
                 // Compute tight local bounds so small cached cards/badges allocate tiny bitmaps
-                // instead of full 31.6 MB 4K canvases.
-                let bounds = compute_layer_local_bounds(layer, state).filter(|b| {
+                // instead of full 31.6 MB 4K canvases. Bake camera-independent content cleanly;
+                // dynamic DoF blur and 2.5D lighting are applied at draw time below.
+                let bounds = compute_layer_local_bounds(layer, state, 0.0).filter(|b| {
                     let bw = b.width();
                     let bh = b.height();
                     bw > 0.0
@@ -905,9 +1395,11 @@ fn draw_layer(
                     draw_layer_with_matte(
                         off_canvas,
                         layer,
-                        fctx,
+                        child_fctx,
                         1.0,
                         BlendMode::SrcOver,
+                        0.0,
+                        None,
                         assets,
                         state,
                         video_frames,
@@ -942,6 +1434,16 @@ fn draw_layer(
             let mut p = Paint::default();
             p.set_blend_mode(to_sk_blend(layer.blend_mode));
             p.set_alpha_f(layer.transform.opacity.clamp(0.0, 1.0));
+            let mut dyn_filter = None;
+            if let Some(lf) = light_filter {
+                dyn_filter = image_filters::color_filter(lf, dyn_filter, None);
+            }
+            if dof_blur > 0.01 {
+                dyn_filter = image_filters::blur((dof_blur, dof_blur), None, dyn_filter, None);
+            }
+            if let Some(df) = dyn_filter {
+                p.set_image_filter(df);
+            }
             canvas.save();
             canvas.translate((entry.origin_x, entry.origin_y));
             canvas.scale((1.0 / entry.scale, 1.0 / entry.scale));
@@ -955,9 +1457,11 @@ fn draw_layer(
     draw_layer_with_matte(
         canvas,
         layer,
-        fctx,
+        child_fctx,
         layer.transform.opacity,
         layer.blend_mode,
+        dof_blur,
+        light_filter,
         assets,
         state,
         video_frames,
@@ -987,6 +1491,8 @@ fn draw_layer_with_matte(
     fctx: FrameDrawCtx,
     effective_opacity: f32,
     effective_blend: BlendMode,
+    dof_blur: f32,
+    light_filter: Option<ColorFilter>,
     assets: &AssetPool,
     state: &mut ThreadDrawState,
     video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
@@ -999,6 +1505,8 @@ fn draw_layer_with_matte(
             fctx,
             effective_opacity,
             effective_blend,
+            dof_blur,
+            light_filter,
             assets,
             state,
             video_frames,
@@ -1011,7 +1519,7 @@ fn draw_layer_with_matte(
     // outer blend mode leaves transparent source pixels as a no-op (avoids allocating 2x full-4K
     // 31.6 MB offscreen surfaces for small matted cards/badges!).
     let matte_bounds = if blend_preserves_transparent_src(effective_blend) {
-        compute_layer_local_bounds(layer, state)
+        compute_layer_local_bounds(layer, state, dof_blur)
     } else {
         None
     };
@@ -1033,6 +1541,8 @@ fn draw_layer_with_matte(
         fctx,
         1.0,
         BlendMode::SrcOver,
+        dof_blur,
+        light_filter,
         assets,
         state,
         video_frames,
@@ -1068,7 +1578,11 @@ fn draw_layer_with_matte(
     canvas.restore(); // composites matted host layer into scene
 }
 
-fn compute_layer_local_bounds(layer: &EvaluatedLayer, state: &mut ThreadDrawState) -> Option<Rect> {
+fn compute_layer_local_bounds(
+    layer: &EvaluatedLayer,
+    state: &mut ThreadDrawState,
+    extra_blur: f32,
+) -> Option<Rect> {
     let stroke_pad = |s: &Option<EvaluatedStroke>| s.as_ref().map_or(0.0, |st| st.width * 0.5 + 2.0);
     let mut base = match &layer.kind {
         EvaluatedLayerKind::Rect { width, height, stroke, .. } => {
@@ -1083,6 +1597,7 @@ fn compute_layer_local_bounds(layer: &EvaluatedLayer, state: &mut ThreadDrawStat
         | EvaluatedLayerKind::ImageSequence { width, height, .. }
         | EvaluatedLayerKind::Video { width, height, .. }
         | EvaluatedLayerKind::Lottie { width, height, .. } => Rect::from_wh(*width, *height),
+        EvaluatedLayerKind::Scene3d(s3d) => Rect::from_wh(s3d.width, s3d.height),
         EvaluatedLayerKind::MeshWarp { mesh, .. } => {
             let pts: &[Point2] = match mesh {
                 EvaluatedMeshWarpMode::CoonsPatch { cubics, .. } => cubics.as_slice(),
@@ -1175,9 +1690,10 @@ fn compute_layer_local_bounds(layer: &EvaluatedLayer, state: &mut ThreadDrawStat
         EvaluatedLayerKind::Group { .. } => return None,
     };
 
-    // Expand generously for blur, outline, SkSL displacement, and drop shadow so halos never clip
-    let mut extra_pad = if layer.blur_sigma > 0.01 {
-        layer.blur_sigma * 3.5 + 4.0
+    // Expand generously for blur, DoF, outline, SkSL displacement, and drop shadow so halos never clip
+    let total_blur = layer.blur_sigma.hypot(extra_blur);
+    let mut extra_pad = if total_blur > 0.01 {
+        total_blur * 3.5 + 4.0
     } else {
         0.0
     };
@@ -1211,6 +1727,8 @@ fn draw_layer_local_content(
     fctx: FrameDrawCtx,
     effective_opacity: f32,
     effective_blend: BlendMode,
+    dof_blur: f32,
+    light_filter: Option<ColorFilter>,
     assets: &AssetPool,
     state: &mut ThreadDrawState,
     video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
@@ -1279,14 +1797,17 @@ fn draw_layer_local_content(
         }
     }
 
-    let has_advanced_filter =
-        layer.color_adjust.is_some() || layer.outline.is_some() || layer.shader.is_some();
+    let total_blur = layer.blur_sigma.hypot(dof_blur);
+    let has_advanced_filter = layer.color_adjust.is_some()
+        || layer.outline.is_some()
+        || layer.shader.is_some()
+        || light_filter.is_some();
 
     // Fast path for simple Rect/Circle drop shadows using Skia's built-in MaskFilter::blur
-    // (disabled when color_adjust / outline / SkSL shader filters are active).
+    // (disabled when color_adjust / outline / SkSL shader filters / light_25d / DoF are active).
     let fast_shape_shadow = layer.shadow.is_some()
         && !has_advanced_filter
-        && layer.blur_sigma <= 0.01
+        && total_blur <= 0.01
         && effective_opacity >= 0.999
         && effective_blend == BlendMode::SrcOver
         && matches!(
@@ -1297,7 +1818,7 @@ fn draw_layer_local_content(
 
     let needs_save_layer = effective_opacity < 0.999
         || effective_blend != BlendMode::SrcOver
-        || layer.blur_sigma > 0.01
+        || total_blur > 0.01
         || has_advanced_filter
         || (layer.shadow.is_some() && !fast_shape_shadow);
 
@@ -1341,7 +1862,7 @@ fn draw_layer_local_content(
         } | EvaluatedLayerKind::MeshWarp { .. }
     );
     let tight_bounds = if needs_save_layer || needs_bounds_for_fill {
-        compute_layer_local_bounds(layer, state)
+        compute_layer_local_bounds(layer, state, dof_blur)
     } else {
         None
     };
@@ -1355,14 +1876,17 @@ fn draw_layer_local_content(
         layer_paint.set_alpha_f(effective_opacity.clamp(0.0, 1.0));
         layer_paint.set_blend_mode(to_sk_blend(effective_blend));
 
-        // Composable Skia ImageFilter graph: ColorAdjust -> Blur -> Dilate Outline -> SkSL Shader -> DropShadow
+        // Composable Skia ImageFilter graph: ColorAdjust -> Light2.5D -> Blur/DoF -> Dilate Outline -> SkSL Shader -> DropShadow
         let mut img_filter = None;
         if let Some(ca) = &layer.color_adjust {
             let cf = build_color_adjust_filter(ca);
             img_filter = image_filters::color_filter(cf, img_filter, None);
         }
-        if layer.blur_sigma > 0.01 {
-            img_filter = image_filters::blur((layer.blur_sigma, layer.blur_sigma), None, img_filter, None);
+        if let Some(lf) = light_filter {
+            img_filter = image_filters::color_filter(lf, img_filter, None);
+        }
+        if total_blur > 0.01 {
+            img_filter = image_filters::blur((total_blur, total_blur), None, img_filter, None);
         }
         if let Some(ol) = &layer.outline {
             let mut dilated = image_filters::dilate((ol.width, ol.width), img_filter.clone(), None);
@@ -1408,18 +1932,20 @@ fn draw_layer_local_content(
     }
 
     match &layer.kind {
-        EvaluatedLayerKind::Group { children } => {
-            for ch in children {
-                draw_layer(
-                    canvas,
-                    ch,
-                    fctx,
-                    assets,
-                    state,
-                    video_frames,
-                    gpu_ctx.as_deref_mut(),
-                );
-            }
+        EvaluatedLayerKind::Group {
+            children,
+            preserve_3d,
+        } => {
+            draw_layers_ordered(
+                canvas,
+                children,
+                *preserve_3d,
+                fctx,
+                assets,
+                state,
+                video_frames,
+                gpu_ctx.as_deref_mut(),
+            );
         }
         EvaluatedLayerKind::Rect {
             width,
@@ -1707,6 +2233,18 @@ fn draw_layer_local_content(
                     }
                 }
             }
+        }
+        EvaluatedLayerKind::Scene3d(s3d) => {
+            crate::scene3d::draw_scene_3d(
+                canvas,
+                s3d,
+                fctx.scale,
+                &layer.id,
+                assets,
+                &mut state.scene3d_cache,
+                video_frames,
+                gpu_ctx.as_deref_mut(),
+            );
         }
     }
 

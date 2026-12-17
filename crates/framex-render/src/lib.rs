@@ -5,12 +5,14 @@ pub mod backend;
 pub mod draw;
 mod egl_headless;
 pub mod lottie;
+pub mod scene3d;
 
 pub use assets::{
     validate_scene_lotties, validate_scene_sksl, AssetPool, CachedLayerEntry, DecodedVideoFrame,
     RenderError, SharedImageSequenceCache, SharedLayerCache, SharedRgbaImage,
 };
 pub use backend::{probe_gpu, ActiveBackend, AsyncYuvFrame, GpuProbeInfo, RenderSession};
+pub use scene3d::validate_scene_models_3d;
 
 use framex_ir::ColorRgba;
 use skia_safe::textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextStyle};
@@ -150,12 +152,15 @@ mod tests {
                 Some(ColorRgba::new(10, 20, 30, 255))
             },
             camera: None,
+            preserve_3d: false,
+            light_25d: None,
             motion_blur: None,
             fonts: vec![],
             images: vec![],
             image_sequences: vec![],
             videos: vec![],
             lotties: vec![],
+            models_3d: vec![],
             audio_tracks: vec![],
             frame_keys: None,
             layers: vec![
@@ -184,6 +189,7 @@ mod tests {
                     clip: None,
                     matte: None,
                     motion_blur: None,
+                    receive_light: true,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(280.0),
                         height: AnimatedNumber::constant(140.0),
@@ -223,6 +229,7 @@ mod tests {
                     clip: None,
                     matte: None,
                     motion_blur: None,
+                    receive_light: true,
                     kind: LayerKind::Text {
                         text: AnimatedString::static_str("framex 中文测试"),
                         runs: vec![],
@@ -280,12 +287,15 @@ mod tests {
             total_frames: 4,
             background: Some(ColorRgba::BLACK),
             camera: None,
+            preserve_3d: false,
+            light_25d: None,
             motion_blur: None,
             fonts: vec![],
             images: vec![],
             image_sequences: vec![],
             videos: vec![],
             lotties: vec![],
+            models_3d: vec![],
             audio_tracks: vec![],
             frame_keys: None,
             layers: vec![LayerNode {
@@ -310,7 +320,9 @@ mod tests {
                 clip: None,
                 matte: None,
                 motion_blur: None,
+                receive_light: true,
                 kind: LayerKind::Group {
+                    preserve_3d: false,
                     children: vec![LayerNode {
                         id: "badge".into(),
                         from: 0,
@@ -323,6 +335,7 @@ mod tests {
                         clip: None,
                         matte: None,
                         motion_blur: None,
+                        receive_light: true,
                         kind: LayerKind::Rect {
                             width: AnimatedNumber::constant(40.0),
                             height: AnimatedNumber::constant(30.0),
@@ -404,16 +417,8 @@ mod tests {
             fps: 30.0,
             total_frames,
             background: Some(ColorRgba::BLACK),
-            camera: None,
-            motion_blur: None,
-            fonts: vec![],
-            images: vec![],
-            image_sequences: vec![],
-            videos: vec![],
-            lotties: vec![],
-            audio_tracks: vec![],
-            frame_keys: None,
             layers,
+            ..Default::default()
         }
     }
 
@@ -448,6 +453,7 @@ mod tests {
             clip: None,
             matte: None,
             motion_blur: None,
+            receive_light: true,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(100.0),
                 height: AnimatedNumber::constant(100.0),
@@ -490,6 +496,7 @@ mod tests {
             clip: None,
             matte: None,
             motion_blur: None,
+            receive_light: true,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(200.0),
                 height: AnimatedNumber::constant(100.0),
@@ -551,6 +558,7 @@ mod tests {
             }),
             matte: None,
             motion_blur: None,
+            receive_light: true,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(320.0),
                 height: AnimatedNumber::constant(180.0),
@@ -588,7 +596,9 @@ mod tests {
                 clip: None,
                 matte: None,
                 motion_blur: None,
+                receive_light: true,
                 kind: LayerKind::Group {
+                    preserve_3d: false,
                     children: vec![
                         LayerNode {
                             id: "white-left".into(),
@@ -602,6 +612,7 @@ mod tests {
                             clip: None,
                             matte: None,
                             motion_blur: None,
+                            receive_light: true,
                             kind: LayerKind::Rect {
                                 width: AnimatedNumber::constant(160.0),
                                 height: AnimatedNumber::constant(180.0),
@@ -627,6 +638,7 @@ mod tests {
                             clip: None,
                             matte: None,
                             motion_blur: None,
+                            receive_light: true,
                             kind: LayerKind::Rect {
                                 width: AnimatedNumber::constant(160.0),
                                 height: AnimatedNumber::constant(180.0),
@@ -659,6 +671,7 @@ mod tests {
                         layer: Box::new(matte_group),
                     }),
                     motion_blur: None,
+                    receive_light: true,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
@@ -740,6 +753,7 @@ mod tests {
                     clip: None,
                     matte: None,
                     motion_blur: None,
+                    receive_light: true,
                     kind: LayerKind::Image {
                         asset_id: "atlas".into(),
                         width: AnimatedNumber::constant(80.0),
@@ -771,6 +785,7 @@ mod tests {
                     clip: None,
                     matte: None,
                     motion_blur: None,
+                    receive_light: true,
                     kind: LayerKind::ImageSequence {
                         asset_id: "anim_seq".into(),
                         width: AnimatedNumber::constant(80.0),
@@ -851,6 +866,7 @@ mod tests {
             clip: None,
             matte: None,
             motion_blur: None,
+            receive_light: true,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(40.0),
                 height: AnimatedNumber::constant(40.0),
@@ -901,6 +917,7 @@ mod tests {
             clip: None,
             matte: None,
             motion_blur: None,
+            receive_light: true,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(120.0),
@@ -932,6 +949,7 @@ mod tests {
             clip: None,
             matte: None,
             motion_blur: None,
+            receive_light: true,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(120.0),
@@ -982,6 +1000,7 @@ mod tests {
                 clip: None,
                 matte: None,
                 motion_blur: None,
+                receive_light: true,
                 kind: LayerKind::Rect {
                     width: AnimatedNumber::constant(50.0),
                     height: AnimatedNumber::constant(50.0),
@@ -1012,6 +1031,7 @@ mod tests {
             clip: None,
             matte: None,
             motion_blur: None,
+            receive_light: true,
             kind: LayerKind::Path {
                 d: AnimatedString::Samples {
                     values: vec![
@@ -1048,6 +1068,7 @@ mod tests {
             clip: None,
             matte: None,
             motion_blur: None,
+            receive_light: true,
             kind: LayerKind::Path {
                 d: AnimatedString::static_str("M 20 155 L 300 155"),
                 trim_start: AnimatedNumber::constant(0.0),
@@ -1118,6 +1139,7 @@ mod tests {
             clip: None,
             matte: None,
             motion_blur: None,
+            receive_light: true,
             kind: LayerKind::MeshWarp {
                 asset_id: Some("split".into()),
                 src_rect: None,
@@ -1184,6 +1206,7 @@ mod tests {
             clip: None,
             matte: None,
             motion_blur: None,
+            receive_light: true,
             kind: LayerKind::MeshWarp {
                 asset_id: Some("split".into()),
                 src_rect: None,
@@ -1306,6 +1329,7 @@ mod tests {
                 clip: None,
                 matte: None,
                 motion_blur: None,
+                receive_light: true,
                 kind: LayerKind::Lottie {
                     asset_id: "slide".into(),
                     width: AnimatedNumber::constant(200.0),
@@ -1371,6 +1395,7 @@ mod tests {
             clip: None,
             matte: None,
             motion_blur: None,
+            receive_light: true,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(40.0),
                 height: AnimatedNumber::constant(40.0),
@@ -1472,6 +1497,7 @@ mod tests {
                     clip: None,
                     matte: None,
                     motion_blur: None,
+                    receive_light: true,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(48.0),
                         height: AnimatedNumber::constant(80.0),
@@ -1546,5 +1572,625 @@ mod tests {
                 assert!(got_yuv, "GPU async YUV420 motion blur callback must fire");
             }
         }
+    }
+
+    #[test]
+    fn p2_1_multiplane_camera_pan_parallax_and_look_at() {
+        let make_sq = |id: &str, cx: f64, cy: f64, z: f64, color: ColorRgba| LayerNode {
+            id: id.into(),
+            duration: 10,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(cx - 10.0),
+                y: AnimatedNumber::constant(cy - 10.0),
+                z: AnimatedNumber::constant(z),
+                ..Default::default()
+            },
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(20.0),
+                height: AnimatedNumber::constant(20.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(color),
+                }),
+                stroke: None,
+            },
+            ..Default::default()
+        };
+
+        let mut scene = empty_scene(
+            320,
+            180,
+            10,
+            vec![
+                make_sq("bg", 160.0, 30.0, -350.0, ColorRgba::new(235, 30, 30, 255)),
+                make_sq("mid", 160.0, 90.0, 0.0, ColorRgba::new(30, 235, 30, 255)),
+                make_sq("fg", 160.0, 120.0, 175.0, ColorRgba::new(30, 80, 235, 255)),
+            ],
+        );
+        scene.camera = Some(CameraSpec {
+            x: AnimatedNumber::constant(60.0),
+            perspective: AnimatedNumber::constant(350.0),
+            ..CameraSpec::default()
+        });
+
+        let assets = AssetPool::load(&scene, 32).unwrap();
+        let mut session = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, assets).unwrap();
+        let px = session.render_to_rgba(&evaluate_frame(&scene, 0), &HashMap::new(), false).unwrap();
+
+        // With pivot=(160, 90), d=350, pan=+60:
+        // bg (cy=30, z=-350 => 0.5x): (130, 60); mid (cy=90, z=0 => 1.0x): (100, 90); fg (cy=120, z=+175 => 2.0x): (40, 150)!
+        assert!(px_at(&px, 320, 130, 60)[0] > 200, "bg should shift 0.5x to (130,60)");
+        assert_eq!(px_at(&px, 320, 100, 60)[0], 0, "bg should NOT move 1.0x to x=100");
+        assert!(px_at(&px, 320, 100, 90)[1] > 200, "mid should shift 1.0x to x=100");
+        assert!(px_at(&px, 320, 40, 150)[2] > 200, "fg should shift 2.0x to x=40");
+        assert_eq!(px_at(&px, 320, 100, 150)[2], 0, "fg should NOT stay at x=100");
+
+        // look_at aims center of view at off-center target (260, 90, 0)
+        let target_box = make_sq("tgt", 260.0, 90.0, 0.0, ColorRgba::new(250, 220, 20, 255));
+        let mut look_scene = empty_scene(320, 180, 10, vec![target_box]);
+        look_scene.camera = Some(CameraSpec {
+            perspective: AnimatedNumber::constant(500.0),
+            look_at: Some(AnimatedPoint3::constant(260.0, 90.0, 0.0)),
+            ..CameraSpec::default()
+        });
+        let a_look = AssetPool::load(&look_scene, 32).unwrap();
+        let mut s_look = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, a_look).unwrap();
+        let px_look = s_look.render_to_rgba(&evaluate_frame(&look_scene, 0), &HashMap::new(), false).unwrap();
+        let c = px_at(&px_look, 320, 160, 90);
+        assert!(c[0] > 200 && c[1] > 180, "look_at must bring (260,90) into viewport center (160,90), got {c:?}");
+    }
+
+    #[test]
+    fn p2_2_preserve_3d_depth_crossover_anchor_z_and_backface_card_flip() {
+        // 1. Dynamic Z crossover with scene.preserve_3d = true
+        let red_card = LayerNode {
+            id: "red".into(),
+            duration: 10,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(110.0),
+                y: AnimatedNumber::constant(40.0),
+                z: AnimatedNumber::Samples { values: vec![-100.0, 100.0] },
+                ..Default::default()
+            },
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(100.0),
+                height: AnimatedNumber::constant(100.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(ColorRgba::new(235, 25, 25, 255)),
+                }),
+                stroke: None,
+            },
+            ..Default::default()
+        };
+        let blue_card = LayerNode {
+            id: "blue".into(),
+            duration: 10,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(110.0),
+                y: AnimatedNumber::constant(40.0),
+                z: AnimatedNumber::Samples { values: vec![100.0, -100.0] },
+                ..Default::default()
+            },
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(100.0),
+                height: AnimatedNumber::constant(100.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(ColorRgba::new(25, 60, 240, 255)),
+                }),
+                stroke: None,
+            },
+            ..Default::default()
+        };
+        let mut scene = empty_scene(320, 180, 10, vec![red_card, blue_card]);
+        scene.preserve_3d = true;
+        scene.camera = Some(CameraSpec {
+            perspective: AnimatedNumber::constant(600.0),
+            ..CameraSpec::default()
+        });
+        let assets = AssetPool::load(&scene, 32).unwrap();
+        let mut session = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, assets).unwrap();
+        let f0 = session.render_to_rgba(&evaluate_frame(&scene, 0), &HashMap::new(), false).unwrap();
+        let f1 = session.render_to_rgba(&evaluate_frame(&scene, 1), &HashMap::new(), false).unwrap();
+        assert!(px_at(&f0, 320, 160, 90)[2] > 200, "f0 blue (+100) must occlude red (-100)");
+        assert!(px_at(&f1, 320, 160, 90)[0] > 200, "f1 red (+100) must cross over in front of blue (-100)");
+
+        // 2. Two-sided 180-deg card flip with backface_culling + anchor_z
+        let front = LayerNode {
+            id: "front".into(),
+            duration: 10,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(110.0),
+                y: AnimatedNumber::constant(40.0),
+                anchor_x: AnimatedNumber::constant(50.0),
+                anchor_y: AnimatedNumber::constant(50.0),
+                anchor_z: AnimatedNumber::constant(0.0),
+                perspective: AnimatedNumber::constant(500.0),
+                rotate_y_deg: AnimatedNumber::Samples { values: vec![0.0, 180.0] },
+                backface_culling: true,
+                ..Default::default()
+            },
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(100.0),
+                height: AnimatedNumber::constant(100.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(ColorRgba::new(20, 230, 50, 255)),
+                }),
+                stroke: None,
+            },
+            ..Default::default()
+        };
+        let back = LayerNode {
+            id: "back".into(),
+            duration: 10,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(110.0),
+                y: AnimatedNumber::constant(40.0),
+                anchor_x: AnimatedNumber::constant(50.0),
+                anchor_y: AnimatedNumber::constant(50.0),
+                anchor_z: AnimatedNumber::constant(0.0),
+                perspective: AnimatedNumber::constant(500.0),
+                rotate_y_deg: AnimatedNumber::Samples { values: vec![180.0, 360.0] },
+                backface_culling: true,
+                ..Default::default()
+            },
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(100.0),
+                height: AnimatedNumber::constant(100.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(ColorRgba::new(235, 25, 220, 255)),
+                }),
+                stroke: None,
+            },
+            ..Default::default()
+        };
+        let flip_scene = empty_scene(320, 180, 10, vec![front, back]);
+        let a_flip = AssetPool::load(&flip_scene, 32).unwrap();
+        let mut s_flip = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, a_flip).unwrap();
+        let ff0 = s_flip.render_to_rgba(&evaluate_frame(&flip_scene, 0), &HashMap::new(), false).unwrap();
+        let ff1 = s_flip.render_to_rgba(&evaluate_frame(&flip_scene, 1), &HashMap::new(), false).unwrap();
+        assert!(px_at(&ff0, 320, 160, 90)[1] > 200 && px_at(&ff0, 320, 160, 90)[0] < 40, "f0 front must be green");
+        assert!(px_at(&ff1, 320, 160, 90)[0] > 200 && px_at(&ff1, 320, 160, 90)[2] > 180, "f1 back must be magenta");
+    }
+
+    #[test]
+    fn p2_3_camera_dof_rack_focus_and_25d_surface_lighting() {
+        // 1. Camera DoF: sharp focus on z=200 plane, out-of-focus blur on z=-200
+        let in_focus = LayerNode {
+            id: "sharp".into(),
+            duration: 5,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(60.0),
+                y: AnimatedNumber::constant(50.0),
+                z: AnimatedNumber::constant(200.0),
+                ..Default::default()
+            },
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(40.0),
+                height: AnimatedNumber::constant(80.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid { color: AnimatedColor::solid(ColorRgba::WHITE) }),
+                stroke: None,
+            },
+            ..Default::default()
+        };
+        let out_focus = LayerNode {
+            id: "blurry".into(),
+            duration: 5,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(220.0),
+                y: AnimatedNumber::constant(50.0),
+                z: AnimatedNumber::constant(-200.0),
+                ..Default::default()
+            },
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(40.0),
+                height: AnimatedNumber::constant(80.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid { color: AnimatedColor::solid(ColorRgba::WHITE) }),
+                stroke: None,
+            },
+            ..Default::default()
+        };
+        let mut dof_scene = empty_scene(320, 180, 5, vec![in_focus, out_focus]);
+        dof_scene.camera = Some(CameraSpec {
+            perspective: AnimatedNumber::constant(0.0), // ortho for clean coordinate checks
+            focus_z: AnimatedNumber::constant(200.0),
+            aperture: AnimatedNumber::constant(0.05),
+            max_dof_blur: 24.0,
+            ..CameraSpec::default()
+        });
+        let a_dof = AssetPool::load(&dof_scene, 32).unwrap();
+        let mut s_dof = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, a_dof).unwrap();
+        let px_dof = s_dof.render_to_rgba(&evaluate_frame(&dof_scene, 0), &HashMap::new(), false).unwrap();
+        // Right outside sharp edge x=103 -> black (0); right outside blurred edge x=264 -> bright blur halo!
+        assert_eq!(px_at(&px_dof, 320, 104, 90)[0], 0, "in-focus z=200 must have crisp edge");
+        assert!(px_at(&px_dof, 320, 264, 90)[0] > 20, "out-of-focus z=-200 must spill blur halo");
+
+        // 2. 2.5D directional light: card facing right light (+X) is brighter than card tilted away (-X)
+        let make_lit = |id: &str, x: f64, ry: f64| LayerNode {
+            id: id.into(),
+            duration: 5,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(x),
+                y: AnimatedNumber::constant(50.0),
+                anchor_x: AnimatedNumber::constant(40.0),
+                anchor_y: AnimatedNumber::constant(40.0),
+                perspective: AnimatedNumber::constant(600.0),
+                rotate_y_deg: AnimatedNumber::constant(ry),
+                ..Default::default()
+            },
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(80.0),
+                height: AnimatedNumber::constant(80.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(ColorRgba::new(160, 160, 160, 255)),
+                }),
+                stroke: None,
+            },
+            ..Default::default()
+        };
+        let mut lit_scene = empty_scene(320, 180, 5, vec![make_lit("lit", 40.0, 45.0), make_lit("dim", 200.0, -45.0)]);
+        lit_scene.light_25d = Some(Light25dSpec {
+            direction: AnimatedPoint3::constant(0.85, 0.0, 0.5),
+            ambient: AnimatedNumber::constant(0.35),
+            diffuse: AnimatedNumber::constant(0.85),
+            specular: AnimatedNumber::constant(0.0),
+            ..Default::default()
+        });
+        let a_lit = AssetPool::load(&lit_scene, 32).unwrap();
+        let mut s_lit = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, a_lit).unwrap();
+        let px_lit = s_lit.render_to_rgba(&evaluate_frame(&lit_scene, 0), &HashMap::new(), false).unwrap();
+        let c_facing = px_at(&px_lit, 320, 80, 90)[0];
+        let c_away = px_at(&px_lit, 320, 240, 90)[0];
+        assert!(
+            c_facing > c_away + 40,
+            "card normal tilted toward light must be much brighter than tilted away: facing={c_facing}, away={c_away}"
+        );
+    }
+
+    #[test]
+    fn p2_4_scene3d_zbuffer_intersection_pbr_and_svg_extrude() {
+        // 1. Intersecting planes crossing at Z=0 -> true Z-buffer per-pixel occlusion!
+        let cross_layer = LayerNode {
+            id: "s3d_cross".into(),
+            duration: 5,
+            kind: LayerKind::Scene3d {
+                width: AnimatedNumber::constant(320.0),
+                height: AnimatedNumber::constant(180.0),
+                camera: Camera3dSpec {
+                    position: AnimatedPoint3::constant(0.0, 0.0, 4.0),
+                    target: AnimatedPoint3::constant(0.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+                ambient_color: AnimatedColor::solid(ColorRgba::WHITE),
+                ambient_intensity: AnimatedNumber::constant(0.8),
+                environment_intensity: AnimatedNumber::constant(0.2),
+                lights: vec![],
+                contact_shadow: None,
+                msaa: 4,
+                nodes: vec![
+                    Node3dSpec {
+                        id: "red_plane".into(),
+                        visible: true,
+                        transform: Transform3dSpec {
+                            rotation_deg: AnimatedPoint3::constant(0.0, 35.0, 0.0),
+                            ..Default::default()
+                        },
+                        kind: Node3dKind::Mesh {
+                            geometry: Geometry3dSpec::Plane {
+                                width: AnimatedNumber::constant(2.6),
+                                height: AnimatedNumber::constant(1.8),
+                            },
+                            material: Material3dSpec {
+                                base_color: AnimatedColor::solid(ColorRgba::new(235, 30, 30, 255)),
+                                double_sided: true,
+                                ..Default::default()
+                            },
+                            front_material: None,
+                        },
+                        children: vec![],
+                    },
+                    Node3dSpec {
+                        id: "blue_plane".into(),
+                        visible: true,
+                        transform: Transform3dSpec {
+                            rotation_deg: AnimatedPoint3::constant(0.0, -35.0, 0.0),
+                            ..Default::default()
+                        },
+                        kind: Node3dKind::Mesh {
+                            geometry: Geometry3dSpec::Plane {
+                                width: AnimatedNumber::constant(2.6),
+                                height: AnimatedNumber::constant(1.8),
+                            },
+                            material: Material3dSpec {
+                                base_color: AnimatedColor::solid(ColorRgba::new(30, 60, 235, 255)),
+                                double_sided: true,
+                                ..Default::default()
+                            },
+                            front_material: None,
+                        },
+                        children: vec![],
+                    },
+                ],
+            },
+            ..Default::default()
+        };
+        let scene_cross = empty_scene(320, 180, 5, vec![cross_layer]);
+        let a_cross = AssetPool::load(&scene_cross, 32).unwrap();
+        let mut s_cross = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, a_cross).unwrap();
+        let px_cross = s_cross.render_to_rgba(&evaluate_frame(&scene_cross, 0), &HashMap::new(), false).unwrap();
+        let left = px_at(&px_cross, 320, 115, 90);
+        let right = px_at(&px_cross, 320, 205, 90);
+        // RH +35 deg Y rotation brings -X side toward +Z (nearer); -35 deg brings +X side toward +Z!
+        assert!(left[0] > left[2].saturating_add(50), "left half must show red plane in front: {left:?}");
+        assert!(right[2] > right[0].saturating_add(50), "right half must show blue plane in front: {right:?}");
+
+        // 2. Metallic PBR sphere studio specular + Extrude SVG square-with-hole
+        let pbr_and_extrude = LayerNode {
+            id: "s3d_pbr".into(),
+            duration: 5,
+            kind: LayerKind::Scene3d {
+                width: AnimatedNumber::constant(320.0),
+                height: AnimatedNumber::constant(180.0),
+                camera: Camera3dSpec {
+                    position: AnimatedPoint3::constant(0.0, 0.0, 4.5),
+                    target: AnimatedPoint3::constant(0.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+                ambient_color: AnimatedColor::solid(ColorRgba::WHITE),
+                ambient_intensity: AnimatedNumber::constant(0.25),
+                environment_intensity: AnimatedNumber::constant(0.8),
+                lights: vec![Light3dSpec::Directional {
+                    direction: AnimatedPoint3::constant(0.5, 0.7, 0.8),
+                    color: AnimatedColor::solid(ColorRgba::WHITE),
+                    intensity: AnimatedNumber::constant(2.0),
+                }],
+                contact_shadow: None,
+                msaa: 4,
+                nodes: vec![
+                    Node3dSpec {
+                        id: "gold_sphere".into(),
+                        visible: true,
+                        transform: Transform3dSpec {
+                            position: AnimatedPoint3::constant(-1.1, 0.0, 0.0),
+                            ..Default::default()
+                        },
+                        kind: Node3dKind::Mesh {
+                            geometry: Geometry3dSpec::Sphere {
+                                radius: AnimatedNumber::constant(0.8),
+                                sectors: 32,
+                                stacks: 20,
+                            },
+                            material: Material3dSpec {
+                                base_color: AnimatedColor::solid(ColorRgba::new(220, 170, 50, 255)),
+                                metallic: AnimatedNumber::constant(0.9),
+                                roughness: AnimatedNumber::constant(0.18),
+                                ..Default::default()
+                            },
+                            front_material: None,
+                        },
+                        children: vec![],
+                    },
+                    Node3dSpec {
+                        id: "hole_ring".into(),
+                        visible: true,
+                        transform: Transform3dSpec {
+                            position: AnimatedPoint3::constant(1.1, 0.0, 0.0),
+                            rotation_deg: AnimatedPoint3::constant(10.0, 20.0, 0.0),
+                            ..Default::default()
+                        },
+                        kind: Node3dKind::Mesh {
+                            geometry: Geometry3dSpec::Extrude {
+                                d: AnimatedString::static_str(
+                                    "M 0 0 L 100 0 L 100 100 L 0 100 Z M 30 30 L 30 70 L 70 70 L 70 30 Z",
+                                ),
+                                depth: AnimatedNumber::constant(0.4),
+                                bevel: AnimatedNumber::constant(0.05),
+                                center: true,
+                                curve_scale: 0.016,
+                            },
+                            material: Material3dSpec {
+                                base_color: AnimatedColor::solid(ColorRgba::new(56, 189, 248, 255)),
+                                metallic: AnimatedNumber::constant(0.2),
+                                roughness: AnimatedNumber::constant(0.35),
+                                ..Default::default()
+                            },
+                            front_material: None,
+                        },
+                        children: vec![],
+                    },
+                ],
+            },
+            ..Default::default()
+        };
+        let scene_pbr = empty_scene(320, 180, 5, vec![pbr_and_extrude]);
+        let a_pbr = AssetPool::load(&scene_pbr, 32).unwrap();
+        let mut s_pbr = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, a_pbr).unwrap();
+        let px_pbr = s_pbr.render_to_rgba(&evaluate_frame(&scene_pbr, 0), &HashMap::new(), false).unwrap();
+
+        // Check specular contrast on left-half sphere
+        let mut sphere_max = 0u8;
+        let mut sphere_sum = 0u64;
+        let mut sphere_cnt = 0u64;
+        for y in 40..140 {
+            for x in 50..150 {
+                let p = px_at(&px_pbr, 320, x, y);
+                let lum = ((p[0] as u16 + p[1] as u16 + p[2] as u16) / 3) as u8;
+                if lum > 10 {
+                    sphere_max = sphere_max.max(lum);
+                    sphere_sum += lum as u64;
+                    sphere_cnt += 1;
+                }
+            }
+        }
+        let sphere_mean = (sphere_sum / sphere_cnt.max(1)) as u8;
+        assert!(
+            sphere_max > sphere_mean.saturating_add(40),
+            "metallic PBR sphere needs clear specular peak: max={sphere_max}, mean={sphere_mean}"
+        );
+
+        // Extruded square-with-hole centered at x=+1.1 (~x=213, y=90): center hole is black (0), rim is lit cyan!
+        let hole_c = px_at(&px_pbr, 320, 213, 90);
+        let rim_c = px_at(&px_pbr, 320, 213, 62);
+        assert!(hole_c[2] < 15, "extruded SVG hole interior must remain cut out: {hole_c:?}");
+        assert!(rim_c[2] > 100, "extruded SVG outer ring must be solid cyan: {rim_c:?}");
+    }
+
+    fn build_minimal_animated_glb() -> Vec<u8> {
+        let mut bin = Vec::<u8>::new();
+        // Positions: 3 vertices forming a quad-ish bright triangle centered at origin (50x50px size in clip)
+        let pos: [[f32; 3]; 3] = [[-0.4, -0.4, 0.0], [0.4, -0.4, 0.0], [0.0, 0.5, 0.0]];
+        for v in &pos {
+            for f in v {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let pos_len = 36;
+        // Indices (u16 padded to 4 bytes -> 8 bytes)
+        let idxs: [u16; 3] = [0, 1, 2];
+        let idx_off = bin.len();
+        for idx in &idxs {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        // Anim inputs: t = [0.0, 0.5]
+        let anim_in_off = bin.len();
+        for t in [0.0f32, 0.5f32] {
+            bin.extend_from_slice(&t.to_le_bytes());
+        }
+        // Anim translations: (-1.3, 0, 0) -> (+1.3, 0, 0)
+        let anim_out_off = bin.len();
+        for f in [-1.3f32, 0.0, 0.0, 1.3, 0.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let json_str = format!(
+            r#"{{
+              "asset": {{"version": "2.0"}},
+              "scene": 0,
+              "scenes": [{{"nodes": [0]}}],
+              "nodes": [{{"mesh": 0, "translation": [-1.3, 0.0, 0.0]}}],
+              "materials": [{{"doubleSided": true, "pbrMetallicRoughness": {{"baseColorFactor": [0.1, 0.9, 0.95, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.6}}, "emissiveFactor": [0.1, 0.7, 0.85]}}],
+              "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1, "material": 0}}]}}],
+              "buffers": [{{"byteLength": {}}}],
+              "bufferViews": [
+                {{"buffer": 0, "byteOffset": 0, "byteLength": {}}},
+                {{"buffer": 0, "byteOffset": {}, "byteLength": 6}},
+                {{"buffer": 0, "byteOffset": {}, "byteLength": 8}},
+                {{"buffer": 0, "byteOffset": {}, "byteLength": 24}}
+              ],
+              "accessors": [
+                {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}},
+                {{"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}},
+                {{"bufferView": 2, "componentType": 5126, "count": 2, "type": "SCALAR"}},
+                {{"bufferView": 3, "componentType": 5126, "count": 2, "type": "VEC3"}}
+              ],
+              "animations": [{{
+                "samplers": [{{"input": 2, "output": 3, "interpolation": "LINEAR"}}],
+                "channels": [{{"sampler": 0, "target": {{"node": 0, "path": "translation"}}}}]
+              }}]
+            }}"#,
+            bin.len(),
+            pos_len,
+            idx_off,
+            anim_in_off,
+            anim_out_off
+        );
+        let mut json_bytes = json_str.into_bytes();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn p2_5_scene3d_glb_animation_and_fail_closed_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let glb_path = dir.path().join("tri.glb");
+        std::fs::write(&glb_path, build_minimal_animated_glb()).unwrap();
+
+        let bad_glb_path = dir.path().join("corrupt.glb");
+        std::fs::write(&bad_glb_path, b"glTF\x02\x00\x00\x00\x14\x00\x00\x00broken!!").unwrap();
+        let mut bad_scene = empty_scene(320, 180, 10, vec![]);
+        bad_scene.models_3d.push(Model3dAsset {
+            id: "bad_m".into(),
+            path: bad_glb_path.to_string_lossy().into(),
+        });
+        let diags = validate_scene_models_3d(&bad_scene);
+        assert!(
+            diags.iter().any(|d| d.code == "INVALID_MODEL3D_ASSET"),
+            "corrupt GLB must fail closed: {diags:?}"
+        );
+
+        let model_layer = LayerNode {
+            id: "glb_layer".into(),
+            duration: 30,
+            kind: LayerKind::Scene3d {
+                width: AnimatedNumber::constant(320.0),
+                height: AnimatedNumber::constant(180.0),
+                camera: Camera3dSpec::default(),
+                ambient_color: AnimatedColor::solid(ColorRgba::WHITE),
+                ambient_intensity: AnimatedNumber::constant(0.5),
+                environment_intensity: AnimatedNumber::constant(0.5),
+                lights: vec![],
+                contact_shadow: None,
+                msaa: 4,
+                nodes: vec![Node3dSpec {
+                    id: "glb_node".into(),
+                    visible: true,
+                    transform: Transform3dSpec::default(),
+                    kind: Node3dKind::Model {
+                        asset_id: "tri".into(),
+                        animation_index: Some(0),
+                        animation_time_sec: None,
+                        playback_rate: 1.0,
+                        loop_animation: false,
+                        material_override: None,
+                    },
+                    children: vec![],
+                }],
+            },
+            ..Default::default()
+        };
+        let mut scene = empty_scene(320, 180, 30, vec![model_layer]);
+        scene.models_3d.push(Model3dAsset {
+            id: "tri".into(),
+            path: glb_path.to_string_lossy().into(),
+        });
+        assert!(validate_scene_models_3d(&scene).is_empty());
+
+        let assets = AssetPool::load(&scene, 32).unwrap();
+        let mut session = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, assets).unwrap();
+        let f0 = session.render_to_rgba(&evaluate_frame(&scene, 0), &HashMap::new(), false).unwrap();
+        let f15 = session.render_to_rgba(&evaluate_frame(&scene, 15), &HashMap::new(), false).unwrap();
+
+        // At t=0s, glb node at x=-1.3 -> left pixel (~103, 90) is bright cyan, right pixel (~217, 90) is black
+        assert!(px_at(&f0, 320, 104, 90)[2] > 160, "f0 GLB must appear on left");
+        assert_eq!(px_at(&f0, 320, 216, 90)[2], 0, "f0 right side must be empty");
+        // At t=0.5s (f15 at 30fps), animation moves node to x=+1.3 -> right pixel (~216, 90) is bright cyan!
+        assert_eq!(px_at(&f15, 320, 104, 90)[2], 0, "f15 left side must now be empty");
+        assert!(px_at(&f15, 320, 216, 90)[2] > 160, "f15 animated GLB must move to right");
     }
 }

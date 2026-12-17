@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from framex import Composition, Easing, FramexSession, anim, probe
+from framex import Composition, Easing, FramexSession, anim, probe, project_3d
 
 
 def build_standard_scene(
@@ -301,6 +301,156 @@ def build_sksl_filter_scene(
                 }
             },
             shader={"sksl": sksl, "sample_radius": 14.0, "uniforms": {"u_amp": 10.0}},
+        )
+    return comp
+
+
+def build_multiplane_25d_scene(
+    width: int,
+    height: int,
+    total_frames: int = 90,
+    *,
+    session: FramexSession | None = None,
+) -> Composition:
+    sx = width / 1920.0
+    sy = height / 1080.0
+    n_end = max(1, total_frames - 1)
+    comp = (
+        Composition("Multiplane25D", width, height, 30, total_frames, background="#070B14", session=session)
+        .preserve_3d(True)
+        .light_25d(
+            direction=(-0.35, -0.45, 0.82),
+            ambient=0.38,
+            diffuse=0.72,
+            specular=0.30,
+            shininess=28.0,
+        )
+        .camera(
+            x=anim.interpolate([0, n_end], [-120.0 * sx, 120.0 * sx]),
+            rotate_y=anim.interpolate([0, n_end], [-8.0, 8.0]),
+            fov=48.0,
+            focus_z=0.0,
+            aperture=0.015,
+            max_dof_blur=14.0,
+        )
+    )
+    z_depths = [-420.0 * sx, -220.0 * sx, -220.0 * sx, 0.0, 140.0 * sx, 140.0 * sx]
+    colors = ["#1E293B", "#0EA5E9", "#8B5CF6", "#38BDF8", "#F43F5E", "#10B981"]
+    with comp.sequence(0, total_frames) as s:
+        for idx in range(6):
+            cx = (260 + idx * 270) * sx
+            cy = (360 if idx % 2 == 0 else 440) * sy
+            s.rect(
+                x=cx,
+                y=cy,
+                z=z_depths[idx],
+                width=260 * sx,
+                height=340 * sy,
+                radius=24 * sx,
+                anchor_x=130 * sx,
+                anchor_y=170 * sy,
+                rotate_y=anim.interpolate([0, n_end], [-25.0, 25.0]) if idx != 3 else anim.interpolate([0, n_end], [0.0, 180.0]),
+                backface_culling=(idx == 3),
+                cache_key=f"m25d-card-{width}-{idx}",
+                fill=colors[idx],
+            )
+        s.text(
+            text="framex 2.5D Multiplane · DoF & Parallax",
+            x=120 * sx,
+            y=90 * sy,
+            z=0.0,
+            font_size=54 * sx,
+            font_weight=700,
+            color="#F8FAFC",
+            receive_light=False,
+        )
+    return comp
+
+
+def build_scene3d_showcase(
+    width: int,
+    height: int,
+    total_frames: int = 90,
+    *,
+    session: FramexSession | None = None,
+) -> Composition:
+    sx = width / 1920.0
+    sy = height / 1080.0
+    n_end = max(1, total_frames - 1)
+    comp = Composition("Scene3dPbr", width, height, 30, total_frames, background="#090F1D", session=session)
+    cam_pos = (anim.interpolate([0, n_end], [-1.4, 1.4]), 0.65, 4.4)
+    cam_target = (0.0, 0.0, 0.0)
+    proj = project_3d(
+        (0.0, 1.05, 0.0),
+        camera={"position": (0.0, 0.65, 4.4), "target": cam_target, "fov": 42.0},
+        viewport={"width": float(width), "height": float(height)},
+    )
+    with comp.sequence(0, total_frames) as s:
+        s.scene_3d(
+            width=width,
+            height=height,
+            msaa=4,
+            camera={"position": cam_pos, "target": cam_target, "fov": 42.0},
+            lights=[
+                {"kind": "directional", "direction": (0.5, 0.8, 0.7), "color": "#FFFFFF", "intensity": 2.1},
+                {"kind": "point", "position": (-2.2, 1.5, 2.5), "color": "#38BDF8", "intensity": 2.4, "range": 10.0},
+            ],
+            contact_shadow={"y": -1.15, "opacity": 0.45, "blur": 1.6, "scale": 6.0},
+            nodes=[
+                {
+                    "id": "device_slab",
+                    "kind": "mesh",
+                    "position": (0.0, 0.0, 0.0),
+                    "rotation": (8.0, anim.interpolate([0, n_end], [-24.0, 24.0]), 0.0),
+                    "geometry": {"shape": "box", "width": 1.7, "height": 1.1, "depth": 0.16, "radius": 0.08},
+                    "material": {"base_color": "#1E293B", "metallic": 0.85, "roughness": 0.22},
+                    "front_material": {
+                        "base_color": "#0EA5E9",
+                        "metallic": 0.15,
+                        "roughness": 0.25,
+                        "emissive": "#38BDF8",
+                        "emissive_intensity": 0.35,
+                    },
+                },
+                {
+                    "id": "pbr_sphere",
+                    "kind": "mesh",
+                    "position": (-1.75, -0.15, 0.25),
+                    "geometry": {"shape": "sphere", "radius": 0.58, "sectors": 32, "stacks": 20},
+                    "material": {"base_color": "#F59E0B", "metallic": 0.92, "roughness": 0.18},
+                },
+                {
+                    "id": "pbr_torus",
+                    "kind": "mesh",
+                    "position": (1.75, -0.1, 0.2),
+                    "rotation": (25.0, anim.interpolate([0, n_end], [0.0, 120.0]), 0.0),
+                    "geometry": {"shape": "torus", "radius": 0.52, "tube_radius": 0.16, "radial_segments": 28, "tubular_segments": 16},
+                    "material": {"base_color": "#EC4899", "metallic": 0.75, "roughness": 0.25},
+                },
+                {
+                    "id": "svg_extrude",
+                    "kind": "mesh",
+                    "position": (0.0, 0.98, 0.1),
+                    "rotation": (10.0, anim.interpolate([0, n_end], [-18.0, 18.0]), 0.0),
+                    "geometry": {
+                        "shape": "extrude",
+                        "d": "M 0 0 L 80 0 L 80 80 L 0 80 Z M 24 24 L 24 56 L 56 56 L 56 24 Z",
+                        "depth": 0.24,
+                        "bevel": 0.03,
+                        "center": True,
+                        "curve_scale": 0.008,
+                    },
+                    "material": {"base_color": "#22C55E", "metallic": 0.4, "roughness": 0.3},
+                },
+            ],
+        )
+        s.text(
+            text="Native True 3D PBR",
+            x=max(20.0, proj["x"] - 140.0 * sx),
+            y=max(20.0, proj["y"] - 90.0 * sy),
+            font_size=36 * sx,
+            font_weight=700,
+            color="#F8FAFC",
         )
     return comp
 
@@ -601,6 +751,69 @@ def main() -> None:
                     ),
                 )
             )
+
+            # 12. Phase A 2.5D Multiplane & Phase B True 3D Scene3d PBR
+            m25d = build_multiplane_25d_scene(1920, 1080, 90, session=session)
+            results.append(
+                run_case(
+                    "1080p_25d_multi_cpu",
+                    lambda: _summarize_render(
+                        m25d.render(
+                            [{"path": tmp / "m25d_cpu.mp4", "codec": "h264", "encoder": "software", "preset": "fast"}],
+                            backend="cpu",
+                        )
+                    ),
+                )
+            )
+            if has_gpu or has_hw_enc:
+                results.append(
+                    run_case(
+                        "1080p_25d_multi_gpu",
+                        lambda: _summarize_render(
+                            m25d.render(
+                                [{"path": tmp / "m25d_gpu.mp4", "codec": "h264", "encoder": "auto"}],
+                                backend="auto",
+                            )
+                        ),
+                    )
+                )
+
+            s3d_1080 = build_scene3d_showcase(1920, 1080, 90, session=session)
+            results.append(
+                run_case(
+                    "1080p_scene3d_pbr_cpu",
+                    lambda: _summarize_render(
+                        s3d_1080.render(
+                            [{"path": tmp / "s3d_1080_cpu.mp4", "codec": "h264", "encoder": "software", "preset": "fast"}],
+                            backend="cpu",
+                        )
+                    ),
+                )
+            )
+            if has_gpu or has_hw_enc:
+                results.append(
+                    run_case(
+                        "1080p_scene3d_pbr_gpu",
+                        lambda: _summarize_render(
+                            s3d_1080.render(
+                                [{"path": tmp / "s3d_1080_gpu.mp4", "codec": "h264", "encoder": "auto"}],
+                                backend="auto",
+                            )
+                        ),
+                    )
+                )
+                s3d_4k = build_scene3d_showcase(3840, 2160, 30, session=session)
+                results.append(
+                    run_case(
+                        "4k_scene3d_pbr_gpu",
+                        lambda: _summarize_render(
+                            s3d_4k.render(
+                                [{"path": tmp / "s3d_4k_gpu.mp4", "codec": "h264", "encoder": "auto"}],
+                                backend="auto",
+                            )
+                        ),
+                    )
+                )
 
     if len(sys.argv) > 1:
         Path(sys.argv[1]).write_text(json.dumps({"host": host, "results": results}, indent=2))

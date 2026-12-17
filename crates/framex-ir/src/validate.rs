@@ -68,6 +68,14 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
     if let Some(cam) = &scene.camera {
         validate_camera(cam, "scene.camera", &mut diags);
     }
+    if let Some(light) = &scene.light_25d {
+        validate_anim_point3(&light.direction, "scene.light_25d.direction", &mut diags);
+        validate_anim_num(&light.ambient, "scene.light_25d.ambient", &mut diags);
+        validate_anim_num(&light.diffuse, "scene.light_25d.diffuse", &mut diags);
+        validate_anim_num(&light.specular, "scene.light_25d.specular", &mut diags);
+        validate_anim_num(&light.shininess, "scene.light_25d.shininess", &mut diags);
+        validate_anim_color(&light.color, "scene.light_25d.color", &mut diags);
+    }
     if let Some(mb) = &scene.motion_blur {
         validate_motion_blur(mb, "scene.motion_blur", &mut diags);
     }
@@ -200,6 +208,27 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
         }
     }
 
+    let mut model3d_ids = HashSet::new();
+    for (i, model) in scene.models_3d.iter().enumerate() {
+        let p = format!("scene.models_3d[{i}]");
+        if model.id.trim().is_empty() {
+            diags.push(Diagnostic::new(&p, "EMPTY_ASSET_ID", "model3d asset id cannot be empty"));
+        } else if !model3d_ids.insert(model.id.as_str()) {
+            diags.push(Diagnostic::new(
+                &p,
+                "DUPLICATE_ASSET_ID",
+                format!("duplicate model3d asset id '{}'", model.id),
+            ));
+        }
+        if check_files && !Path::new(&model.path).exists() {
+            diags.push(Diagnostic::new(
+                &p,
+                "MISSING_ASSET_FILE",
+                format!("model3d file does not exist: {}", model.path),
+            ));
+        }
+    }
+
     for (i, font) in scene.fonts.iter().enumerate() {
         let p = format!("scene.fonts[{i}]");
         if font.family.trim().is_empty() {
@@ -282,6 +311,7 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
             &image_seq_ids,
             &video_ids,
             &lottie_ids,
+            &model3d_ids,
             &mut diags,
         );
     }
@@ -543,6 +573,12 @@ fn validate_stroke(stroke: &Option<StrokeSpec>, path: &str, diags: &mut Vec<Diag
     }
 }
 
+fn validate_anim_point3(pt: &AnimatedPoint3, path: &str, diags: &mut Vec<Diagnostic>) {
+    validate_anim_num(&pt.x, &format!("{path}.x"), diags);
+    validate_anim_num(&pt.y, &format!("{path}.y"), diags);
+    validate_anim_num(&pt.z, &format!("{path}.z"), diags);
+}
+
 fn validate_camera(cam: &CameraSpec, path: &str, diags: &mut Vec<Diagnostic>) {
     validate_anim_num(&cam.x, &format!("{path}.x"), diags);
     validate_anim_num(&cam.y, &format!("{path}.y"), diags);
@@ -576,6 +612,39 @@ fn validate_camera(cam: &CameraSpec, path: &str, diags: &mut Vec<Diagnostic>) {
     if let Some(py) = &cam.pivot_y {
         validate_anim_num(py, &format!("{path}.pivot_y"), diags);
     }
+    if let Some(la) = &cam.look_at {
+        validate_anim_point3(la, &format!("{path}.look_at"), diags);
+    }
+    if let Some(fov) = &cam.fov_deg {
+        validate_anim_num(fov, &format!("{path}.fov_deg"), diags);
+        if let AnimatedNumber::Constant { value } = *fov {
+            if !value.is_finite() || value <= 1.0 || value >= 179.0 {
+                diags.push(Diagnostic::new(
+                    format!("{path}.fov_deg"),
+                    "INVALID_CAMERA_FOV",
+                    "camera fov_deg must be in (1.0, 179.0)",
+                ));
+            }
+        }
+    }
+    validate_anim_num(&cam.focus_z, &format!("{path}.focus_z"), diags);
+    validate_anim_num(&cam.aperture, &format!("{path}.aperture"), diags);
+    if let AnimatedNumber::Constant { value } = cam.aperture {
+        if value < 0.0 {
+            diags.push(Diagnostic::new(
+                format!("{path}.aperture"),
+                "INVALID_CAMERA_DOF",
+                "camera aperture must be >= 0",
+            ));
+        }
+    }
+    if !cam.max_dof_blur.is_finite() || cam.max_dof_blur < 0.0 {
+        diags.push(Diagnostic::new(
+            format!("{path}.max_dof_blur"),
+            "INVALID_CAMERA_DOF",
+            "camera max_dof_blur must be finite and >= 0",
+        ));
+    }
 }
 
 fn validate_motion_blur(mb: &MotionBlurSpec, path: &str, diags: &mut Vec<Diagnostic>) {
@@ -602,6 +671,196 @@ fn validate_motion_blur(mb: &MotionBlurSpec, path: &str, diags: &mut Vec<Diagnos
     }
 }
 
+fn validate_material_3d(
+    mat: &Material3dSpec,
+    path: &str,
+    image_ids: &HashSet<&str>,
+    video_ids: &HashSet<&str>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    validate_anim_color(&mat.base_color, &format!("{path}.base_color"), diags);
+    validate_anim_num(&mat.metallic, &format!("{path}.metallic"), diags);
+    validate_anim_num(&mat.roughness, &format!("{path}.roughness"), diags);
+    validate_anim_color(&mat.emissive, &format!("{path}.emissive"), diags);
+    validate_anim_num(&mat.emissive_intensity, &format!("{path}.emissive_intensity"), diags);
+    validate_anim_num(&mat.opacity, &format!("{path}.opacity"), diags);
+    if !mat.video_trim_start_sec.is_finite() || mat.video_trim_start_sec < 0.0 {
+        diags.push(Diagnostic::new(
+            format!("{path}.video_trim_start_sec"),
+            "INVALID_TRIM",
+            "material video_trim_start_sec must be finite and >= 0",
+        ));
+    }
+    if !mat.video_playback_rate.is_finite() || mat.video_playback_rate <= 0.0 {
+        diags.push(Diagnostic::new(
+            format!("{path}.video_playback_rate"),
+            "INVALID_PLAYBACK_RATE",
+            "material video_playback_rate must be finite and > 0",
+        ));
+    }
+    if let Some(aid) = &mat.texture_asset_id {
+        if !image_ids.contains(aid.as_str()) && !video_ids.contains(aid.as_str()) {
+            diags.push(Diagnostic::new(
+                format!("{path}.texture_asset_id"),
+                "UNKNOWN_TEXTURE_ASSET",
+                format!("3D material texture asset '{aid}' is not declared in scene.images or scene.videos"),
+            ));
+        }
+    }
+}
+
+fn validate_node_3d(
+    node: &Node3dSpec,
+    path: &str,
+    image_ids: &HashSet<&str>,
+    video_ids: &HashSet<&str>,
+    model3d_ids: &HashSet<&str>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if node.id.trim().is_empty() {
+        diags.push(Diagnostic::new(path, "EMPTY_NODE3D_ID", "3D node id cannot be empty"));
+    }
+    validate_anim_point3(&node.transform.position, &format!("{path}.transform.position"), diags);
+    validate_anim_point3(&node.transform.rotation_deg, &format!("{path}.transform.rotation_deg"), diags);
+    validate_anim_point3(&node.transform.scale, &format!("{path}.transform.scale"), diags);
+    validate_anim_point3(&node.transform.pivot, &format!("{path}.transform.pivot"), diags);
+
+    match &node.kind {
+        Node3dKind::Group => {}
+        Node3dKind::Mesh {
+            geometry,
+            material,
+            front_material,
+        } => {
+            match geometry {
+                Geometry3dSpec::Box {
+                    width,
+                    height,
+                    depth,
+                    radius,
+                } => {
+                    validate_anim_num(width, &format!("{path}.geometry.width"), diags);
+                    validate_anim_num(height, &format!("{path}.geometry.height"), diags);
+                    validate_anim_num(depth, &format!("{path}.geometry.depth"), diags);
+                    validate_anim_num(radius, &format!("{path}.geometry.radius"), diags);
+                }
+                Geometry3dSpec::Sphere {
+                    radius,
+                    sectors,
+                    stacks,
+                } => {
+                    validate_anim_num(radius, &format!("{path}.geometry.radius"), diags);
+                    if *sectors < 3 || *stacks < 2 {
+                        diags.push(Diagnostic::new(
+                            format!("{path}.geometry"),
+                            "INVALID_GEOMETRY3D",
+                            "sphere requires sectors >= 3 and stacks >= 2",
+                        ));
+                    }
+                }
+                Geometry3dSpec::Cylinder {
+                    radius_top,
+                    radius_bottom,
+                    height,
+                    sectors,
+                } => {
+                    validate_anim_num(radius_top, &format!("{path}.geometry.radius_top"), diags);
+                    validate_anim_num(radius_bottom, &format!("{path}.geometry.radius_bottom"), diags);
+                    validate_anim_num(height, &format!("{path}.geometry.height"), diags);
+                    if *sectors < 3 {
+                        diags.push(Diagnostic::new(
+                            format!("{path}.geometry"),
+                            "INVALID_GEOMETRY3D",
+                            "cylinder requires sectors >= 3",
+                        ));
+                    }
+                }
+                Geometry3dSpec::Torus {
+                    radius,
+                    tube_radius,
+                    radial_segments,
+                    tubular_segments,
+                } => {
+                    validate_anim_num(radius, &format!("{path}.geometry.radius"), diags);
+                    validate_anim_num(tube_radius, &format!("{path}.geometry.tube_radius"), diags);
+                    if *radial_segments < 3 || *tubular_segments < 3 {
+                        diags.push(Diagnostic::new(
+                            format!("{path}.geometry"),
+                            "INVALID_GEOMETRY3D",
+                            "torus requires radial_segments >= 3 and tubular_segments >= 3",
+                        ));
+                    }
+                }
+                Geometry3dSpec::Plane { width, height } => {
+                    validate_anim_num(width, &format!("{path}.geometry.width"), diags);
+                    validate_anim_num(height, &format!("{path}.geometry.height"), diags);
+                }
+                Geometry3dSpec::Extrude {
+                    d,
+                    depth,
+                    bevel,
+                    curve_scale,
+                    ..
+                } => {
+                    validate_anim_str(d, &format!("{path}.geometry.d"), true, diags);
+                    validate_anim_num(depth, &format!("{path}.geometry.depth"), diags);
+                    validate_anim_num(bevel, &format!("{path}.geometry.bevel"), diags);
+                    if !curve_scale.is_finite() || *curve_scale <= 0.0 {
+                        diags.push(Diagnostic::new(
+                            format!("{path}.geometry.curve_scale"),
+                            "INVALID_GEOMETRY3D",
+                            "extrude curve_scale must be finite and > 0",
+                        ));
+                    }
+                }
+            }
+            validate_material_3d(material, &format!("{path}.material"), image_ids, video_ids, diags);
+            if let Some(fm) = front_material {
+                validate_material_3d(fm, &format!("{path}.front_material"), image_ids, video_ids, diags);
+            }
+        }
+        Node3dKind::Model {
+            asset_id,
+            animation_time_sec,
+            playback_rate,
+            material_override,
+            ..
+        } => {
+            if !model3d_ids.contains(asset_id.as_str()) {
+                diags.push(Diagnostic::new(
+                    format!("{path}.asset_id"),
+                    "UNKNOWN_MODEL3D_ASSET",
+                    format!("model3d asset '{asset_id}' is not declared in scene.models_3d"),
+                ));
+            }
+            if !playback_rate.is_finite() || *playback_rate <= 0.0 {
+                diags.push(Diagnostic::new(
+                    format!("{path}.playback_rate"),
+                    "INVALID_PLAYBACK_RATE",
+                    "model playback_rate must be finite and > 0",
+                ));
+            }
+            if let Some(at) = animation_time_sec {
+                validate_anim_num(at, &format!("{path}.animation_time_sec"), diags);
+            }
+            if let Some(mo) = material_override {
+                validate_material_3d(mo, &format!("{path}.material_override"), image_ids, video_ids, diags);
+            }
+        }
+    }
+
+    for (i, ch) in node.children.iter().enumerate() {
+        validate_node_3d(
+            ch,
+            &format!("{path}.children[{i}]"),
+            image_ids,
+            video_ids,
+            model3d_ids,
+            diags,
+        );
+    }
+}
+
 fn validate_layer(
     layer: &LayerNode,
     path: &str,
@@ -609,6 +868,7 @@ fn validate_layer(
     image_seq_ids: &HashSet<&str>,
     video_ids: &HashSet<&str>,
     lottie_ids: &HashSet<&str>,
+    model3d_ids: &HashSet<&str>,
     diags: &mut Vec<Diagnostic>,
 ) {
     if layer.id.trim().is_empty() {
@@ -655,6 +915,7 @@ fn validate_layer(
     }
     validate_anim_num(&layer.transform.anchor_x, &format!("{path}.transform.anchor_x"), diags);
     validate_anim_num(&layer.transform.anchor_y, &format!("{path}.transform.anchor_y"), diags);
+    validate_anim_num(&layer.transform.anchor_z, &format!("{path}.transform.anchor_z"), diags);
     validate_anim_num(&layer.transform.opacity, &format!("{path}.transform.opacity"), diags);
     if let Some(cp) = &layer.transform.corner_pin {
         if let Some(src) = &cp.src {
@@ -756,6 +1017,7 @@ fn validate_layer(
             image_seq_ids,
             video_ids,
             lottie_ids,
+            model3d_ids,
             diags,
         );
     }
@@ -764,7 +1026,7 @@ fn validate_layer(
     }
 
     match &layer.kind {
-        LayerKind::Group { children } => {
+        LayerKind::Group { children, .. } => {
             for (i, ch) in children.iter().enumerate() {
                 validate_layer(
                     ch,
@@ -773,6 +1035,7 @@ fn validate_layer(
                     image_seq_ids,
                     video_ids,
                     lottie_ids,
+                    model3d_ids,
                     diags,
                 );
             }
@@ -1096,6 +1359,107 @@ fn validate_layer(
             validate_anim_num(radius, &format!("{path}.radius"), diags);
             if let Some(f) = frame {
                 validate_anim_num(f, &format!("{path}.frame"), diags);
+            }
+        }
+        LayerKind::Scene3d {
+            width,
+            height,
+            camera,
+            ambient_color,
+            ambient_intensity,
+            environment_intensity,
+            lights,
+            contact_shadow,
+            msaa,
+            nodes,
+        } => {
+            validate_anim_num(width, &format!("{path}.width"), diags);
+            validate_anim_num(height, &format!("{path}.height"), diags);
+            validate_anim_point3(&camera.position, &format!("{path}.camera.position"), diags);
+            validate_anim_point3(&camera.target, &format!("{path}.camera.target"), diags);
+            validate_anim_num(&camera.fov_deg, &format!("{path}.camera.fov_deg"), diags);
+            if let AnimatedNumber::Constant { value } = camera.fov_deg {
+                if !value.is_finite() || value <= 1.0 || value >= 179.0 {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.camera.fov_deg"),
+                        "INVALID_CAMERA_FOV",
+                        "3D camera fov_deg must be in (1.0, 179.0)",
+                    ));
+                }
+            }
+            if !camera.near.is_finite() || camera.near <= 0.0 || !camera.far.is_finite() || camera.far <= camera.near {
+                diags.push(Diagnostic::new(
+                    format!("{path}.camera"),
+                    "INVALID_CAMERA_FRUSTUM",
+                    "3D camera requires 0 < near < far",
+                ));
+            }
+            let up_len_sq = camera.up.x * camera.up.x + camera.up.y * camera.up.y + camera.up.z * camera.up.z;
+            if !up_len_sq.is_finite() || up_len_sq <= 1e-6 {
+                diags.push(Diagnostic::new(
+                    format!("{path}.camera.up"),
+                    "INVALID_CAMERA_UP",
+                    "3D camera up vector must be non-zero",
+                ));
+            }
+            validate_anim_color(ambient_color, &format!("{path}.ambient_color"), diags);
+            validate_anim_num(ambient_intensity, &format!("{path}.ambient_intensity"), diags);
+            validate_anim_num(environment_intensity, &format!("{path}.environment_intensity"), diags);
+            if *msaa != 1 && *msaa != 4 {
+                diags.push(Diagnostic::new(
+                    format!("{path}.msaa"),
+                    "INVALID_MSAA",
+                    format!("Scene3d msaa must be 1 or 4, got {msaa}"),
+                ));
+            }
+            for (i, l3) in lights.iter().enumerate() {
+                let lp = format!("{path}.lights[{i}]");
+                match l3 {
+                    Light3dSpec::Directional {
+                        direction,
+                        color,
+                        intensity,
+                    } => {
+                        validate_anim_point3(direction, &format!("{lp}.direction"), diags);
+                        validate_anim_color(color, &format!("{lp}.color"), diags);
+                        validate_anim_num(intensity, &format!("{lp}.intensity"), diags);
+                    }
+                    Light3dSpec::Point {
+                        position,
+                        color,
+                        intensity,
+                        range,
+                    } => {
+                        validate_anim_point3(position, &format!("{lp}.position"), diags);
+                        validate_anim_color(color, &format!("{lp}.color"), diags);
+                        validate_anim_num(intensity, &format!("{lp}.intensity"), diags);
+                        validate_anim_num(range, &format!("{lp}.range"), diags);
+                    }
+                }
+            }
+            if let Some(cs) = contact_shadow {
+                if !cs.y.is_finite()
+                    || !cs.opacity.is_finite()
+                    || !cs.scale.is_finite()
+                    || !cs.blur.is_finite()
+                    || !cs.max_height.is_finite()
+                {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.contact_shadow"),
+                        "NON_FINITE_NUMBER",
+                        "contact_shadow values must be finite",
+                    ));
+                }
+            }
+            for (i, n) in nodes.iter().enumerate() {
+                validate_node_3d(
+                    n,
+                    &format!("{path}.nodes[{i}]"),
+                    image_ids,
+                    video_ids,
+                    model3d_ids,
+                    diags,
+                );
             }
         }
     }

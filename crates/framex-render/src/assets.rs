@@ -14,6 +14,7 @@ use skia_safe::{AlphaType, ColorType, Data, FontMgr, Image, ImageInfo, RuntimeEf
 use thiserror::Error;
 
 use crate::lottie::validate_lottie_bytes;
+use crate::scene3d::{load_model_3d_file, LoadedModel3d};
 
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -27,6 +28,12 @@ pub enum RenderError {
     ImageDecode { id: String, path: String },
     #[error("failed to load Lottie asset '{id}' ({path}): {detail}")]
     LottieLoad {
+        id: String,
+        path: String,
+        detail: String,
+    },
+    #[error("failed to load 3D model asset '{id}' ({path}): {detail}")]
+    Model3dLoad {
         id: String,
         path: String,
         detail: String,
@@ -289,6 +296,7 @@ pub struct AssetPool {
     pub images: HashMap<String, StoredImageAsset>,
     pub image_sequences: HashMap<String, ImageSequenceAsset>,
     pub lotties: HashMap<String, Arc<Vec<u8>>>,
+    pub models_3d: HashMap<String, Arc<LoadedModel3d>>,
     pub fonts: Vec<(String, Arc<Vec<u8>>)>,
     pub layer_cache: SharedLayerCache,
     pub sequence_cache: SharedImageSequenceCache,
@@ -339,6 +347,12 @@ impl AssetPool {
             lotties.insert(lot.id.clone(), Arc::new(bytes));
         }
 
+        let mut models_3d = HashMap::with_capacity(scene.models_3d.len());
+        for m3 in &scene.models_3d {
+            let loaded = load_model_3d_file(&m3.path, &m3.id)?;
+            models_3d.insert(m3.id.clone(), Arc::new(loaded));
+        }
+
         let mut fonts = Vec::with_capacity(scene.fonts.len());
         let fm = FontMgr::new();
         for font in &scene.fonts {
@@ -361,6 +375,7 @@ impl AssetPool {
             images,
             image_sequences,
             lotties,
+            models_3d,
             fonts,
             layer_cache: SharedLayerCache::new(budget_bytes),
             sequence_cache: SharedImageSequenceCache::new(budget_bytes),
@@ -486,7 +501,7 @@ pub fn validate_scene_sksl(scene: &SceneDocument) -> Vec<Diagnostic> {
             walk_layer(&m.layer, &format!("{path}.matte.layer"), compiled, diags);
         }
         match &layer.kind {
-            LayerKind::Group { children } => {
+            LayerKind::Group { children, .. } => {
                 for (i, ch) in children.iter().enumerate() {
                     walk_layer(ch, &format!("{path}.children[{i}]"), compiled, diags);
                 }

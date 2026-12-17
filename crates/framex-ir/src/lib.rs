@@ -86,12 +86,15 @@ mod tests {
             total_frames: 30,
             background: None,
             camera: None,
+            preserve_3d: false,
+            light_25d: None,
             motion_blur: None,
             fonts: vec![],
             images: vec![],
             image_sequences: vec![],
             videos: vec![],
             lotties: vec![],
+            models_3d: vec![],
             audio_tracks: vec![],
             frame_keys: Some(vec![None; 10]), // mismatch
             layers: vec![
@@ -107,6 +110,7 @@ mod tests {
                     clip: None,
                     matte: None,
                     motion_blur: None,
+                    receive_light: true,
                     kind: LayerKind::Image {
                         asset_id: "missing_img".into(),
                         width: AnimatedNumber::constant(100.0),
@@ -129,6 +133,7 @@ mod tests {
                     clip: None,
                     matte: None,
                     motion_blur: None,
+                    receive_light: true,
                     kind: LayerKind::Video {
                         asset_id: "missing_vid".into(),
                         width: AnimatedNumber::constant(100.0),
@@ -254,6 +259,8 @@ mod tests {
                 perspective: AnimatedNumber::constant(-10.0),
                 ..CameraSpec::default()
             }),
+            preserve_3d: false,
+            light_25d: None,
             motion_blur: Some(MotionBlurSpec {
                 samples: 1,
                 shutter_angle: 400.0,
@@ -264,6 +271,7 @@ mod tests {
             image_sequences: vec![],
             videos: vec![],
             lotties: vec![],
+            models_3d: vec![],
             audio_tracks: vec![AudioTrack {
                 path: "/nonexistent.wav".into(),
                 start_frame: 0,
@@ -293,6 +301,7 @@ mod tests {
                     clip: None,
                     matte: None,
                     motion_blur: None,
+                    receive_light: true,
                     kind: LayerKind::MeshWarp {
                         asset_id: None,
                         src_rect: None,
@@ -318,6 +327,7 @@ mod tests {
                     clip: None,
                     matte: None,
                     motion_blur: None,
+                    receive_light: true,
                     kind: LayerKind::Lottie {
                         asset_id: "missing_lot".into(),
                         width: AnimatedNumber::constant(100.0),

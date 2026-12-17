@@ -65,6 +65,23 @@ export interface AnimatedPoint2 {
   y: AnimatedNumber;
 }
 
+export interface Point3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface AnimatedPoint3 {
+  x: AnimatedNumber;
+  y: AnimatedNumber;
+  z: AnimatedNumber;
+}
+
+export interface Model3dAsset {
+  id: string;
+  path: string;
+}
+
 export interface CornerPinSpec {
   src?: [Point2, Point2, Point2, Point2] | null;
   dst: [AnimatedPoint2, AnimatedPoint2, AnimatedPoint2, AnimatedPoint2];
@@ -84,7 +101,9 @@ export interface TransformSpec {
   perspective?: AnimatedNumber;
   anchor_x: AnimatedNumber;
   anchor_y: AnimatedNumber;
+  anchor_z?: AnimatedNumber;
   opacity: AnimatedNumber;
+  backface_culling?: boolean;
   corner_pin?: CornerPinSpec | null;
 }
 
@@ -293,6 +312,141 @@ export interface CameraSpec {
   perspective?: AnimatedNumber;
   pivot_x?: AnimatedNumber | null;
   pivot_y?: AnimatedNumber | null;
+  look_at?: AnimatedPoint3 | null;
+  fov_deg?: AnimatedNumber | null;
+  focus_z?: AnimatedNumber;
+  aperture?: AnimatedNumber;
+  max_dof_blur?: number;
+}
+
+export interface Light25dSpec {
+  direction?: AnimatedPoint3;
+  ambient?: AnimatedNumber;
+  diffuse?: AnimatedNumber;
+  specular?: AnimatedNumber;
+  shininess?: AnimatedNumber;
+  color?: AnimatedColor;
+}
+
+export interface Camera3dSpec {
+  position?: AnimatedPoint3;
+  target?: AnimatedPoint3;
+  up?: Point3;
+  fov_deg?: AnimatedNumber;
+  near?: number;
+  far?: number;
+}
+
+export type Light3dSpec =
+  | {
+      kind: 'directional';
+      direction: AnimatedPoint3;
+      color?: AnimatedColor;
+      intensity?: AnimatedNumber;
+    }
+  | {
+      kind: 'point';
+      position: AnimatedPoint3;
+      color?: AnimatedColor;
+      intensity?: AnimatedNumber;
+      range?: AnimatedNumber;
+    };
+
+export interface ContactShadowSpec {
+  y?: number;
+  opacity?: number;
+  scale?: number;
+  blur?: number;
+  max_height?: number;
+  color?: ColorRgba;
+}
+
+export interface Transform3dSpec {
+  position?: AnimatedPoint3;
+  rotation_deg?: AnimatedPoint3;
+  scale?: AnimatedPoint3;
+  pivot?: AnimatedPoint3;
+}
+
+export interface Material3dSpec {
+  base_color?: AnimatedColor;
+  metallic?: AnimatedNumber;
+  roughness?: AnimatedNumber;
+  emissive?: AnimatedColor;
+  emissive_intensity?: AnimatedNumber;
+  opacity?: AnimatedNumber;
+  double_sided?: boolean;
+  texture_asset_id?: string | null;
+  video_trim_start_sec?: number;
+  video_playback_rate?: number;
+  video_overflow?: VideoOverflow;
+  uv_scale?: [number, number];
+}
+
+export type Geometry3dSpec =
+  | {
+      shape: 'box';
+      width: AnimatedNumber;
+      height: AnimatedNumber;
+      depth: AnimatedNumber;
+      radius?: AnimatedNumber;
+    }
+  | { shape: 'sphere'; radius: AnimatedNumber; sectors?: number; stacks?: number }
+  | {
+      shape: 'cylinder';
+      radius_top: AnimatedNumber;
+      radius_bottom: AnimatedNumber;
+      height: AnimatedNumber;
+      sectors?: number;
+    }
+  | {
+      shape: 'torus';
+      radius: AnimatedNumber;
+      tube_radius: AnimatedNumber;
+      radial_segments?: number;
+      tubular_segments?: number;
+    }
+  | { shape: 'plane'; width: AnimatedNumber; height: AnimatedNumber }
+  | {
+      shape: 'extrude';
+      d: AnimatedString;
+      depth: AnimatedNumber;
+      bevel?: AnimatedNumber;
+      center?: boolean;
+      curve_scale?: number;
+    };
+
+export type Node3dKind =
+  | { kind: 'group' }
+  | {
+      kind: 'mesh';
+      geometry: Geometry3dSpec;
+      material?: Material3dSpec;
+      front_material?: Material3dSpec | null;
+    }
+  | {
+      kind: 'model';
+      asset_id: string;
+      animation_index?: number | null;
+      animation_time_sec?: AnimatedNumber | null;
+      playback_rate?: number;
+      loop_animation?: boolean;
+      material_override?: Material3dSpec | null;
+    };
+
+export interface Node3dSpec {
+  id: string;
+  visible?: boolean;
+  transform?: Transform3dSpec;
+  kind: Node3dKind;
+  children?: Node3dSpec[];
+}
+
+export interface ProjectedPoint2d {
+  x: number;
+  y: number;
+  depth: number;
+  visible: boolean;
 }
 
 export interface MotionBlurSpec {
@@ -330,7 +484,7 @@ export type MeshWarpMode =
     };
 
 export type LayerKind =
-  | { type: 'group'; children: LayerNode[] }
+  | { type: 'group'; children: LayerNode[]; preserve_3d?: boolean }
   | {
       type: 'rect';
       width: AnimatedNumber;
@@ -429,6 +583,19 @@ export type LayerKind =
       playback_rate?: number;
       frame?: AnimatedNumber | null;
       overflow?: VideoOverflow;
+    }
+  | {
+      type: 'scene3d';
+      width: AnimatedNumber;
+      height: AnimatedNumber;
+      camera?: Camera3dSpec;
+      ambient_color?: AnimatedColor;
+      ambient_intensity?: AnimatedNumber;
+      environment_intensity?: AnimatedNumber;
+      lights?: Light3dSpec[];
+      contact_shadow?: ContactShadowSpec | null;
+      msaa?: number;
+      nodes?: Node3dSpec[];
     };
 
 export interface LayerNode {
@@ -443,6 +610,7 @@ export interface LayerNode {
   clip?: ClipSpec | null;
   matte?: MatteSpec | null;
   motion_blur?: MotionBlurSpec | null;
+  receive_light?: boolean;
   kind: LayerKind;
 }
 
@@ -470,12 +638,15 @@ export interface SceneDocument {
   total_frames: number;
   background: ColorRgba | null;
   camera?: CameraSpec | null;
+  preserve_3d?: boolean;
+  light_25d?: Light25dSpec | null;
   motion_blur?: MotionBlurSpec | null;
   fonts: Array<{ family: string; path: string }>;
   images: Array<{ id: string; path: string }>;
   image_sequences: ImageSequenceAsset[];
   videos: Array<{ id: string; path: string }>;
   lotties: LottieAsset[];
+  models_3d?: Model3dAsset[];
   audio_tracks: AudioTrack[];
   frame_keys: Array<string | null> | null;
   layers: LayerNode[];

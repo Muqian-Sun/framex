@@ -231,6 +231,61 @@ pub struct LottieAsset {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Model3dAsset {
+    pub id: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Point3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Point3 {
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0, z: 0.0 };
+    pub const ONE: Self = Self { x: 1.0, y: 1.0, z: 1.0 };
+    pub const UP: Self = Self { x: 0.0, y: 1.0, z: 0.0 };
+
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+}
+
+impl Default for Point3 {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnimatedPoint3 {
+    #[serde(default = "anim_zero")]
+    pub x: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub y: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub z: AnimatedNumber,
+}
+
+impl AnimatedPoint3 {
+    pub fn constant(x: f64, y: f64, z: f64) -> Self {
+        Self {
+            x: AnimatedNumber::constant(x),
+            y: AnimatedNumber::constant(y),
+            z: AnimatedNumber::constant(z),
+        }
+    }
+}
+
+impl Default for AnimatedPoint3 {
+    fn default() -> Self {
+        Self::constant(0.0, 0.0, 0.0)
+    }
+}
+
 fn default_filter_q() -> f64 {
     std::f64::consts::FRAC_1_SQRT_2
 }
@@ -272,6 +327,10 @@ fn anim_default_perspective() -> AnimatedNumber {
     AnimatedNumber::constant(1000.0)
 }
 
+fn default_max_dof_blur() -> f32 {
+    32.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraSpec {
     /// World X coordinate centered in viewport (0.0 = default scene center).
@@ -304,6 +363,21 @@ pub struct CameraSpec {
     /// Optional viewport pivot Y in logical px (defaults to `scene.height / 2.0`).
     #[serde(default)]
     pub pivot_y: Option<AnimatedNumber>,
+    /// Optional 3D target point the camera aims toward (scene pixel space, `+Z` toward viewer).
+    #[serde(default)]
+    pub look_at: Option<AnimatedPoint3>,
+    /// Optional vertical field-of-view in degrees (overrides `perspective` focal distance).
+    #[serde(default)]
+    pub fov_deg: Option<AnimatedNumber>,
+    /// Depth-of-field focal Z plane in camera space (`0.0` = `z = 0` scene plane).
+    #[serde(default = "anim_zero", alias = "focus_distance")]
+    pub focus_z: AnimatedNumber,
+    /// Depth-of-field aperture blur strength (`0.0` = disabled; blur = |z_cam - focus_z| * aperture).
+    #[serde(default = "anim_zero")]
+    pub aperture: AnimatedNumber,
+    /// Upper clamp (px sigma) for camera Depth-of-Field blur (default `32.0`).
+    #[serde(default = "default_max_dof_blur")]
+    pub max_dof_blur: f32,
 }
 
 impl Default for CameraSpec {
@@ -319,6 +393,56 @@ impl Default for CameraSpec {
             perspective: anim_default_perspective(),
             pivot_x: None,
             pivot_y: None,
+            look_at: None,
+            fov_deg: None,
+            focus_z: anim_zero(),
+            aperture: anim_zero(),
+            max_dof_blur: default_max_dof_blur(),
+        }
+    }
+}
+
+fn default_light25d_dir() -> AnimatedPoint3 {
+    AnimatedPoint3::constant(-0.4, -0.6, 1.0)
+}
+fn anim_light25d_ambient() -> AnimatedNumber {
+    AnimatedNumber::constant(0.65)
+}
+fn anim_light25d_diffuse() -> AnimatedNumber {
+    AnimatedNumber::constant(0.45)
+}
+fn anim_light25d_specular() -> AnimatedNumber {
+    AnimatedNumber::constant(0.25)
+}
+fn anim_light25d_shininess() -> AnimatedNumber {
+    AnimatedNumber::constant(24.0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Light25dSpec {
+    #[serde(default = "default_light25d_dir")]
+    pub direction: AnimatedPoint3,
+    #[serde(default = "anim_light25d_ambient")]
+    pub ambient: AnimatedNumber,
+    #[serde(default = "anim_light25d_diffuse")]
+    pub diffuse: AnimatedNumber,
+    #[serde(default = "anim_light25d_specular")]
+    pub specular: AnimatedNumber,
+    #[serde(default = "anim_light25d_shininess")]
+    pub shininess: AnimatedNumber,
+    #[serde(default = "default_white_color")]
+    pub color: AnimatedColor,
+}
+
+impl Default for Light25dSpec {
+    fn default() -> Self {
+        Self {
+            direction: default_light25d_dir(),
+            ambient: anim_light25d_ambient(),
+            diffuse: anim_light25d_diffuse(),
+            specular: anim_light25d_specular(),
+            shininess: anim_light25d_shininess(),
+            color: default_white_color(),
         }
     }
 }
@@ -412,8 +536,13 @@ pub struct TransformSpec {
     pub anchor_x: AnimatedNumber,
     #[serde(default = "anim_zero")]
     pub anchor_y: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub anchor_z: AnimatedNumber,
     #[serde(default = "anim_one")]
     pub opacity: AnimatedNumber,
+    /// Culls layer when facing away from camera (`det < 0` in screen space).
+    #[serde(default)]
+    pub backface_culling: bool,
     /// Optional 4-point projective homography (Corner Pin).
     #[serde(default)]
     pub corner_pin: Option<CornerPinSpec>,
@@ -442,7 +571,9 @@ impl Default for TransformSpec {
             perspective: anim_zero(),
             anchor_x: anim_zero(),
             anchor_y: anim_zero(),
+            anchor_z: anim_zero(),
             opacity: anim_one(),
+            backface_culling: false,
             corner_pin: None,
         }
     }
@@ -817,11 +948,324 @@ fn default_mesh_blend() -> BlendMode {
     BlendMode::Modulate
 }
 
+fn default_cam3d_pos() -> AnimatedPoint3 {
+    AnimatedPoint3::constant(0.0, 0.0, 5.0)
+}
+fn default_cam3d_target() -> AnimatedPoint3 {
+    AnimatedPoint3::constant(0.0, 0.0, 0.0)
+}
+fn default_cam3d_up() -> Point3 {
+    Point3::UP
+}
+fn anim_cam3d_fov() -> AnimatedNumber {
+    AnimatedNumber::constant(45.0)
+}
+fn default_cam3d_near() -> f32 {
+    0.05
+}
+fn default_cam3d_far() -> f32 {
+    200.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Camera3dSpec {
+    #[serde(default = "default_cam3d_pos")]
+    pub position: AnimatedPoint3,
+    #[serde(default = "default_cam3d_target")]
+    pub target: AnimatedPoint3,
+    #[serde(default = "default_cam3d_up")]
+    pub up: Point3,
+    #[serde(default = "anim_cam3d_fov")]
+    pub fov_deg: AnimatedNumber,
+    #[serde(default = "default_cam3d_near")]
+    pub near: f32,
+    #[serde(default = "default_cam3d_far")]
+    pub far: f32,
+}
+
+impl Default for Camera3dSpec {
+    fn default() -> Self {
+        Self {
+            position: default_cam3d_pos(),
+            target: default_cam3d_target(),
+            up: default_cam3d_up(),
+            fov_deg: anim_cam3d_fov(),
+            near: default_cam3d_near(),
+            far: default_cam3d_far(),
+        }
+    }
+}
+
+fn anim_light3d_range() -> AnimatedNumber {
+    AnimatedNumber::constant(20.0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Light3dSpec {
+    Directional {
+        direction: AnimatedPoint3,
+        #[serde(default = "default_white_color")]
+        color: AnimatedColor,
+        #[serde(default = "anim_one")]
+        intensity: AnimatedNumber,
+    },
+    Point {
+        position: AnimatedPoint3,
+        #[serde(default = "default_white_color")]
+        color: AnimatedColor,
+        #[serde(default = "anim_one")]
+        intensity: AnimatedNumber,
+        #[serde(default = "anim_light3d_range")]
+        range: AnimatedNumber,
+    },
+}
+
+fn default_cs_opacity() -> f32 {
+    0.35
+}
+fn default_cs_scale() -> f32 {
+    8.0
+}
+fn default_cs_blur() -> f32 {
+    1.5
+}
+fn default_cs_max_height() -> f32 {
+    6.0
+}
+fn default_black_rgba() -> ColorRgba {
+    ColorRgba::BLACK
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ContactShadowSpec {
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default = "default_cs_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_cs_scale")]
+    pub scale: f32,
+    #[serde(default = "default_cs_blur")]
+    pub blur: f32,
+    #[serde(default = "default_cs_max_height")]
+    pub max_height: f32,
+    #[serde(default = "default_black_rgba")]
+    pub color: ColorRgba,
+}
+
+impl Default for ContactShadowSpec {
+    fn default() -> Self {
+        Self {
+            y: 0.0,
+            opacity: default_cs_opacity(),
+            scale: default_cs_scale(),
+            blur: default_cs_blur(),
+            max_height: default_cs_max_height(),
+            color: default_black_rgba(),
+        }
+    }
+}
+
+fn default_pt3_zero() -> AnimatedPoint3 {
+    AnimatedPoint3::constant(0.0, 0.0, 0.0)
+}
+fn default_pt3_one() -> AnimatedPoint3 {
+    AnimatedPoint3::constant(1.0, 1.0, 1.0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Transform3dSpec {
+    #[serde(default = "default_pt3_zero")]
+    pub position: AnimatedPoint3,
+    #[serde(default = "default_pt3_zero")]
+    pub rotation_deg: AnimatedPoint3,
+    #[serde(default = "default_pt3_one")]
+    pub scale: AnimatedPoint3,
+    #[serde(default = "default_pt3_zero")]
+    pub pivot: AnimatedPoint3,
+}
+
+impl Default for Transform3dSpec {
+    fn default() -> Self {
+        Self {
+            position: default_pt3_zero(),
+            rotation_deg: default_pt3_zero(),
+            scale: default_pt3_one(),
+            pivot: default_pt3_zero(),
+        }
+    }
+}
+
+fn anim_default_roughness() -> AnimatedNumber {
+    AnimatedNumber::constant(0.45)
+}
+fn default_black_anim_color() -> AnimatedColor {
+    AnimatedColor::solid(ColorRgba::BLACK)
+}
+fn default_uv_scale() -> [f32; 2] {
+    [1.0, 1.0]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Material3dSpec {
+    #[serde(default = "default_white_color")]
+    pub base_color: AnimatedColor,
+    #[serde(default = "anim_zero")]
+    pub metallic: AnimatedNumber,
+    #[serde(default = "anim_default_roughness")]
+    pub roughness: AnimatedNumber,
+    #[serde(default = "default_black_anim_color")]
+    pub emissive: AnimatedColor,
+    #[serde(default = "anim_zero")]
+    pub emissive_intensity: AnimatedNumber,
+    #[serde(default = "anim_one")]
+    pub opacity: AnimatedNumber,
+    #[serde(default)]
+    pub double_sided: bool,
+    #[serde(default)]
+    pub texture_asset_id: Option<String>,
+    #[serde(default)]
+    pub video_trim_start_sec: f64,
+    #[serde(default = "default_one")]
+    pub video_playback_rate: f64,
+    #[serde(default)]
+    pub video_overflow: VideoOverflow,
+    #[serde(default = "default_uv_scale")]
+    pub uv_scale: [f32; 2],
+}
+
+impl Default for Material3dSpec {
+    fn default() -> Self {
+        Self {
+            base_color: default_white_color(),
+            metallic: anim_zero(),
+            roughness: anim_default_roughness(),
+            emissive: default_black_anim_color(),
+            emissive_intensity: anim_zero(),
+            opacity: anim_one(),
+            double_sided: false,
+            texture_asset_id: None,
+            video_trim_start_sec: 0.0,
+            video_playback_rate: 1.0,
+            video_overflow: VideoOverflow::Hold,
+            uv_scale: default_uv_scale(),
+        }
+    }
+}
+
+fn default_sectors() -> u32 {
+    32
+}
+fn default_stacks() -> u32 {
+    20
+}
+fn default_extrude_scale() -> f32 {
+    0.02
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum Geometry3dSpec {
+    Box {
+        width: AnimatedNumber,
+        height: AnimatedNumber,
+        depth: AnimatedNumber,
+        #[serde(default = "anim_zero")]
+        radius: AnimatedNumber,
+    },
+    Sphere {
+        radius: AnimatedNumber,
+        #[serde(default = "default_sectors")]
+        sectors: u32,
+        #[serde(default = "default_stacks")]
+        stacks: u32,
+    },
+    Cylinder {
+        radius_top: AnimatedNumber,
+        radius_bottom: AnimatedNumber,
+        height: AnimatedNumber,
+        #[serde(default = "default_sectors")]
+        sectors: u32,
+    },
+    Torus {
+        radius: AnimatedNumber,
+        tube_radius: AnimatedNumber,
+        #[serde(default = "default_sectors")]
+        radial_segments: u32,
+        #[serde(default = "default_stacks")]
+        tubular_segments: u32,
+    },
+    Plane {
+        width: AnimatedNumber,
+        height: AnimatedNumber,
+    },
+    Extrude {
+        d: AnimatedString,
+        depth: AnimatedNumber,
+        #[serde(default = "anim_zero")]
+        bevel: AnimatedNumber,
+        #[serde(default = "default_true")]
+        center: bool,
+        #[serde(default = "default_extrude_scale")]
+        curve_scale: f32,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Node3dKind {
+    Group,
+    Mesh {
+        geometry: Geometry3dSpec,
+        #[serde(default)]
+        material: Material3dSpec,
+        #[serde(default)]
+        front_material: Option<Material3dSpec>,
+    },
+    Model {
+        asset_id: String,
+        #[serde(default)]
+        animation_index: Option<usize>,
+        #[serde(default)]
+        animation_time_sec: Option<AnimatedNumber>,
+        #[serde(default = "default_one")]
+        playback_rate: f64,
+        #[serde(default = "default_true")]
+        loop_animation: bool,
+        #[serde(default)]
+        material_override: Option<Material3dSpec>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Node3dSpec {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub transform: Transform3dSpec,
+    pub kind: Node3dKind,
+    #[serde(default)]
+    pub children: Vec<Node3dSpec>,
+}
+
+fn anim_default_ambient3d() -> AnimatedNumber {
+    AnimatedNumber::constant(0.35)
+}
+fn anim_default_env3d() -> AnimatedNumber {
+    AnimatedNumber::constant(0.65)
+}
+fn default_msaa() -> u32 {
+    4
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LayerKind {
     Group {
         children: Vec<LayerNode>,
+        #[serde(default)]
+        preserve_3d: bool,
     },
     Rect {
         width: AnimatedNumber,
@@ -974,6 +1418,27 @@ pub enum LayerKind {
         #[serde(default)]
         overflow: VideoOverflow,
     },
+    /// Native Z-buffered PBR True 3D sub-scene (meshes, glTF/.glb/.obj models, SVG extrusion, video textures).
+    Scene3d {
+        width: AnimatedNumber,
+        height: AnimatedNumber,
+        #[serde(default)]
+        camera: Camera3dSpec,
+        #[serde(default = "default_white_color")]
+        ambient_color: AnimatedColor,
+        #[serde(default = "anim_default_ambient3d")]
+        ambient_intensity: AnimatedNumber,
+        #[serde(default = "anim_default_env3d")]
+        environment_intensity: AnimatedNumber,
+        #[serde(default)]
+        lights: Vec<Light3dSpec>,
+        #[serde(default)]
+        contact_shadow: Option<ContactShadowSpec>,
+        #[serde(default = "default_msaa")]
+        msaa: u32,
+        #[serde(default)]
+        nodes: Vec<Node3dSpec>,
+    },
 }
 
 fn empty_anim_str() -> AnimatedString {
@@ -1010,7 +1475,33 @@ pub struct LayerNode {
     pub matte: Option<MatteSpec>,
     #[serde(default)]
     pub motion_blur: Option<MotionBlurSpec>,
+    /// Whether this layer responds to `scene.light_25d` shading (default `true`).
+    #[serde(default = "default_true")]
+    pub receive_light: bool,
     pub kind: LayerKind,
+}
+
+impl Default for LayerNode {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            from: 0,
+            duration: 1,
+            visible: true,
+            cache_key: None,
+            transform: TransformSpec::default(),
+            blend_mode: BlendMode::SrcOver,
+            filter: None,
+            clip: None,
+            matte: None,
+            motion_blur: None,
+            receive_light: true,
+            kind: LayerKind::Group {
+                children: Vec::new(),
+                preserve_3d: false,
+            },
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -1029,6 +1520,12 @@ pub struct SceneDocument {
     /// Optional scene-level 2D/2.5D camera transform.
     #[serde(default)]
     pub camera: Option<CameraSpec>,
+    /// Sorts top-level 2.5D layers back-to-front in camera space (`z_cam`).
+    #[serde(default)]
+    pub preserve_3d: bool,
+    /// Optional scene-level 2.5D directional + specular surface lighting.
+    #[serde(default)]
+    pub light_25d: Option<Light25dSpec>,
     /// Optional scene-level cinema shutter-angle motion blur.
     #[serde(default)]
     pub motion_blur: Option<MotionBlurSpec>,
@@ -1043,11 +1540,39 @@ pub struct SceneDocument {
     #[serde(default)]
     pub lotties: Vec<LottieAsset>,
     #[serde(default)]
+    pub models_3d: Vec<Model3dAsset>,
+    #[serde(default)]
     pub audio_tracks: Vec<AudioTrack>,
     /// Optional per-frame deterministic dedup keys (length == total_frames).
     pub frame_keys: Option<Vec<Option<String>>>,
     #[serde(default)]
     pub layers: Vec<LayerNode>,
+}
+
+impl Default for SceneDocument {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            total_frames: 30,
+            background: None,
+            camera: None,
+            preserve_3d: false,
+            light_25d: None,
+            motion_blur: None,
+            fonts: Vec::new(),
+            images: Vec::new(),
+            image_sequences: Vec::new(),
+            videos: Vec::new(),
+            lotties: Vec::new(),
+            models_3d: Vec::new(),
+            audio_tracks: Vec::new(),
+            frame_keys: None,
+            layers: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

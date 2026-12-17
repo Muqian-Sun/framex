@@ -456,6 +456,88 @@ class TestFramexPythonSdk(unittest.TestCase):
                 self.assertEqual(res["frames_rendered"], 12)
                 self.assertTrue(out_mp4.is_file() and out_mp4.stat().st_size > 2000)
 
+    def test_phase_ab_25d_multiplane_scene3d_obj_and_project3d(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="framex-py-3d-") as td:
+            tmp = Path(td)
+            obj_path = tmp / "pyramid.obj"
+            obj_path.write_text(
+                "\n".join(
+                    [
+                        "v 0.0 1.0 0.0",
+                        "v -0.9 -0.6 0.9",
+                        "v 0.9 -0.6 0.9",
+                        "v 0.0 -0.6 -0.9",
+                        "f 1 2 3",
+                        "f 1 3 4",
+                        "f 1 4 2",
+                        "f 2 4 3",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            bad_glb = tmp / "corrupt.glb"
+            bad_glb.write_bytes(b"glTF\x02\x00\x00\x00\x10\x00\x00\x00bad!")
+
+            center_2d = framex.project_3d(
+                (0.0, 0.0, 0.0),
+                camera={"position": (0.0, 0.0, 5.0), "target": (0.0, 0.0, 0.0), "fov": 45.0},
+                viewport={"width": 640.0, "height": 360.0},
+            )
+            self.assertTrue(center_2d["visible"])
+            self.assertAlmostEqual(center_2d["x"], 320.0, places=3)
+            self.assertAlmostEqual(center_2d["y"], 180.0, places=3)
+
+            with FramexSession() as session:
+                bad_comp = Composition("bad3d", 320, 180, 30, 5, session=session).model_3d("bad", bad_glb)
+                with self.assertRaises(FramexError) as ctx:
+                    bad_comp.validate()
+                self.assertTrue(any(d.code == "INVALID_MODEL3D_ASSET" for d in ctx.exception.diagnostics))
+
+                comp = (
+                    Composition("PyPhaseAB3d", 640, 360, 30, 10, background="#090F1D", session=session)
+                    .model_3d("pyr", obj_path)
+                    .preserve_3d(True)
+                    .light_25d(direction=(-0.4, -0.6, 1.0), ambient=0.65, diffuse=0.45)
+                    .camera(x=anim.interpolate([0, 9], [-20, 20]), perspective=800, focus_z=0, aperture=0.01)
+                )
+                with comp.sequence(0, 10) as s:
+                    s.rect(
+                        x=40,
+                        y=80,
+                        z=-80,
+                        width=130,
+                        height=180,
+                        anchor_x=65,
+                        anchor_y=90,
+                        rotate_y=anim.interpolate([0, 9], [0, 180]),
+                        backface_culling=True,
+                        fill="#22C55E",
+                    )
+                    s.scene_3d(
+                        x=160,
+                        y=0,
+                        width=480,
+                        height=360,
+                        camera={"position": (0.0, 0.5, 4.8), "target": (0.0, 0.0, 0.0), "fov": 42.0},
+                        contact_shadow=True,
+                        nodes=[
+                            {
+                                "id": "pyr_node",
+                                "kind": "model",
+                                "asset_id": "pyr",
+                                "rotation": (0.0, anim.interpolate([0, 9], [0.0, 90.0]), 0.0),
+                                "material_override": {"base_color": "#38BDF8", "metallic": 0.7, "roughness": 0.25},
+                            }
+                        ],
+                    )
+                comp.validate()
+                out_mp4 = tmp / "py_3d.mp4"
+                res = comp.render(
+                    [{"path": out_mp4, "codec": "h264", "encoder": "software", "preset": "ultrafast"}]
+                )
+                self.assertEqual(res["frames_rendered"], 10)
+                self.assertTrue(out_mp4.is_file() and out_mp4.stat().st_size > 2000)
+
 
 if __name__ == "__main__":
     unittest.main()

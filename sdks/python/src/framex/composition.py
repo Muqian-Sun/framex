@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -13,6 +14,7 @@ from .types import (
     HostProbeReport,
     OutputInput,
     ProgressEvent,
+    ProjectedPoint2d,
     RenderResult,
     StillResult,
     ValidateResult,
@@ -182,6 +184,148 @@ def _to_anim_point(pt: Any, duration: int) -> dict[str, Any]:
     return {
         "x": _to_anim_num(pt[0], 0.0, duration),
         "y": _to_anim_num(pt[1], 0.0, duration),
+    }
+
+
+def _to_anim_point3(pt: Any, fallback: tuple[float, float, float], duration: int) -> dict[str, Any]:
+    if pt is None:
+        return {
+            "x": anim.constant(fallback[0]),
+            "y": anim.constant(fallback[1]),
+            "z": anim.constant(fallback[2]),
+        }
+    if isinstance(pt, dict):
+        return {
+            "x": _to_anim_num(pt.get("x", fallback[0]), fallback[0], duration),
+            "y": _to_anim_num(pt.get("y", fallback[1]), fallback[1], duration),
+            "z": _to_anim_num(pt.get("z", fallback[2]), fallback[2], duration),
+        }
+    return {
+        "x": _to_anim_num(pt[0], fallback[0], duration),
+        "y": _to_anim_num(pt[1], fallback[1], duration),
+        "z": _to_anim_num(pt[2], fallback[2], duration),
+    }
+
+
+def _to_static_point3(pt: Any, fallback: tuple[float, float, float]) -> dict[str, float]:
+    if pt is None:
+        return {"x": fallback[0], "y": fallback[1], "z": fallback[2]}
+    if isinstance(pt, dict):
+        return {"x": float(pt["x"]), "y": float(pt["y"]), "z": float(pt["z"])}
+    return {"x": float(pt[0]), "y": float(pt[1]), "z": float(pt[2])}
+
+
+def _to_material3d(mat: dict[str, Any] | None, duration: int) -> dict[str, Any]:
+    src = mat or {}
+    uv = src.get("uv_scale", (1.0, 1.0))
+    return {
+        "base_color": _to_anim_color(src.get("base_color"), {"r": 255, "g": 255, "b": 255, "a": 255}),
+        "metallic": _to_anim_num(src.get("metallic", 0.0), 0.0, duration),
+        "roughness": _to_anim_num(src.get("roughness", 0.45), 0.45, duration),
+        "emissive": _to_anim_color(src.get("emissive"), {"r": 0, "g": 0, "b": 0, "a": 255}),
+        "emissive_intensity": _to_anim_num(src.get("emissive_intensity", 0.0), 0.0, duration),
+        "opacity": _to_anim_num(src.get("opacity", 1.0), 1.0, duration),
+        "double_sided": bool(src.get("double_sided", False)),
+        "texture_asset_id": src.get("texture_asset_id"),
+        "video_trim_start_sec": float(src.get("video_trim_start_sec", 0.0)),
+        "video_playback_rate": float(src.get("video_playback_rate", 1.0)),
+        "video_overflow": str(src.get("video_overflow", "hold")),
+        "uv_scale": [float(uv[0]), float(uv[1])],
+    }
+
+
+def _to_geometry3d(g: dict[str, Any], duration: int) -> dict[str, Any]:
+    shape = str(g["shape"])
+    if shape == "box":
+        return {
+            "shape": "box",
+            "width": _to_anim_num(g["width"], 1.0, duration),
+            "height": _to_anim_num(g["height"], 1.0, duration),
+            "depth": _to_anim_num(g["depth"], 1.0, duration),
+            "radius": _to_anim_num(g.get("radius", 0.0), 0.0, duration),
+        }
+    if shape == "sphere":
+        return {
+            "shape": "sphere",
+            "radius": _to_anim_num(g["radius"], 1.0, duration),
+            "sectors": int(g.get("sectors", 32)),
+            "stacks": int(g.get("stacks", 20)),
+        }
+    if shape == "cylinder":
+        return {
+            "shape": "cylinder",
+            "radius_top": _to_anim_num(g["radius_top"], 1.0, duration),
+            "radius_bottom": _to_anim_num(g["radius_bottom"], 1.0, duration),
+            "height": _to_anim_num(g["height"], 2.0, duration),
+            "sectors": int(g.get("sectors", 32)),
+        }
+    if shape == "torus":
+        return {
+            "shape": "torus",
+            "radius": _to_anim_num(g["radius"], 1.0, duration),
+            "tube_radius": _to_anim_num(g["tube_radius"], 0.35, duration),
+            "radial_segments": int(g.get("radial_segments", 32)),
+            "tubular_segments": int(g.get("tubular_segments", 20)),
+        }
+    if shape == "plane":
+        return {
+            "shape": "plane",
+            "width": _to_anim_num(g["width"], 2.0, duration),
+            "height": _to_anim_num(g["height"], 2.0, duration),
+        }
+    if shape == "extrude":
+        return {
+            "shape": "extrude",
+            "d": _to_anim_str(g["d"], duration),
+            "depth": _to_anim_num(g.get("depth", 0.4), 0.4, duration),
+            "bevel": _to_anim_num(g.get("bevel", 0.0), 0.0, duration),
+            "center": bool(g.get("center", True)),
+            "curve_scale": float(g.get("curve_scale", 0.02)),
+        }
+    raise ValueError(f"Unsupported 3D geometry shape: {shape!r}")
+
+
+def _to_node3d(n: dict[str, Any], idx: int, duration: int) -> dict[str, Any]:
+    raw_scale = n.get("scale")
+    if isinstance(raw_scale, (int, float)) or callable(raw_scale) or (isinstance(raw_scale, dict) and "kind" in raw_scale):
+        scale_in: Any = (raw_scale, raw_scale, raw_scale)
+    else:
+        scale_in = raw_scale
+    transform = {
+        "position": _to_anim_point3(n.get("position"), (0.0, 0.0, 0.0), duration),
+        "rotation_deg": _to_anim_point3(n.get("rotation"), (0.0, 0.0, 0.0), duration),
+        "scale": _to_anim_point3(scale_in, (1.0, 1.0, 1.0), duration),
+        "pivot": _to_anim_point3(n.get("pivot"), (0.0, 0.0, 0.0), duration),
+    }
+    kind_name = n.get("kind")
+    if kind_name == "model" or ("asset_id" in n and "geometry" not in n):
+        at = n.get("animation_time_sec")
+        mo = n.get("material_override")
+        kind: dict[str, Any] = {
+            "kind": "model",
+            "asset_id": str(n["asset_id"]),
+            "animation_index": int(n["animation_index"]) if n.get("animation_index") is not None else None,
+            "animation_time_sec": _to_anim_num(at, 0.0, duration) if at is not None else None,
+            "playback_rate": float(n.get("playback_rate", 1.0)),
+            "loop_animation": bool(n.get("loop_animation", True)),
+            "material_override": _to_material3d(mo, duration) if mo is not None else None,
+        }
+    elif "geometry" in n:
+        fm = n.get("front_material")
+        kind = {
+            "kind": "mesh",
+            "geometry": _to_geometry3d(n["geometry"], duration),
+            "material": _to_material3d(n.get("material"), duration),
+            "front_material": _to_material3d(fm, duration) if fm is not None else None,
+        }
+    else:
+        kind = {"kind": "group"}
+    return {
+        "id": str(n.get("id") or f"node3d_{idx + 1}"),
+        "visible": bool(n.get("visible", True)),
+        "transform": transform,
+        "kind": kind,
+        "children": [_to_node3d(ch, ci, duration) for ci, ch in enumerate(n.get("children") or [])],
     }
 
 
@@ -506,7 +650,10 @@ class SequenceBuilder:
         perspective: NumberOrAnim = 0.0,
         anchor_x: NumberOrAnim = 0.0,
         anchor_y: NumberOrAnim = 0.0,
+        anchor_z: NumberOrAnim = 0.0,
         opacity: NumberOrAnim = 1.0,
+        backface_culling: bool = False,
+        receive_light: bool = True,
         corner_pin: dict[str, Any] | None = None,
         blend_mode: str = "src_over",
         blur: NumberOrAnim | None = None,
@@ -548,7 +695,9 @@ class SequenceBuilder:
                 "perspective": _to_anim_num(perspective, 0.0, self._duration),
                 "anchor_x": _to_anim_num(anchor_x, 0.0, self._duration),
                 "anchor_y": _to_anim_num(anchor_y, 0.0, self._duration),
+                "anchor_z": _to_anim_num(anchor_z, 0.0, self._duration),
                 "opacity": _to_anim_num(opacity, 1.0, self._duration),
+                "backface_culling": bool(backface_culling),
                 "corner_pin": _to_corner_pin(corner_pin, self._duration),
             },
             "blend_mode": blend_mode,
@@ -556,6 +705,7 @@ class SequenceBuilder:
             "clip": _to_clip(clip, self._duration),
             "matte": self._build_matte(matte),
             "motion_blur": _to_motion_blur(motion_blur),
+            "receive_light": bool(receive_light),
         }
 
     def rect(
@@ -839,15 +989,108 @@ class SequenceBuilder:
         self._layers.append(node)
         return self
 
+    def scene_3d(
+        self,
+        *,
+        width: NumberOrAnim,
+        height: NumberOrAnim,
+        nodes: Sequence[dict[str, Any]],
+        camera: dict[str, Any] | None = None,
+        ambient_color: ColorInput | dict[str, Any] = "#FFFFFF",
+        ambient_intensity: NumberOrAnim = 0.35,
+        environment_intensity: NumberOrAnim = 0.65,
+        lights: Sequence[dict[str, Any]] | None = None,
+        contact_shadow: dict[str, Any] | bool | None = None,
+        msaa: int = 4,
+        **common: Any,
+    ) -> SequenceBuilder:
+        cam_in = camera or {}
+        cam_spec = {
+            "position": _to_anim_point3(cam_in.get("position"), (0.0, 0.0, 5.0), self._duration),
+            "target": _to_anim_point3(cam_in.get("target"), (0.0, 0.0, 0.0), self._duration),
+            "up": _to_static_point3(cam_in.get("up"), (0.0, 1.0, 0.0)),
+            "fov_deg": _to_anim_num(cam_in.get("fov", cam_in.get("fov_deg", 45.0)), 45.0, self._duration),
+            "near": float(cam_in.get("near", 0.05)),
+            "far": float(cam_in.get("far", 200.0)),
+        }
+        if lights is None:
+            norm_lights = [
+                {
+                    "kind": "directional",
+                    "direction": _to_anim_point3((0.5, 0.8, 0.7), (0.5, 0.8, 0.7), self._duration),
+                    "color": _to_anim_color("#FFFFFF", {"r": 255, "g": 255, "b": 255, "a": 255}),
+                    "intensity": anim.constant(1.15),
+                },
+                {
+                    "kind": "directional",
+                    "direction": _to_anim_point3((-0.6, 0.35, -0.5), (-0.6, 0.35, -0.5), self._duration),
+                    "color": _to_anim_color("#BAE6FD", {"r": 186, "g": 230, "b": 253, "a": 255}),
+                    "intensity": anim.constant(0.45),
+                },
+            ]
+        else:
+            norm_lights = []
+            for l3 in lights:
+                if l3.get("kind") == "point":
+                    norm_lights.append(
+                        {
+                            "kind": "point",
+                            "position": _to_anim_point3(l3.get("position"), (0.0, 2.0, 2.0), self._duration),
+                            "color": _to_anim_color(l3.get("color"), {"r": 255, "g": 255, "b": 255, "a": 255}),
+                            "intensity": _to_anim_num(l3.get("intensity", 1.0), 1.0, self._duration),
+                            "range": _to_anim_num(l3.get("range", 20.0), 20.0, self._duration),
+                        }
+                    )
+                else:
+                    norm_lights.append(
+                        {
+                            "kind": "directional",
+                            "direction": _to_anim_point3(l3.get("direction"), (0.0, 1.0, 1.0), self._duration),
+                            "color": _to_anim_color(l3.get("color"), {"r": 255, "g": 255, "b": 255, "a": 255}),
+                            "intensity": _to_anim_num(l3.get("intensity", 1.0), 1.0, self._duration),
+                        }
+                    )
+        cs_spec = None
+        if contact_shadow is True:
+            cs_spec = {}
+        elif isinstance(contact_shadow, dict):
+            cs_spec = {
+                "y": float(contact_shadow.get("y", 0.0)),
+                "opacity": float(contact_shadow.get("opacity", 0.35)),
+                "scale": float(contact_shadow.get("scale", 8.0)),
+                "blur": float(contact_shadow.get("blur", 1.5)),
+                "max_height": float(contact_shadow.get("max_height", 6.0)),
+                "color": parse_color(contact_shadow.get("color", "#000000")),
+            }
+
+        node = self._common(**common)
+        node["kind"] = {
+            "type": "scene3d",
+            "width": _to_anim_num(width, 0.0, self._duration),
+            "height": _to_anim_num(height, 0.0, self._duration),
+            "camera": cam_spec,
+            "ambient_color": _to_anim_color(ambient_color, {"r": 255, "g": 255, "b": 255, "a": 255}),
+            "ambient_intensity": _to_anim_num(ambient_intensity, 0.35, self._duration),
+            "environment_intensity": _to_anim_num(environment_intensity, 0.65, self._duration),
+            "lights": norm_lights,
+            "contact_shadow": cs_spec,
+            "msaa": int(msaa),
+            "nodes": [_to_node3d(n, idx, self._duration) for idx, n in enumerate(nodes)],
+        }
+        self._layers.append(node)
+        return self
+
     def group(
         self,
         build_children: Callable[[SequenceBuilder], None] | None = None,
+        *,
+        preserve_3d: bool = False,
         **common: Any,
     ) -> SequenceBuilder:
         """Creates a nested Group layer. Usable either as `with s.group(x=...) as g:` or `s.group(fn, x=...)`."""
         children: list[dict[str, Any]] = []
         node = self._common(**common)
-        node["kind"] = {"type": "group", "children": children}
+        node["kind"] = {"type": "group", "children": children, "preserve_3d": bool(preserve_3d)}
         self._layers.append(node)
         child_seq = SequenceBuilder(children, self._from, self._duration, self._next_id)
         if build_children is not None:
@@ -878,12 +1121,15 @@ class Composition:
             "total_frames": int(total_frames),
             "background": parse_color(background) if background is not None else None,
             "camera": None,
+            "preserve_3d": False,
+            "light_25d": None,
             "motion_blur": None,
             "fonts": [],
             "images": [],
             "image_sequences": [],
             "videos": [],
             "lotties": [],
+            "models_3d": [],
             "audio_tracks": [],
             "frame_keys": None,
             "layers": [],
@@ -891,6 +1137,35 @@ class Composition:
 
     def background(self, color: ColorInput | None) -> Composition:
         self._doc["background"] = parse_color(color) if color is not None else None
+        return self
+
+    def preserve_3d(self, enabled: bool = True) -> Composition:
+        self._doc["preserve_3d"] = bool(enabled)
+        return self
+
+    def light_25d(
+        self,
+        *,
+        direction: Any = (-0.4, -0.6, 1.0),
+        ambient: NumberOrAnim = 0.65,
+        diffuse: NumberOrAnim = 0.45,
+        specular: NumberOrAnim = 0.25,
+        shininess: NumberOrAnim = 24.0,
+        color: ColorInput | dict[str, Any] = "#FFFFFF",
+        enabled: bool = True,
+    ) -> Composition:
+        if not enabled:
+            self._doc["light_25d"] = None
+            return self
+        dur = int(self._doc["total_frames"])
+        self._doc["light_25d"] = {
+            "direction": _to_anim_point3(direction, (-0.4, -0.6, 1.0), dur),
+            "ambient": _to_anim_num(ambient, 0.65, dur),
+            "diffuse": _to_anim_num(diffuse, 0.45, dur),
+            "specular": _to_anim_num(specular, 0.25, dur),
+            "shininess": _to_anim_num(shininess, 24.0, dur),
+            "color": _to_anim_color(color, {"r": 255, "g": 255, "b": 255, "a": 255}),
+        }
         return self
 
     def camera(
@@ -906,6 +1181,12 @@ class Composition:
         perspective: NumberOrAnim = 1000.0,
         pivot_x: NumberOrAnim | None = None,
         pivot_y: NumberOrAnim | None = None,
+        look_at: Any = None,
+        fov: NumberOrAnim | None = None,
+        focus_z: NumberOrAnim = 0.0,
+        focus_distance: NumberOrAnim | None = None,
+        aperture: NumberOrAnim = 0.0,
+        max_dof_blur: float = 32.0,
         enabled: bool = True,
     ) -> Composition:
         if not enabled:
@@ -923,6 +1204,11 @@ class Composition:
             "perspective": _to_anim_num(perspective, 1000.0, dur),
             "pivot_x": _to_anim_num(pivot_x, 0.0, dur) if pivot_x is not None else None,
             "pivot_y": _to_anim_num(pivot_y, 0.0, dur) if pivot_y is not None else None,
+            "look_at": _to_anim_point3(look_at, (0.0, 0.0, 0.0), dur) if look_at is not None else None,
+            "fov_deg": _to_anim_num(fov, 45.0, dur) if fov is not None else None,
+            "focus_z": _to_anim_num(focus_distance if focus_distance is not None else focus_z, 0.0, dur),
+            "aperture": _to_anim_num(aperture, 0.0, dur),
+            "max_dof_blur": float(max_dof_blur),
         }
         return self
 
@@ -985,6 +1271,10 @@ class Composition:
 
     def lottie(self, asset_id: str, file_path: str | Path) -> Composition:
         self._doc["lotties"].append({"id": asset_id, "path": str(Path(file_path).resolve())})
+        return self
+
+    def model_3d(self, asset_id: str, file_path: str | Path) -> Composition:
+        self._doc["models_3d"].append({"id": asset_id, "path": str(Path(file_path).resolve())})
         return self
 
     def audio(
@@ -1160,3 +1450,75 @@ def probe(
         {"op": "probe"},
         session=session,
     )
+
+
+def project_3d(
+    point: Any,
+    camera: dict[str, Any] | None = None,
+    viewport: dict[str, float] | None = None,
+) -> ProjectedPoint2d:
+    """Projects a 3D world point onto 2D Scene3d layer pixel coordinates matching the native 3D camera."""
+    cam = camera or {}
+    vp = viewport or {"width": 1920.0, "height": 1080.0}
+    p3 = _to_static_point3(point, (0.0, 0.0, 0.0))
+    eye = _to_static_point3(cam.get("position"), (0.0, 0.0, 5.0))
+    target = _to_static_point3(cam.get("target"), (0.0, 0.0, 0.0))
+    up = _to_static_point3(cam.get("up"), (0.0, 1.0, 0.0))
+    fov = max(1.0, min(179.0, float(cam.get("fov", cam.get("fov_deg", 45.0)))))
+    near = max(1e-3, float(cam.get("near", 0.05)))
+    far = max(near + 1.0, float(cam.get("far", 200.0)))
+
+    def _sub(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
+        return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+    def _cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
+        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+    def _dot(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+    def _norm(v: tuple[float, float, float]) -> tuple[float, float, float]:
+        l = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        return (v[0] / l, v[1] / l, v[2] / l) if l > 1e-6 else (0.0, 0.0, 1.0)
+
+    e = (eye["x"], eye["y"], eye["z"])
+    t = (target["x"], target["y"], target["z"])
+    u0 = (up["x"], up["y"], up["z"])
+    pv = (p3["x"], p3["y"], p3["z"])
+
+    f = _norm(_sub(t, e))
+    s = _cross(f, u0)
+    if _dot(s, s) <= 1e-8:
+        s = _cross(f, (0.0, 0.0, 1.0))
+        if _dot(s, s) <= 1e-8:
+            s = (1.0, 0.0, 0.0)
+    s = _norm(s)
+    u = _cross(s, f)
+
+    vx = _dot(s, pv) - _dot(s, e)
+    vy = _dot(u, pv) - _dot(u, e)
+    vz = -_dot(f, pv) + _dot(f, e)
+
+    vw = float(vp.get("width", 1920.0))
+    vh = float(vp.get("height", 1080.0))
+    vx0 = float(vp.get("x", 0.0))
+    vy0 = float(vp.get("y", 0.0))
+    aspect = max(1e-4, vw / max(1e-4, vh))
+    f_proj = 1.0 / max(1e-4, math.tan(math.radians(fov) * 0.5))
+    denom = near - far
+    cx = (f_proj / aspect) * vx
+    cy = f_proj * vy
+    cz = (far / denom) * vz + (far * near) / denom
+    cw = -vz
+
+    if cw <= 1e-4:
+        return {"x": vx0, "y": vy0, "depth": 1.0, "visible": False}
+    x_ndc = cx / cw
+    y_ndc = cy / cw
+    z_ndc = cz / cw
+    return {
+        "x": vx0 + (x_ndc * 0.5 + 0.5) * vw,
+        "y": vy0 + (0.5 - y_ndc * 0.5) * vh,
+        "depth": z_ndc,
+        "visible": cw > near and cz >= 0.0 and z_ndc <= 1.0,
+    }

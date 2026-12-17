@@ -503,7 +503,7 @@ pub fn try_convert_frame_to_rgba_simd(
                 width: wu,
                 height: hu,
             };
-            yuv_nv12_to_rgba(
+            return Ok(yuv_nv12_to_rgba(
                 &img,
                 &mut dst_rgba[..rgba_needed],
                 wu * 4,
@@ -511,8 +511,7 @@ pub fn try_convert_frame_to_rgba_simd(
                 matrix,
                 YuvConversionMode::Balanced,
             )
-            .map_err(|e| MediaError::Convert(format!("yuv_nv12_to_rgba failed: {e:?}")))?;
-            return Ok(true);
+            .is_ok());
         }
 
         if fmt == ffi::AV_PIX_FMT_YUV420P {
@@ -546,9 +545,7 @@ pub fn try_convert_frame_to_rgba_simd(
                 width: wu,
                 height: hu,
             };
-            yuv420_to_rgba(&img, &mut dst_rgba[..rgba_needed], wu * 4, range, matrix)
-                .map_err(|e| MediaError::Convert(format!("yuv420_to_rgba failed: {e:?}")))?;
-            return Ok(true);
+            return Ok(yuv420_to_rgba(&img, &mut dst_rgba[..rgba_needed], wu * 4, range, matrix).is_ok());
         }
     }
 

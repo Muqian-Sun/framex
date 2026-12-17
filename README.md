@@ -7,8 +7,9 @@
 - **有 GPU 吃满 GPU，无 GPU 吃满全核 CPU**：
   - **有 GPU**：macOS Metal / Linux **Vulkan → Headless EGL（零 X11/Wayland，自动发现容器 NVIDIA GLVND）** / Windows Vulkan 硬件离屏光栅化（自动过滤 `llvmpipe` 等软光栅）+ **三缓冲 GPU 异步 YUV420 着色器直出回读**（PCIe 回读带宽直降 62.5%，免 CPU RGBA→YUV）+ **VRAM 内 `RGBAF16` 运动模糊累加直连异步 YUV420**（4K 8× 运动模糊提速 **12×**）+ 独立顺序视频预解码 + VideoToolbox / NVENC / QSV / AMF / MediaFoundation 硬件编码（支持 `crf` / 码率与原生 NV12）+ 硬件解码；驱动异常自动无感降级 CPU。
   - **无 GPU**：`Arc` 全局共享素材 + 紧包围盒局部空间 LRU `cacheLayer` & 紧包围盒 Matte 离屏隔离 + 线程级 `Paragraph` 排版缓存 & SVG `Path` 缓存 + `u16` 定点位移零分配运动模糊累加 + `peek_pixels()` 零拷贝读取 + Worker 线程内 SIMD 直写零拷贝 `AVFrame` 环形池 + 独立顺序视频预解码 + 全局 `mimalloc` + 去重加权均衡分片 `libx264` 与进程内无损合流 + 多路输出独立编码线程。
-- **完整影视级 2D / 2.5D 合成与多媒体能力**：
-  - **2.5D & 形变**：`M44` 透视旋转（`rotateX/Y`、`z`、`perspective`）、斜切（`skewX/Y`）、四点透视 **Corner Pin**、全局 2D/3D **Camera**（平移/缩放/3D 倾角）、**Mesh Warp**（Coons Patch 12 控制点曲面 & 任意 `cols×rows` 网格变形）。
+- **完整影视级 2D / 2.5D / 真 3D 合成与多媒体能力**：
+  - **真 2.5D 多平面合成 & 形变**：统一针孔多平面视差相机（`camera` 平移/缩放/3D 倾角/`lookAt`/`fov` + **景深对焦模糊 DoF** `focusZ`/`aperture`）、`preserve3d` 动态相机空间深度排序、3D 锚点 `anchorZ`、`backfaceCulling` 双面翻转卡片背面剔除、`light25d` Blinn-Phong 表面光照，以及斜切（`skewX/Y`）、四点透视 **Corner Pin**、**Mesh Warp**（Coons Patch 12 控制点曲面 & 任意 `cols×rows` 网格变形）。
+  - **原生零依赖真 3D 引擎（`scene3d` / `scene_3d`）**：纯 Rust 内置 `.glb` / `.gltf` 2.0（层级节点、TRS/四元数 slerp 关键帧动画、内嵌贴图、校验期 fail-closed 检查）与 `.obj` 模型加载（`model3d` / `model_3d`），程序化 PBR 几何体（带圆角屏幕 UV 与独立 `frontMaterial` 的 `box`、`sphere`、`cylinder`、`torus`、`plane`、支持多轮廓孔洞的 SVG `extrude` 3D 挤出），支持将 2D 静态图与动态视频资产直接映射为 3D 屏幕实时材质，L1 `32×32` 分块 4× RGSS MSAA `Depth32Float` Z-Buffer + Cook-Torrance GGX PBR + 工作室 IBL 环境反射 + 椭圆软接触阴影，并提供 `project3d` / `project_3d` 3D→2D 屏幕坐标投影辅助（精准挂载 Skia 2D 标注与引线）。
   - **遮罩、特效与着色器**：动画可反转裁剪（Rect/Circle/SVG Path）、**Alpha / Luma / Inverted Mattes**、**SkSL `RuntimeEffect`** 自定义片元着色器（支持 `u_time`/`u_frame`/`u_resolution` 与图像 uniform，校验期 fail-closed 编译检查）、色彩矩阵调色（`brightness/contrast/saturation/hueRotate/exposure/matrix`）、形态学描边（`outline`）、高斯模糊、投影、25 种混合模式。
   - **动态矢量、Lottie 与序列帧**：SVG 动态路径与 **`PathMeasure` 路径修剪（`trimStart/End/Offset`）** + 虚线相位动画、**ThorVG 原生跨平台 Lottie**（带帧级 LRU 缓存与按需 GPU 纹理提升）、Sprite Sheet 裁剪与字节预算 LRU 流式 **ImageSequence**。
   - **影视快门运动模糊 & 音频 DSP**：全局或按图层选择性 **Shutter-Angle Motion Blur**（2–32 子采样，支持快门角度/相位）、嵌套视频画中画 + 多轨 48 kHz 立体声混音（动态音量包络、W3C 立体声声像 `pan`、实时动态 `biquad` 低通/高通滤波器）、单遍多规格并发输出、透明通道视频（**WebM VP9 `yuva420p`** + **ProRes 4444 `.mov`**）。
@@ -120,6 +121,9 @@ try {
 | **4K 8× 快门运动模糊** (30 帧) | **0.93 s** | **32.42 fps** | `metal` / `h264_videotoolbox` | 超越 4K@30fps 实时，较每帧回读提速 **12.19×** |
 | **4K 4× Alpha/Luma Matte 卡片** (60 帧) | **1.26 s / 2.86 s** | **47.74 / 20.94 fps** | `metal` / `cpu` | 紧包围盒遮罩隔离，纯 CPU 提速 **2.10×** |
 | **Agent 热会话审图 (`still` / `grid` 6 帧)** | **0.13 s / 0.34 s** | — | `FramexSession` | 毫秒级迭代自检闭环 |
+| **1080p 真 2.5D 多平面视差 + DoF + 光照** (90 帧) | **1.03 s / 1.70 s** | **87.46 / 52.84 fps** | `metal` / `cpu` | 统一针孔视差 + `preserve3d` 排序 + Blinn-Phong |
+| **1080p 真 3D PBR 场景 (4× MSAA + 接触阴影)** (90 帧) | **2.91 s / 3.29 s** | **30.90 / 27.36 fps** | `metal` / `cpu` | L1 `32×32` Z-Buffer + GGX PBR + IBL + SVG 3D 挤出 |
+| **4K 真 3D PBR 场景 (4× MSAA + 接触阴影)** (30 帧) | **3.34 s** | **8.98 fps** | `metal` / `h264_videotoolbox` | 紧包围盒裁剪 + 零外部依赖原生 3D 光栅 |
 
 > 注：Linux 端按 `Vulkan → Headless EGL → CPU` 自动探测。在 Google Colab / NVIDIA Docker 等未挂载完整 Vulkan ICD 且缺失 `10_nvidia.json` 的容器里，`framex` 自动发现 `/usr/lib64-nvidia/libEGL_nvidia.so.0` 并零配置点亮 **Headless EGL GPU**（无 X11/Wayland 需求）。
 
@@ -131,7 +135,7 @@ try {
 
 ```bash
 cargo test --workspace
-cargo build --release -p framex-runtime
+cargo build --release
 ```
 
 ### TypeScript SDK (`sdks/typescript`)
