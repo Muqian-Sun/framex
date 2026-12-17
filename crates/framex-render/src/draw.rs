@@ -14,21 +14,23 @@ use skia_safe::textlayout::{
     FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextAlign as SkTextAlign,
     TextShadow, TextStyle,
 };
+use skia_safe::vertices::VertexMode;
 use skia_safe::{
     color_filters, dash_path_effect, gradient, image_filters, paint, surfaces, svg, utils,
     AlphaType, BlendMode as SkBlendMode, BlurStyle, Canvas, ClipOp, Color, Color4f, ColorFilter,
     ColorMatrix, ColorType, Data, FontMgr, FontStyle, Image, ImageInfo, MaskFilter, Matrix, Paint,
     Path, PathBuilder, PathMeasure, Point, RRect, Rect, RuntimeEffect, SamplingOptions, Size,
-    TileMode, M44, V3,
+    TileMode, Vertices, M44, V3,
 };
 
 use crate::assets::{
     ArcBytes, AssetPool, CachedLayerEntry, DecodedVideoFrame, SharedRgbaImage, StoredImageAsset,
 };
+use crate::lottie::LottieInstance;
 
 #[derive(Debug, Clone, Copy)]
 struct FrameDrawCtx {
-    frame: u32,
+    frame_time: f64,
     fps: f64,
     scene_w: u32,
     scene_h: u32,
@@ -124,6 +126,7 @@ pub struct ThreadDrawState {
     pub font_mgr: FontMgr,
     raster_images: HashMap<String, Image>,
     svg_doms: HashMap<String, svg::Dom>,
+    lotties: HashMap<String, LottieInstance>,
     cached_layers: HashMap<String, (Arc<CachedLayerEntry>, Image)>,
     parsed_paths: LruCache<String, Path>,
     paragraphs: LruCache<ParagraphCacheKey, CachedParagraph>,
@@ -145,6 +148,7 @@ impl ThreadDrawState {
             font_mgr: FontMgr::new(),
             raster_images,
             svg_doms: HashMap::new(),
+            lotties: HashMap::new(),
             cached_layers: HashMap::new(),
             parsed_paths: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
             paragraphs: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
@@ -175,6 +179,17 @@ impl ThreadDrawState {
             }
         }
         self.svg_doms.get_mut(id)
+    }
+
+    fn get_lottie(&mut self, id: &str, assets: &AssetPool) -> Option<&mut LottieInstance> {
+        if !self.lotties.contains_key(id) {
+            if let Some(bytes) = assets.lotties.get(id) {
+                if let Ok(inst) = LottieInstance::from_bytes(bytes.as_slice()) {
+                    self.lotties.insert(id.to_string(), inst);
+                }
+            }
+        }
+        self.lotties.get_mut(id)
     }
 
     fn get_or_parse_svg_path(&mut self, d: &str) -> Option<Path> {
@@ -242,6 +257,7 @@ fn to_sk_blend(mode: BlendMode) -> SkBlendMode {
         BlendMode::Difference => SkBlendMode::Difference,
         BlendMode::Exclusion => SkBlendMode::Exclusion,
         BlendMode::Plus => SkBlendMode::Plus,
+        BlendMode::Modulate => SkBlendMode::Modulate,
     }
 }
 
@@ -271,11 +287,11 @@ fn build_sksl_shader_builder(
 
     let mut builder = RuntimeShaderBuilder::new(effect);
     if has_time {
-        let t = (fctx.frame as f32) / (fctx.fps.max(1e-6) as f32);
+        let t = (fctx.frame_time / fctx.fps.max(1e-6)) as f32;
         let _ = builder.set_uniform_float("u_time", &[t]);
     }
     if has_frame {
-        let _ = builder.set_uniform_float("u_frame", &[fctx.frame as f32]);
+        let _ = builder.set_uniform_float("u_frame", &[fctx.frame_time as f32]);
     }
     if has_res {
         let _ = builder.set_uniform_float("u_resolution", &[res_w, res_h]);
@@ -584,7 +600,8 @@ fn default_corner_pin_src(layer: &EvaluatedLayer, fctx: FrameDrawCtx, state: &mu
         EvaluatedLayerKind::Rect { width, height, .. }
         | EvaluatedLayerKind::Image { width, height, .. }
         | EvaluatedLayerKind::ImageSequence { width, height, .. }
-        | EvaluatedLayerKind::Video { width, height, .. } => Rect::from_wh(*width, *height),
+        | EvaluatedLayerKind::Video { width, height, .. }
+        | EvaluatedLayerKind::Lottie { width, height, .. } => Rect::from_wh(*width, *height),
         EvaluatedLayerKind::Circle { radius, .. } => {
             Rect::from_ltrb(-*radius, -*radius, *radius, *radius)
         }
@@ -694,6 +711,66 @@ fn apply_transform(
     }
 }
 
+fn apply_camera(canvas: &Canvas, cam: &EvaluatedCamera) {
+    let has_3d = cam.rotate_x_deg.abs() > 1e-4
+        || cam.rotate_y_deg.abs() > 1e-4
+        || cam.z.abs() > 1e-4;
+    let has_2d = cam.x.abs() > 1e-4
+        || cam.y.abs() > 1e-4
+        || cam.rotation_deg.abs() > 1e-4
+        || (cam.zoom - 1.0).abs() > 1e-4;
+    if !has_3d && !has_2d {
+        return;
+    }
+
+    canvas.translate((cam.pivot_x, cam.pivot_y));
+    if has_3d {
+        let mut m = if cam.perspective > 1e-2 {
+            M44::row_major(&[
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, -1.0 / cam.perspective, 1.0,
+            ])
+        } else {
+            M44::new_identity()
+        };
+        if cam.z.abs() > 1e-4 {
+            m = M44::concat(&m, &M44::translate(0.0, 0.0, -cam.z));
+        }
+        if cam.rotate_y_deg.abs() > 1e-4 {
+            m = M44::concat(
+                &m,
+                &M44::rotate(V3::new(0.0, 1.0, 0.0), (-cam.rotate_y_deg).to_radians()),
+            );
+        }
+        if cam.rotate_x_deg.abs() > 1e-4 {
+            m = M44::concat(
+                &m,
+                &M44::rotate(V3::new(1.0, 0.0, 0.0), (-cam.rotate_x_deg).to_radians()),
+            );
+        }
+        if cam.rotation_deg.abs() > 1e-4 {
+            m = M44::concat(
+                &m,
+                &M44::rotate(V3::new(0.0, 0.0, 1.0), (-cam.rotation_deg).to_radians()),
+            );
+        }
+        if (cam.zoom - 1.0).abs() > 1e-4 {
+            m = M44::concat(&m, &M44::scale(cam.zoom, cam.zoom, 1.0));
+        }
+        canvas.concat_44(&m);
+    } else {
+        if cam.rotation_deg.abs() > 1e-4 {
+            canvas.rotate(-cam.rotation_deg, None);
+        }
+        if (cam.zoom - 1.0).abs() > 1e-4 {
+            canvas.scale((cam.zoom, cam.zoom));
+        }
+    }
+    canvas.translate((-cam.pivot_x - cam.x, -cam.pivot_y - cam.y));
+}
+
 pub fn draw_evaluated_frame(
     canvas: &Canvas,
     eval: &EvaluatedFrame,
@@ -704,7 +781,7 @@ pub fn draw_evaluated_frame(
     mut gpu_ctx: Option<&mut DirectContext>,
 ) {
     let fctx = FrameDrawCtx {
-        frame: eval.frame,
+        frame_time: eval.frame_time,
         fps: eval.fps,
         scene_w: eval.width,
         scene_h: eval.height,
@@ -717,6 +794,9 @@ pub fn draw_evaluated_frame(
         None => canvas.clear(Color::TRANSPARENT),
     };
     canvas.scale((scale, scale));
+    if let Some(cam) = &eval.camera {
+        apply_camera(canvas, cam);
+    }
 
     for layer in &eval.layers {
         draw_layer(
@@ -938,7 +1018,28 @@ fn compute_layer_local_bounds(layer: &EvaluatedLayer, state: &mut ThreadDrawStat
         }
         EvaluatedLayerKind::Image { width, height, .. }
         | EvaluatedLayerKind::ImageSequence { width, height, .. }
-        | EvaluatedLayerKind::Video { width, height, .. } => Rect::from_wh(*width, *height),
+        | EvaluatedLayerKind::Video { width, height, .. }
+        | EvaluatedLayerKind::Lottie { width, height, .. } => Rect::from_wh(*width, *height),
+        EvaluatedLayerKind::MeshWarp { mesh, .. } => {
+            let pts: &[Point2] = match mesh {
+                EvaluatedMeshWarpMode::CoonsPatch { cubics, .. } => cubics.as_slice(),
+                EvaluatedMeshWarpMode::Grid { points, .. } => points.as_slice(),
+            };
+            if pts.is_empty() {
+                return None;
+            }
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for pt in pts {
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+            Rect::from_ltrb(min_x, min_y, max_x, max_y)
+        }
         EvaluatedLayerKind::Polygon { points, stroke, .. } => {
             if points.is_empty() {
                 return None;
@@ -1446,10 +1547,223 @@ fn draw_layer_local_content(
                 }
             }
         }
+        EvaluatedLayerKind::MeshWarp {
+            asset_id,
+            src_rect,
+            fill,
+            color_blend_mode,
+            mesh,
+        } => {
+            draw_mesh_warp(
+                canvas,
+                asset_id.as_deref(),
+                src_rect.as_ref(),
+                fill.as_ref(),
+                *color_blend_mode,
+                mesh,
+                fctx,
+                res_w,
+                res_h,
+                state,
+            );
+        }
+        EvaluatedLayerKind::Lottie {
+            asset_id,
+            width,
+            height,
+            fit,
+            radius,
+            source_time_sec,
+            explicit_frame,
+            overflow,
+        } => {
+            if *width > 0.0 && *height > 0.0 {
+                if let Some(inst) = state.get_lottie(asset_id, assets) {
+                    if let Some(lottie_frame) =
+                        inst.resolve_frame(*source_time_sec, *explicit_frame, *overflow)
+                    {
+                        let (tw, th) = match fit {
+                            FitMode::Fill => (
+                                (*width * fctx.scale).ceil().clamp(1.0, 4096.0) as u32,
+                                (*height * fctx.scale).ceil().clamp(1.0, 4096.0) as u32,
+                            ),
+                            FitMode::Contain => {
+                                let s = (*width / inst.nat_w).min(*height / inst.nat_h) * fctx.scale;
+                                (
+                                    (inst.nat_w * s).ceil().clamp(1.0, 4096.0) as u32,
+                                    (inst.nat_h * s).ceil().clamp(1.0, 4096.0) as u32,
+                                )
+                            }
+                            FitMode::Cover => {
+                                let s = (*width / inst.nat_w).max(*height / inst.nat_h) * fctx.scale;
+                                (
+                                    (inst.nat_w * s).ceil().clamp(1.0, 4096.0) as u32,
+                                    (inst.nat_h * s).ceil().clamp(1.0, 4096.0) as u32,
+                                )
+                            }
+                        };
+                        if let Some(img) = inst.render_to_image(tw, th, lottie_frame) {
+                            canvas.save();
+                            let rect = Rect::from_wh(*width, *height);
+                            if *radius > 0.0 {
+                                canvas.clip_rrect(
+                                    RRect::new_rect_xy(rect, *radius, *radius),
+                                    ClipOp::Intersect,
+                                    true,
+                                );
+                            } else {
+                                canvas.clip_rect(rect, ClipOp::Intersect, true);
+                            }
+                            draw_fitted_image(canvas, &img, *width, *height, *fit, None);
+                            canvas.restore();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if needs_save_layer {
         canvas.restore();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mesh_warp(
+    canvas: &Canvas,
+    asset_id: Option<&str>,
+    src_rect: Option<&EvaluatedSourceRect>,
+    fill: Option<&EvaluatedFill>,
+    color_blend_mode: BlendMode,
+    mesh: &EvaluatedMeshWarpMode,
+    fctx: FrameDrawCtx,
+    res_w: f32,
+    res_h: f32,
+    state: &mut ThreadDrawState,
+) {
+    let mut paint = Paint::default();
+    paint.set_anti_alias(true);
+    let mut has_shader = false;
+    let mut has_source = false;
+    let mut uv_rect = Rect::from_wh(res_w.max(1.0), res_h.max(1.0));
+
+    if let Some(aid) = asset_id {
+        if let Some(img) = state.raster_images.get(aid) {
+            let sampling =
+                SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear);
+            if let Some(sh) = img.to_shader((TileMode::Clamp, TileMode::Clamp), sampling, None) {
+                paint.set_shader(sh);
+                has_shader = true;
+                has_source = true;
+                uv_rect = match src_rect {
+                    Some(r) if r.width > 0.0 && r.height > 0.0 => {
+                        Rect::from_xywh(r.x, r.y, r.width, r.height)
+                    }
+                    _ => Rect::from_wh(img.width() as f32, img.height() as f32),
+                };
+            }
+        }
+    } else if let Some(f) = fill {
+        paint = make_fill_paint(f, fctx, res_w, res_h, state);
+        has_shader = paint.shader().is_some();
+        has_source = true;
+    } else {
+        paint.set_color(Color::WHITE);
+    }
+
+    match mesh {
+        EvaluatedMeshWarpMode::CoonsPatch {
+            cubics,
+            colors,
+            tex_coords,
+        } => {
+            let sk_cubics: [Point; 12] = std::array::from_fn(|i| Point::new(cubics[i].x, cubics[i].y));
+            let sk_colors: Option<[Color; 4]> =
+                colors.map(|cs| std::array::from_fn(|i| to_sk_color(cs[i])));
+            let sk_tex: Option<[Point; 4]> = if let Some(tc) = tex_coords {
+                Some(std::array::from_fn(|i| Point::new(tc[i].x, tc[i].y)))
+            } else if asset_id.is_some() {
+                Some([
+                    Point::new(uv_rect.left, uv_rect.top),
+                    Point::new(uv_rect.right, uv_rect.top),
+                    Point::new(uv_rect.right, uv_rect.bottom),
+                    Point::new(uv_rect.left, uv_rect.bottom),
+                ])
+            } else {
+                None
+            };
+            let mode = if !has_source && sk_colors.is_some() {
+                SkBlendMode::Dst
+            } else {
+                to_sk_blend(color_blend_mode)
+            };
+            canvas.draw_patch(&sk_cubics, sk_colors.as_ref(), sk_tex.as_ref(), mode, &paint);
+        }
+        EvaluatedMeshWarpMode::Grid {
+            cols,
+            rows,
+            points,
+            colors,
+        } => {
+            let cols_u = (*cols).max(1) as usize;
+            let rows_u = (*rows).max(1) as usize;
+            let stride = cols_u + 1;
+            let expected = stride * (rows_u + 1);
+            if points.len() != expected || expected > u16::MAX as usize {
+                return;
+            }
+
+            let mut positions = Vec::with_capacity(expected);
+            let mut texs = Vec::with_capacity(expected);
+            for r in 0..=rows_u {
+                let v = (r as f32) / (rows_u as f32);
+                let ty = uv_rect.top + v * uv_rect.height();
+                for c in 0..=cols_u {
+                    let u = (c as f32) / (cols_u as f32);
+                    let tx = uv_rect.left + u * uv_rect.width();
+                    let pt = &points[r * stride + c];
+                    positions.push(Point::new(pt.x, pt.y));
+                    texs.push(Point::new(tx, ty));
+                }
+            }
+
+            let (sk_colors, mode): (Vec<Color>, SkBlendMode) = if let Some(cs) = colors {
+                if cs.len() != expected {
+                    return;
+                }
+                let cols_vec = cs.iter().map(|c| to_sk_color(*c)).collect();
+                let m = if has_source {
+                    to_sk_blend(color_blend_mode)
+                } else {
+                    SkBlendMode::Dst
+                };
+                (cols_vec, m)
+            } else if has_shader {
+                (vec![Color::WHITE; expected], SkBlendMode::Modulate)
+            } else {
+                (vec![paint.color(); expected], SkBlendMode::Dst)
+            };
+
+            let mut indices = Vec::with_capacity(cols_u * rows_u * 6);
+            for r in 0..rows_u {
+                for c in 0..cols_u {
+                    let i00 = (r * stride + c) as u16;
+                    let i10 = i00 + 1;
+                    let i01 = ((r + 1) * stride + c) as u16;
+                    let i11 = i01 + 1;
+                    indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+                }
+            }
+
+            let verts = Vertices::new_copy(
+                VertexMode::Triangles,
+                &positions,
+                &texs,
+                &sk_colors,
+                Some(&indices),
+            );
+            canvas.draw_vertices(&verts, mode, &paint);
+        }
     }
 }
 

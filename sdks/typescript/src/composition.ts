@@ -13,6 +13,7 @@ import type {
   AudioTrack,
   BackendPreference,
   BlendMode,
+  CameraSpec,
   ClipSpec,
   ColorAdjustSpec,
   ColorInput,
@@ -31,6 +32,8 @@ import type {
   LayerNode,
   MatteMode,
   MatteSpec,
+  MeshWarpMode,
+  MotionBlurSpec,
   NumberOrAnim,
   OutlineFilterSpec,
   OutputSpec,
@@ -266,6 +269,53 @@ export interface SpriteSheetInput {
   cellIndex: NumberOrAnim;
 }
 
+export interface MotionBlurInput {
+  samples?: number;
+  shutterAngle?: number;
+  shutterPhase?: number;
+}
+
+export interface CameraInput {
+  x?: NumberOrAnim;
+  y?: NumberOrAnim;
+  z?: NumberOrAnim;
+  zoom?: NumberOrAnim;
+  rotation?: NumberOrAnim;
+  rotateX?: NumberOrAnim;
+  rotateY?: NumberOrAnim;
+  perspective?: NumberOrAnim;
+  pivotX?: NumberOrAnim;
+  pivotY?: NumberOrAnim;
+}
+
+export type MeshWarpInput =
+  | {
+      mode: 'coons_patch';
+      cubics: [
+        Point2Input,
+        Point2Input,
+        Point2Input,
+        Point2Input,
+        Point2Input,
+        Point2Input,
+        Point2Input,
+        Point2Input,
+        Point2Input,
+        Point2Input,
+        Point2Input,
+        Point2Input,
+      ];
+      colors?: [ColorOrAnim, ColorOrAnim, ColorOrAnim, ColorOrAnim];
+      texCoords?: [Point2, Point2, Point2, Point2];
+    }
+  | {
+      mode: 'grid';
+      cols: number;
+      rows: number;
+      points: Point2Input[];
+      colors?: ColorOrAnim[];
+    };
+
 export interface CommonLayerProps {
   id?: string;
   x?: NumberOrAnim;
@@ -291,6 +341,7 @@ export interface CommonLayerProps {
   shader?: SkslShaderInput;
   clip?: ClipInput;
   matte?: MatteInput;
+  motionBlur?: MotionBlurInput | boolean;
   cacheKey?: string;
 }
 
@@ -571,6 +622,60 @@ function toShadow(sh: ShadowInput | undefined, duration: number): DropShadowSpec
   };
 }
 
+function toMotionBlur(mb: MotionBlurInput | boolean | null | undefined): MotionBlurSpec | null {
+  if (mb === undefined || mb === null || mb === false) return null;
+  if (mb === true) {
+    return { samples: 8, shutter_angle: 180, shutter_phase: -90 };
+  }
+  return {
+    samples: mb.samples ?? 8,
+    shutter_angle: mb.shutterAngle ?? 180,
+    shutter_phase: mb.shutterPhase ?? -90,
+  };
+}
+
+function toMeshWarpMode(mesh: MeshWarpInput, duration: number): MeshWarpMode {
+  if (mesh.mode === 'coons_patch') {
+    const cubics = mesh.cubics.map((pt) => toAnimPoint(pt, duration)) as [
+      AnimatedPoint2,
+      AnimatedPoint2,
+      AnimatedPoint2,
+      AnimatedPoint2,
+      AnimatedPoint2,
+      AnimatedPoint2,
+      AnimatedPoint2,
+      AnimatedPoint2,
+      AnimatedPoint2,
+      AnimatedPoint2,
+      AnimatedPoint2,
+      AnimatedPoint2,
+    ];
+    const colors = mesh.colors
+      ? (mesh.colors.map((c) => toAnimColor(c, { r: 255, g: 255, b: 255, a: 255 })) as [
+          AnimatedColor,
+          AnimatedColor,
+          AnimatedColor,
+          AnimatedColor,
+        ])
+      : null;
+    return {
+      mode: 'coons_patch',
+      cubics,
+      colors,
+      tex_coords: mesh.texCoords ?? null,
+    };
+  }
+  return {
+    mode: 'grid',
+    cols: mesh.cols,
+    rows: mesh.rows,
+    points: mesh.points.map((pt) => toAnimPoint(pt, duration)),
+    colors: mesh.colors
+      ? mesh.colors.map((c) => toAnimColor(c, { r: 255, g: 255, b: 255, a: 255 }))
+      : null,
+  };
+}
+
 export class SequenceBuilder {
   private readonly layers: LayerNode[];
   private readonly from: number;
@@ -645,6 +750,7 @@ export class SequenceBuilder {
       filter,
       clip: toClip(props.clip, this.duration),
       matte: this.buildMatte(props.matte),
+      motion_blur: toMotionBlur(props.motionBlur),
     };
   }
 
@@ -883,6 +989,60 @@ export class SequenceBuilder {
     return this;
   }
 
+  meshWarp(
+    props: CommonLayerProps & {
+      assetId?: string;
+      srcRect?: SourceRectInput;
+      fill?: FillInput;
+      colorBlendMode?: BlendMode;
+      mesh: MeshWarpInput;
+    },
+  ): this {
+    this.layers.push({
+      ...this.buildCommon(props),
+      kind: {
+        type: 'mesh_warp',
+        asset_id: props.assetId ?? null,
+        src_rect: toSourceRect(props.srcRect, this.duration),
+        fill: toPaintFill(props.fill, this.duration),
+        color_blend_mode: props.colorBlendMode ?? 'modulate',
+        mesh: toMeshWarpMode(props.mesh, this.duration),
+      },
+    });
+    return this;
+  }
+
+  lottie(
+    props: CommonLayerProps & {
+      assetId: string;
+      width: NumberOrAnim;
+      height: NumberOrAnim;
+      fit?: FitMode;
+      radius?: NumberOrAnim;
+      trimStartSec?: number;
+      playbackRate?: number;
+      frame?: NumberOrAnim;
+      overflow?: VideoOverflow;
+    },
+  ): this {
+    this.layers.push({
+      ...this.buildCommon(props),
+      kind: {
+        type: 'lottie',
+        asset_id: props.assetId,
+        width: toAnimNum(props.width, 0, this.duration),
+        height: toAnimNum(props.height, 0, this.duration),
+        fit: props.fit ?? 'contain',
+        radius: toAnimNum(props.radius, 0, this.duration),
+        trim_start_sec: props.trimStartSec ?? 0,
+        playback_rate: props.playbackRate ?? 1,
+        frame: props.frame !== undefined ? toAnimNum(props.frame, 0, this.duration) : null,
+        overflow: props.overflow ?? 'hold',
+      },
+    });
+    return this;
+  }
+
   group(props: CommonLayerProps, buildChildren: (childSeq: SequenceBuilder) => void): this {
     const children: LayerNode[] = [];
     buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId));
@@ -920,10 +1080,13 @@ export class Composition {
       total_frames: spec.totalFrames,
       background:
         spec.background === undefined || spec.background === null ? null : parseColor(spec.background),
+      camera: null,
+      motion_blur: null,
       fonts: [],
       images: [],
       image_sequences: [],
       videos: [],
+      lotties: [],
       audio_tracks: [],
       frame_keys: null,
       layers: [],
@@ -932,6 +1095,33 @@ export class Composition {
 
   background(color: ColorInput | null): this {
     this.doc.background = color === null ? null : parseColor(color);
+    return this;
+  }
+
+  camera(cam: CameraInput | null): this {
+    if (cam === null) {
+      this.doc.camera = null;
+      return this;
+    }
+    const dur = this.doc.total_frames;
+    const spec: CameraSpec = {
+      x: toAnimNum(cam.x, 0, dur),
+      y: toAnimNum(cam.y, 0, dur),
+      z: toAnimNum(cam.z, 0, dur),
+      zoom: toAnimNum(cam.zoom, 1, dur),
+      rotation_deg: toAnimNum(cam.rotation, 0, dur),
+      rotate_x_deg: toAnimNum(cam.rotateX, 0, dur),
+      rotate_y_deg: toAnimNum(cam.rotateY, 0, dur),
+      perspective: toAnimNum(cam.perspective, 1000, dur),
+      pivot_x: cam.pivotX !== undefined ? toAnimNum(cam.pivotX, 0, dur) : null,
+      pivot_y: cam.pivotY !== undefined ? toAnimNum(cam.pivotY, 0, dur) : null,
+    };
+    this.doc.camera = spec;
+    return this;
+  }
+
+  motionBlur(mb: MotionBlurInput | boolean | null): this {
+    this.doc.motion_blur = toMotionBlur(mb);
     return this;
   }
 
@@ -973,10 +1163,19 @@ export class Composition {
     return this;
   }
 
+  lottie(id: string, filePath: string): this {
+    this.doc.lotties.push({ id, path: path.resolve(filePath) });
+    return this;
+  }
+
   audio(track: {
     path: string;
     startFrame?: number;
-    volume?: number;
+    volume?: NumberOrAnim;
+    pan?: NumberOrAnim;
+    lowpassHz?: NumberOrAnim;
+    highpassHz?: NumberOrAnim;
+    filterQ?: number;
     trimStartSec?: number;
     durationSec?: number;
     fadeInSec?: number;
@@ -984,10 +1183,15 @@ export class Composition {
     playbackRate?: number;
     loopAudio?: boolean;
   }): this {
+    const dur = this.doc.total_frames;
     const t: AudioTrack = {
       path: path.resolve(track.path),
       start_frame: track.startFrame ?? 0,
-      volume: track.volume ?? 1,
+      volume: toAnimNum(track.volume, 1, dur),
+      pan: toAnimNum(track.pan, 0, dur),
+      lowpass_hz: track.lowpassHz !== undefined ? toAnimNum(track.lowpassHz, 0, dur) : null,
+      highpass_hz: track.highpassHz !== undefined ? toAnimNum(track.highpassHz, 0, dur) : null,
+      filter_q: track.filterQ ?? Math.SQRT1_2,
       trim_start_sec: track.trimStartSec ?? 0,
       duration_sec: track.durationSec ?? null,
       fade_in_sec: track.fadeInSec ?? 0,

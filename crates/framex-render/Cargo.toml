@@ -8,6 +8,7 @@ license.workspace = true
 framex-ir.workspace = true
 thiserror.workspace = true
 lru.workspace = true
+thorvg-sys = { version = "0.4.0", default-features = false, features = ["vendored", "lottie", "png", "fonts", "threads"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 skia-safe = { version = "0.159.0", features = ["ganesh", "metal", "svg", "textlayout", "webp"] }

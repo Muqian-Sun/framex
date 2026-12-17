@@ -226,12 +226,35 @@ pub struct VideoAsset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LottieAsset {
+    pub id: String,
+    pub path: String,
+}
+
+fn default_filter_q() -> f64 {
+    std::f64::consts::FRAC_1_SQRT_2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioTrack {
     pub path: String,
     #[serde(default)]
     pub start_frame: u32,
-    #[serde(default = "default_one")]
-    pub volume: f64,
+    /// Animatable linear gain multiplier (>= 0.0, default 1.0). Evaluated in track-local frames.
+    #[serde(default = "anim_one")]
+    pub volume: AnimatedNumber,
+    /// Animatable stereo pan in [-1.0 (full left), 0.0 (center), 1.0 (full right)].
+    #[serde(default = "anim_zero")]
+    pub pan: AnimatedNumber,
+    /// Optional animatable low-pass biquad cutoff frequency in Hz.
+    #[serde(default)]
+    pub lowpass_hz: Option<AnimatedNumber>,
+    /// Optional animatable high-pass biquad cutoff frequency in Hz.
+    #[serde(default)]
+    pub highpass_hz: Option<AnimatedNumber>,
+    /// Biquad resonance Q factor (default Butterworth 1/sqrt(2) ≈ 0.7071).
+    #[serde(default = "default_filter_q")]
+    pub filter_q: f64,
     #[serde(default)]
     pub trim_start_sec: f64,
     pub duration_sec: Option<f64>,
@@ -243,6 +266,94 @@ pub struct AudioTrack {
     pub playback_rate: f64,
     #[serde(default)]
     pub loop_audio: bool,
+}
+
+fn anim_default_perspective() -> AnimatedNumber {
+    AnimatedNumber::constant(1000.0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CameraSpec {
+    /// World X coordinate centered in viewport (0.0 = default scene center).
+    #[serde(default = "anim_zero")]
+    pub x: AnimatedNumber,
+    /// World Y coordinate centered in viewport (0.0 = default scene center).
+    #[serde(default = "anim_zero")]
+    pub y: AnimatedNumber,
+    /// Camera Z offset along view axis (+z pulls back when perspective > 0).
+    #[serde(default = "anim_zero")]
+    pub z: AnimatedNumber,
+    /// Camera zoom multiplier (> 0.0, default 1.0).
+    #[serde(default = "anim_one")]
+    pub zoom: AnimatedNumber,
+    /// Camera roll angle in degrees (positive = clockwise camera roll).
+    #[serde(default = "anim_zero")]
+    pub rotation_deg: AnimatedNumber,
+    /// Camera 2.5D pitch angle in degrees.
+    #[serde(default = "anim_zero")]
+    pub rotate_x_deg: AnimatedNumber,
+    /// Camera 2.5D yaw angle in degrees.
+    #[serde(default = "anim_zero")]
+    pub rotate_y_deg: AnimatedNumber,
+    /// Perspective focal distance in logical px (default 1000.0; 0.0 = orthographic).
+    #[serde(default = "anim_default_perspective")]
+    pub perspective: AnimatedNumber,
+    /// Optional viewport pivot X in logical px (defaults to `scene.width / 2.0`).
+    #[serde(default)]
+    pub pivot_x: Option<AnimatedNumber>,
+    /// Optional viewport pivot Y in logical px (defaults to `scene.height / 2.0`).
+    #[serde(default)]
+    pub pivot_y: Option<AnimatedNumber>,
+}
+
+impl Default for CameraSpec {
+    fn default() -> Self {
+        Self {
+            x: anim_zero(),
+            y: anim_zero(),
+            z: anim_zero(),
+            zoom: anim_one(),
+            rotation_deg: anim_zero(),
+            rotate_x_deg: anim_zero(),
+            rotate_y_deg: anim_zero(),
+            perspective: anim_default_perspective(),
+            pivot_x: None,
+            pivot_y: None,
+        }
+    }
+}
+
+fn default_mb_samples() -> u32 {
+    8
+}
+fn default_shutter_angle() -> f64 {
+    180.0
+}
+fn default_shutter_phase() -> f64 {
+    -90.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MotionBlurSpec {
+    /// Number of temporal sub-frame samples per output frame (2..=32, default 8).
+    #[serde(default = "default_mb_samples")]
+    pub samples: u32,
+    /// Cinema shutter angle in degrees ((0, 360], default 180.0 = half-frame exposure).
+    #[serde(default = "default_shutter_angle")]
+    pub shutter_angle: f64,
+    /// Shutter phase offset in degrees (default -90.0 = centered on frame when shutter_angle = 180).
+    #[serde(default = "default_shutter_phase")]
+    pub shutter_phase: f64,
+}
+
+impl Default for MotionBlurSpec {
+    fn default() -> Self {
+        Self {
+            samples: default_mb_samples(),
+            shutter_angle: default_shutter_angle(),
+            shutter_phase: default_shutter_phase(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -365,6 +476,7 @@ pub enum BlendMode {
     Difference,
     Exclusion,
     Plus,
+    Modulate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -677,6 +789,35 @@ pub struct SpriteSheetSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum MeshWarpMode {
+    /// Skia Coons Patch defined by 12 cubic control points clockwise from top-left:
+    /// [TL, top_c1, top_c2, TR, right_c1, right_c2, BR, bottom_c1, bottom_c2, BL, left_c1, left_c2].
+    CoonsPatch {
+        cubics: [AnimatedPoint2; 12],
+        #[serde(default)]
+        colors: Option<[AnimatedColor; 4]>,
+        /// Optional 4 source texture coordinates (TL, TR, BR, BL) in image/shader pixel space.
+        #[serde(default)]
+        tex_coords: Option<[Point2; 4]>,
+    },
+    /// Regular `(cols + 1) * (rows + 1)` row-major deformed vertex grid rendered as a triangle mesh.
+    Grid {
+        cols: u32,
+        rows: u32,
+        /// Row-major control vertices of length `(cols + 1) * (rows + 1)`.
+        points: Vec<AnimatedPoint2>,
+        /// Optional per-vertex colors of length `(cols + 1) * (rows + 1)`.
+        #[serde(default)]
+        colors: Option<Vec<AnimatedColor>>,
+    },
+}
+
+fn default_mesh_blend() -> BlendMode {
+    BlendMode::Modulate
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LayerKind {
     Group {
@@ -797,6 +938,42 @@ pub enum LayerKind {
         #[serde(default = "default_one")]
         audio_volume: f64,
     },
+    /// 2D non-rigid Mesh Warp / Coons Patch deformation (`draw_patch` / `draw_vertices`).
+    MeshWarp {
+        /// Optional image asset ID from `scene.images` mapped onto the deformed mesh.
+        #[serde(default)]
+        asset_id: Option<String>,
+        /// Optional explicit source crop rectangle inside `asset_id` (in source image pixels).
+        #[serde(default)]
+        src_rect: Option<SourceRectSpec>,
+        /// Optional procedural fill (solid, gradient, ImagePattern, or SkSL) when `asset_id` is None.
+        #[serde(default)]
+        fill: Option<PaintFill>,
+        /// Blend mode combining texture/fill with optional vertex/corner colors (default: Modulate).
+        #[serde(default = "default_mesh_blend")]
+        color_blend_mode: BlendMode,
+        /// Mesh geometry: 12-point Coons Patch or `(cols + 1) x (rows + 1)` Grid.
+        mesh: MeshWarpMode,
+    },
+    /// Cross-platform native Lottie vector animation layer (rendered via vendored ThorVG 1.1.2).
+    Lottie {
+        asset_id: String,
+        width: AnimatedNumber,
+        height: AnimatedNumber,
+        #[serde(default)]
+        fit: FitMode,
+        #[serde(default = "anim_zero")]
+        radius: AnimatedNumber,
+        #[serde(default)]
+        trim_start_sec: f64,
+        #[serde(default = "default_one")]
+        playback_rate: f64,
+        /// Optional explicit animated Lottie frame index (0-based, fractional supported).
+        #[serde(default)]
+        frame: Option<AnimatedNumber>,
+        #[serde(default)]
+        overflow: VideoOverflow,
+    },
 }
 
 fn empty_anim_str() -> AnimatedString {
@@ -831,6 +1008,8 @@ pub struct LayerNode {
     pub clip: Option<ClipSpec>,
     #[serde(default)]
     pub matte: Option<MatteSpec>,
+    #[serde(default)]
+    pub motion_blur: Option<MotionBlurSpec>,
     pub kind: LayerKind,
 }
 
@@ -847,6 +1026,12 @@ pub struct SceneDocument {
     pub total_frames: u32,
     /// `None` renders onto a transparent canvas (required for Alpha Video / transparent PNG).
     pub background: Option<ColorRgba>,
+    /// Optional scene-level 2D/2.5D camera transform.
+    #[serde(default)]
+    pub camera: Option<CameraSpec>,
+    /// Optional scene-level cinema shutter-angle motion blur.
+    #[serde(default)]
+    pub motion_blur: Option<MotionBlurSpec>,
     #[serde(default)]
     pub fonts: Vec<FontAsset>,
     #[serde(default)]
@@ -855,6 +1040,8 @@ pub struct SceneDocument {
     pub image_sequences: Vec<ImageSequenceAsset>,
     #[serde(default)]
     pub videos: Vec<VideoAsset>,
+    #[serde(default)]
+    pub lotties: Vec<LottieAsset>,
     #[serde(default)]
     pub audio_tracks: Vec<AudioTrack>,
     /// Optional per-frame deterministic dedup keys (length == total_frames).

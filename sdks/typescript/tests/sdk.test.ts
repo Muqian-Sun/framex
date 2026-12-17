@@ -436,3 +436,175 @@ test('TypeScript SDK P0 #1-#5: 2.5D/CornerPin, Inverted Clip/Luma Matte, Sprite/
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('TypeScript SDK P1 #6-#9: MeshWarp (CoonsPatch & Grid), ThorVG Lottie, Camera + MotionBlur, Dynamic Audio DSP', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-p1-'));
+  const session = new FramexSession();
+  try {
+    const texPath = path.join(tmp, 'tex.png');
+    await new Composition({ id: 'tex', width: 64, height: 64, fps: 30, totalFrames: 2, background: '#38BDF8', session })
+      .still(texPath, { frame: 0 });
+
+    const wavPath = path.join(tmp, 'tone.wav');
+    writeWav(wavPath, 1.0, 48000);
+
+    const lottiePath = path.join(tmp, 'slide.json');
+    fs.writeFileSync(
+      lottiePath,
+      JSON.stringify({
+        v: '5.5.2',
+        fr: 30,
+        ip: 0,
+        op: 30,
+        w: 160,
+        h: 160,
+        nm: 'ts_lot',
+        ddd: 0,
+        assets: [],
+        layers: [
+          {
+            ddd: 0,
+            ind: 1,
+            ty: 4,
+            nm: 'box',
+            sr: 1,
+            ks: {
+              o: { a: 0, k: 100 },
+              r: { a: 0, k: 0 },
+              p: {
+                a: 1,
+                k: [
+                  { t: 0, s: [30, 80, 0], e: [130, 80, 0], i: { x: 1, y: 1 }, o: { x: 0, y: 0 } },
+                  { t: 29, s: [130, 80, 0] },
+                ],
+              },
+              a: { a: 0, k: [0, 0, 0] },
+              s: { a: 0, k: [100, 100, 100] },
+            },
+            ao: 0,
+            shapes: [
+              {
+                ty: 'gr',
+                it: [
+                  { ty: 'rc', d: 1, s: { a: 0, k: [36, 36] }, p: { a: 0, k: [0, 0] }, r: { a: 0, k: 4 } },
+                  { ty: 'fl', c: { a: 0, k: [0.98, 0.45, 0.08, 1] }, o: { a: 0, k: 100 } },
+                  { ty: 'tr', p: { a: 0, k: [0, 0] }, a: { a: 0, k: [0, 0] }, s: { a: 0, k: [100, 100] }, r: { a: 0, k: 0 }, o: { a: 0, k: 100 } },
+                ],
+              },
+            ],
+            ip: 0,
+            op: 30,
+            st: 0,
+          },
+        ],
+      }),
+    );
+
+    const badLottiePath = path.join(tmp, 'bad.json');
+    fs.writeFileSync(badLottiePath, '{ invalid json }');
+    const badLotComp = new Composition({ id: 'bad-lot', width: 320, height: 180, fps: 30, totalFrames: 6, session })
+      .lottie('bad', badLottiePath);
+    await assert.rejects(
+      () => badLotComp.validate(),
+      (err: unknown) => err instanceof FramexError && err.diagnostics.some((d) => d.code === 'INVALID_LOTTIE_ASSET'),
+    );
+
+    const comp = new Composition({
+      id: 'TsP1Showcase',
+      width: 640,
+      height: 360,
+      fps: 30,
+      totalFrames: 12,
+      background: '#0B1120',
+      session,
+    })
+      .image('tex', texPath)
+      .lottie('badge', lottiePath)
+      .camera({
+        x: anim.interpolate([0, 11], [-20, 20]),
+        zoom: anim.interpolate([0, 11], [1.0, 1.15]),
+        rotateY: anim.interpolate([0, 11], [-6, 6]),
+        perspective: 900,
+      })
+      .motionBlur({ samples: 6, shutterAngle: 180, shutterPhase: -90 })
+      .audio({
+        path: wavPath,
+        volume: anim.interpolate([0, 6, 11], [0.9, 0.2, 0.8]),
+        pan: anim.interpolate([0, 11], [-1.0, 1.0]),
+        lowpassHz: anim.interpolate([0, 11], [500, 6000]),
+        highpassHz: 100,
+      })
+      .sequence(0, 12, (s) => {
+        // P1-6a: Coons Patch curved banner
+        s.meshWarp({
+          assetId: 'tex',
+          mesh: {
+            mode: 'coons_patch',
+            cubics: [
+              [40, 40],
+              [120, anim.interpolate([0, 11], [10, 90])],
+              [200, anim.interpolate([0, 11], [90, 10])],
+              [280, 40],
+              [280, 90],
+              [280, 140],
+              [280, 190],
+              [200, 190],
+              [120, 190],
+              [40, 190],
+              [40, 140],
+              [40, 90],
+            ],
+          },
+        });
+        // P1-6b: 2x2 Grid Warp
+        s.meshWarp({
+          fill: '#EC4899',
+          mesh: {
+            mode: 'grid',
+            cols: 2,
+            rows: 2,
+            points: [
+              [340, 40], [460, 40], [580, 40],
+              [340, 115], [anim.interpolate([0, 11], [430, 510]), 115], [580, 115],
+              [340, 190], [460, 190], [580, 190],
+            ],
+          },
+        });
+        // P1-7: Cross-platform ThorVG Lottie layer
+        s.lottie({
+          assetId: 'badge',
+          x: 240,
+          y: 200,
+          width: 140,
+          height: 140,
+          overflow: 'loop',
+        });
+        // P1-8: Fast bar with explicit per-layer motionBlur spec
+        s.rect({
+          x: anim.interpolate([0, 11], [40, 560]),
+          y: 310,
+          width: 40,
+          height: 24,
+          fill: '#FACC15',
+          motionBlur: true,
+        });
+      });
+
+    await comp.validate();
+    const outMp4 = path.join(tmp, 'p1_ts.mp4');
+    const res = await comp.render({
+      outputs: [{ path: outMp4, codec: 'h264', encoder: { mode: 'software' }, preset: 'ultrafast' }],
+    });
+    assert.equal(res.frames_rendered, 12);
+    assert.ok(fs.existsSync(outMp4) && fs.statSync(outMp4).size > 2000);
+    const probeOut = execFileSync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'compact', outMp4],
+      { encoding: 'utf8' },
+    );
+    assert.ok(probeOut.includes('codec_type=video') && probeOut.includes('codec_type=audio'));
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

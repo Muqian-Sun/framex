@@ -408,6 +408,58 @@ def _to_shadow(shadow: dict[str, Any] | None, duration: int) -> dict[str, Any] |
     }
 
 
+def _to_motion_blur(mb: dict[str, Any] | bool | None) -> dict[str, Any] | None:
+    if mb is None or mb is False:
+        return None
+    if mb is True:
+        return {"samples": 8, "shutter_angle": 180.0, "shutter_phase": -90.0}
+    return {
+        "samples": int(mb.get("samples", 8)),
+        "shutter_angle": float(mb.get("shutter_angle", 180.0)),
+        "shutter_phase": float(mb.get("shutter_phase", -90.0)),
+    }
+
+
+def _to_mesh_warp_mode(mesh: dict[str, Any], duration: int) -> dict[str, Any]:
+    mode = str(mesh["mode"])
+    if mode == "coons_patch":
+        cubics = [_to_anim_point(pt, duration) for pt in mesh["cubics"]]
+        raw_colors = mesh.get("colors")
+        colors = (
+            [_to_anim_color(c, {"r": 255, "g": 255, "b": 255, "a": 255}) for c in raw_colors]
+            if raw_colors is not None
+            else None
+        )
+        raw_tc = mesh.get("tex_coords")
+        tex_coords = (
+            [
+                {"x": float(p["x"]), "y": float(p["y"])} if isinstance(p, dict) else {"x": float(p[0]), "y": float(p[1])}
+                for p in raw_tc
+            ]
+            if raw_tc is not None
+            else None
+        )
+        return {
+            "mode": "coons_patch",
+            "cubics": cubics,
+            "colors": colors,
+            "tex_coords": tex_coords,
+        }
+    raw_colors = mesh.get("colors")
+    colors = (
+        [_to_anim_color(c, {"r": 255, "g": 255, "b": 255, "a": 255}) for c in raw_colors]
+        if raw_colors is not None
+        else None
+    )
+    return {
+        "mode": "grid",
+        "cols": int(mesh["cols"]),
+        "rows": int(mesh["rows"]),
+        "points": [_to_anim_point(pt, duration) for pt in mesh["points"]],
+        "colors": colors,
+    }
+
+
 class SequenceBuilder:
     def __init__(self, layers: list[dict[str, Any]], from_frame: int, duration: int, next_id: Callable[[], str]) -> None:
         self._layers = layers
@@ -464,6 +516,7 @@ class SequenceBuilder:
         shader: dict[str, Any] | None = None,
         clip: dict[str, Any] | None = None,
         matte: dict[str, Any] | None = None,
+        motion_blur: dict[str, Any] | bool | None = None,
         cache_key: str | None = None,
     ) -> dict[str, Any]:
         flt = None
@@ -502,6 +555,7 @@ class SequenceBuilder:
             "filter": flt,
             "clip": _to_clip(clip, self._duration),
             "matte": self._build_matte(matte),
+            "motion_blur": _to_motion_blur(motion_blur),
         }
 
     def rect(
@@ -733,6 +787,58 @@ class SequenceBuilder:
         self._layers.append(node)
         return self
 
+    def mesh_warp(
+        self,
+        *,
+        mesh: dict[str, Any],
+        asset_id: str | None = None,
+        src_rect: dict[str, Any] | None = None,
+        fill: Any = None,
+        color_blend_mode: str = "modulate",
+        **common: Any,
+    ) -> SequenceBuilder:
+        node = self._common(**common)
+        node["kind"] = {
+            "type": "mesh_warp",
+            "asset_id": asset_id,
+            "src_rect": _to_source_rect(src_rect, self._duration),
+            "fill": _to_paint_fill(fill, self._duration),
+            "color_blend_mode": color_blend_mode,
+            "mesh": _to_mesh_warp_mode(mesh, self._duration),
+        }
+        self._layers.append(node)
+        return self
+
+    def lottie(
+        self,
+        *,
+        asset_id: str,
+        width: NumberOrAnim,
+        height: NumberOrAnim,
+        fit: str = "contain",
+        radius: NumberOrAnim = 0.0,
+        trim_start_sec: float = 0.0,
+        playback_rate: float = 1.0,
+        frame: NumberOrAnim | None = None,
+        overflow: str = "hold",
+        **common: Any,
+    ) -> SequenceBuilder:
+        node = self._common(**common)
+        node["kind"] = {
+            "type": "lottie",
+            "asset_id": asset_id,
+            "width": _to_anim_num(width, 0.0, self._duration),
+            "height": _to_anim_num(height, 0.0, self._duration),
+            "fit": fit,
+            "radius": _to_anim_num(radius, 0.0, self._duration),
+            "trim_start_sec": float(trim_start_sec),
+            "playback_rate": float(playback_rate),
+            "frame": _to_anim_num(frame, 0.0, self._duration) if frame is not None else None,
+            "overflow": overflow,
+        }
+        self._layers.append(node)
+        return self
+
     def group(
         self,
         build_children: Callable[[SequenceBuilder], None] | None = None,
@@ -773,10 +879,13 @@ class Composition:
             "fps": float(fps),
             "total_frames": int(total_frames),
             "background": parse_color(background) if background is not None else None,
+            "camera": None,
+            "motion_blur": None,
             "fonts": [],
             "images": [],
             "image_sequences": [],
             "videos": [],
+            "lotties": [],
             "audio_tracks": [],
             "frame_keys": None,
             "layers": [],
@@ -784,6 +893,57 @@ class Composition:
 
     def background(self, color: ColorInput | None) -> Composition:
         self._doc["background"] = parse_color(color) if color is not None else None
+        return self
+
+    def camera(
+        self,
+        *,
+        x: NumberOrAnim = 0.0,
+        y: NumberOrAnim = 0.0,
+        z: NumberOrAnim = 0.0,
+        zoom: NumberOrAnim = 1.0,
+        rotation: NumberOrAnim = 0.0,
+        rotate_x: NumberOrAnim = 0.0,
+        rotate_y: NumberOrAnim = 0.0,
+        perspective: NumberOrAnim = 1000.0,
+        pivot_x: NumberOrAnim | None = None,
+        pivot_y: NumberOrAnim | None = None,
+        enabled: bool = True,
+    ) -> Composition:
+        if not enabled:
+            self._doc["camera"] = None
+            return self
+        dur = int(self._doc["total_frames"])
+        self._doc["camera"] = {
+            "x": _to_anim_num(x, 0.0, dur),
+            "y": _to_anim_num(y, 0.0, dur),
+            "z": _to_anim_num(z, 0.0, dur),
+            "zoom": _to_anim_num(zoom, 1.0, dur),
+            "rotation_deg": _to_anim_num(rotation, 0.0, dur),
+            "rotate_x_deg": _to_anim_num(rotate_x, 0.0, dur),
+            "rotate_y_deg": _to_anim_num(rotate_y, 0.0, dur),
+            "perspective": _to_anim_num(perspective, 1000.0, dur),
+            "pivot_x": _to_anim_num(pivot_x, 0.0, dur) if pivot_x is not None else None,
+            "pivot_y": _to_anim_num(pivot_y, 0.0, dur) if pivot_y is not None else None,
+        }
+        return self
+
+    def motion_blur(
+        self,
+        *,
+        samples: int = 8,
+        shutter_angle: float = 180.0,
+        shutter_phase: float = -90.0,
+        enabled: bool = True,
+    ) -> Composition:
+        if not enabled:
+            self._doc["motion_blur"] = None
+        else:
+            self._doc["motion_blur"] = {
+                "samples": int(samples),
+                "shutter_angle": float(shutter_angle),
+                "shutter_phase": float(shutter_phase),
+            }
         return self
 
     def font(self, family: str, file_path: str | Path) -> Composition:
@@ -825,12 +985,20 @@ class Composition:
         self._doc["videos"].append({"id": asset_id, "path": str(Path(file_path).resolve())})
         return self
 
+    def lottie(self, asset_id: str, file_path: str | Path) -> Composition:
+        self._doc["lotties"].append({"id": asset_id, "path": str(Path(file_path).resolve())})
+        return self
+
     def audio(
         self,
         file_path: str | Path,
         *,
         start_frame: int = 0,
-        volume: float = 1.0,
+        volume: NumberOrAnim = 1.0,
+        pan: NumberOrAnim = 0.0,
+        lowpass_hz: NumberOrAnim | None = None,
+        highpass_hz: NumberOrAnim | None = None,
+        filter_q: float = 0.7071067811865476,
         trim_start_sec: float = 0.0,
         duration_sec: float | None = None,
         fade_in_sec: float = 0.0,
@@ -838,11 +1006,16 @@ class Composition:
         playback_rate: float = 1.0,
         loop_audio: bool = False,
     ) -> Composition:
+        dur = int(self._doc["total_frames"])
         self._doc["audio_tracks"].append(
             {
                 "path": str(Path(file_path).resolve()),
                 "start_frame": int(start_frame),
-                "volume": float(volume),
+                "volume": _to_anim_num(volume, 1.0, dur),
+                "pan": _to_anim_num(pan, 0.0, dur),
+                "lowpass_hz": _to_anim_num(lowpass_hz, 0.0, dur) if lowpass_hz is not None else None,
+                "highpass_hz": _to_anim_num(highpass_hz, 0.0, dur) if highpass_hz is not None else None,
+                "filter_q": float(filter_q),
                 "trim_start_sec": float(trim_start_sec),
                 "duration_sec": float(duration_sec) if duration_sec is not None else None,
                 "fade_in_sec": float(fade_in_sec),

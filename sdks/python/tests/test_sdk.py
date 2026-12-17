@@ -303,6 +303,148 @@ class TestFramexPythonSdk(unittest.TestCase):
                 self.assertEqual(res["frames_rendered"], 12)
                 self.assertTrue(out_mp4.is_file() and out_mp4.stat().st_size > 1500)
 
+    def test_p1_mesh_warp_lottie_camera_motion_blur_and_audio_dsp(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="framex-py-p1-") as td:
+            tmp = Path(td)
+            with FramexSession() as session:
+                tex_path = tmp / "tex.png"
+                Composition("tex", 64, 64, 30, 2, background="#38BDF8", session=session).still(tex_path, frame=0)
+                wav_path = tmp / "tone.wav"
+                write_sine_wav(wav_path, 1.0, 48000)
+
+                lottie_path = tmp / "slide.json"
+                lottie_path.write_text(
+                    json.dumps(
+                        {
+                            "v": "5.5.2",
+                            "fr": 30,
+                            "ip": 0,
+                            "op": 30,
+                            "w": 160,
+                            "h": 160,
+                            "nm": "py_lot",
+                            "ddd": 0,
+                            "assets": [],
+                            "layers": [
+                                {
+                                    "ddd": 0,
+                                    "ind": 1,
+                                    "ty": 4,
+                                    "nm": "box",
+                                    "sr": 1,
+                                    "ks": {
+                                        "o": {"a": 0, "k": 100},
+                                        "r": {"a": 0, "k": 0},
+                                        "p": {
+                                            "a": 1,
+                                            "k": [
+                                                {"t": 0, "s": [30, 80, 0], "e": [130, 80, 0], "i": {"x": 1, "y": 1}, "o": {"x": 0, "y": 0}},
+                                                {"t": 29, "s": [130, 80, 0]},
+                                            ],
+                                        },
+                                        "a": {"a": 0, "k": [0, 0, 0]},
+                                        "s": {"a": 0, "k": [100, 100, 100]},
+                                    },
+                                    "ao": 0,
+                                    "shapes": [
+                                        {
+                                            "ty": "gr",
+                                            "it": [
+                                                {"ty": "rc", "d": 1, "s": {"a": 0, "k": [36, 36]}, "p": {"a": 0, "k": [0, 0]}, "r": {"a": 0, "k": 4}},
+                                                {"ty": "fl", "c": {"a": 0, "k": [0.98, 0.45, 0.08, 1]}, "o": {"a": 0, "k": 100}},
+                                                {"ty": "tr", "p": {"a": 0, "k": [0, 0]}, "a": {"a": 0, "k": [0, 0]}, "s": {"a": 0, "k": [100, 100]}, "r": {"a": 0, "k": 0}, "o": {"a": 0, "k": 100}},
+                                            ],
+                                        }
+                                    ],
+                                    "ip": 0,
+                                    "op": 30,
+                                    "st": 0,
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                bad_lottie = tmp / "bad.json"
+                bad_lottie.write_text("{ broken lottie }", encoding="utf-8")
+                bad_comp = Composition("bad-lot", 320, 180, 30, 6, session=session).lottie("bad", bad_lottie)
+                with self.assertRaises(FramexError) as ctx:
+                    bad_comp.validate()
+                self.assertTrue(any(d.code == "INVALID_LOTTIE_ASSET" for d in ctx.exception.diagnostics))
+
+                comp = (
+                    Composition("PyP1Showcase", 640, 360, 30, 12, background="#0B1120", session=session)
+                    .image("tex", tex_path)
+                    .lottie("badge", lottie_path)
+                    .camera(
+                        x=anim.interpolate([0, 11], [-20, 20]),
+                        zoom=anim.interpolate([0, 11], [1.0, 1.15]),
+                        rotate_y=anim.interpolate([0, 11], [-6, 6]),
+                        perspective=900,
+                    )
+                    .motion_blur(samples=6, shutter_angle=180.0, shutter_phase=-90.0)
+                    .audio(
+                        wav_path,
+                        volume=anim.interpolate([0, 6, 11], [0.9, 0.2, 0.8]),
+                        pan=anim.interpolate([0, 11], [-1.0, 1.0]),
+                        lowpass_hz=anim.interpolate([0, 11], [500, 6000]),
+                        highpass_hz=100,
+                    )
+                )
+                with comp.sequence(0, 12) as s:
+                    s.mesh_warp(
+                        asset_id="tex",
+                        mesh={
+                            "mode": "coons_patch",
+                            "cubics": [
+                                (40, 40),
+                                (120, anim.interpolate([0, 11], [10, 90])),
+                                (200, anim.interpolate([0, 11], [90, 10])),
+                                (280, 40),
+                                (280, 90),
+                                (280, 140),
+                                (280, 190),
+                                (200, 190),
+                                (120, 190),
+                                (40, 190),
+                                (40, 140),
+                                (40, 90),
+                            ],
+                        },
+                    )
+                    s.mesh_warp(
+                        fill="#EC4899",
+                        mesh={
+                            "mode": "grid",
+                            "cols": 2,
+                            "rows": 2,
+                            "points": [
+                                (340, 40), (460, 40), (580, 40),
+                                (340, 115), (anim.interpolate([0, 11], [430, 510]), 115), (580, 115),
+                                (340, 190), (460, 190), (580, 190),
+                            ],
+                        },
+                    )
+                    s.lottie(asset_id="badge", x=240, y=200, width=140, height=140, overflow="loop")
+                    s.rect(
+                        x=anim.interpolate([0, 11], [40, 560]),
+                        y=310,
+                        width=40,
+                        height=24,
+                        fill="#FACC15",
+                        motion_blur=True,
+                    )
+
+                comp.validate()
+                out_mp4 = tmp / "p1_py.mp4"
+                res = comp.render(
+                    [{"path": out_mp4, "codec": "h264", "encoder": "software", "preset": "ultrafast"}],
+                    backend="auto",
+                )
+                self.assertEqual(res["frames_rendered"], 12)
+                self.assertTrue(out_mp4.is_file() and out_mp4.stat().st_size > 2000)
+
 
 if __name__ == "__main__":
     unittest.main()

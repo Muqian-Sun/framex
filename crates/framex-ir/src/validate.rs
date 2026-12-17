@@ -65,6 +65,13 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
         }
     }
 
+    if let Some(cam) = &scene.camera {
+        validate_camera(cam, "scene.camera", &mut diags);
+    }
+    if let Some(mb) = &scene.motion_blur {
+        validate_motion_blur(mb, "scene.motion_blur", &mut diags);
+    }
+
     let mut image_ids = HashSet::new();
     for (i, img) in scene.images.iter().enumerate() {
         let p = format!("scene.images[{i}]");
@@ -172,6 +179,27 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
         }
     }
 
+    let mut lottie_ids = HashSet::new();
+    for (i, lot) in scene.lotties.iter().enumerate() {
+        let p = format!("scene.lotties[{i}]");
+        if lot.id.trim().is_empty() {
+            diags.push(Diagnostic::new(&p, "EMPTY_ASSET_ID", "lottie asset id cannot be empty"));
+        } else if !lottie_ids.insert(lot.id.as_str()) {
+            diags.push(Diagnostic::new(
+                &p,
+                "DUPLICATE_ASSET_ID",
+                format!("duplicate lottie asset id '{}'", lot.id),
+            ));
+        }
+        if check_files && !Path::new(&lot.path).exists() {
+            diags.push(Diagnostic::new(
+                &p,
+                "MISSING_ASSET_FILE",
+                format!("lottie file does not exist: {}", lot.path),
+            ));
+        }
+    }
+
     for (i, font) in scene.fonts.iter().enumerate() {
         let p = format!("scene.fonts[{i}]");
         if font.family.trim().is_empty() {
@@ -188,8 +216,43 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
 
     for (i, audio) in scene.audio_tracks.iter().enumerate() {
         let p = format!("scene.audio_tracks[{i}]");
-        if audio.volume < 0.0 || !audio.volume.is_finite() {
-            diags.push(Diagnostic::new(&p, "INVALID_VOLUME", "audio volume must be >= 0"));
+        validate_anim_num(&audio.volume, &format!("{p}.volume"), &mut diags);
+        if let AnimatedNumber::Constant { value } = audio.volume {
+            if value < 0.0 {
+                diags.push(Diagnostic::new(&p, "INVALID_VOLUME", "audio volume must be >= 0"));
+            }
+        }
+        validate_anim_num(&audio.pan, &format!("{p}.pan"), &mut diags);
+        if let Some(lp) = &audio.lowpass_hz {
+            validate_anim_num(lp, &format!("{p}.lowpass_hz"), &mut diags);
+            if let AnimatedNumber::Constant { value } = *lp {
+                if value <= 0.0 {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.lowpass_hz"),
+                        "INVALID_FILTER_FREQ",
+                        "lowpass_hz must be > 0",
+                    ));
+                }
+            }
+        }
+        if let Some(hp) = &audio.highpass_hz {
+            validate_anim_num(hp, &format!("{p}.highpass_hz"), &mut diags);
+            if let AnimatedNumber::Constant { value } = *hp {
+                if value <= 0.0 {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.highpass_hz"),
+                        "INVALID_FILTER_FREQ",
+                        "highpass_hz must be > 0",
+                    ));
+                }
+            }
+        }
+        if !audio.filter_q.is_finite() || audio.filter_q <= 0.0 {
+            diags.push(Diagnostic::new(
+                format!("{p}.filter_q"),
+                "INVALID_FILTER_Q",
+                "audio filter_q must be finite and > 0",
+            ));
         }
         if audio.trim_start_sec < 0.0 || !audio.trim_start_sec.is_finite() {
             diags.push(Diagnostic::new(&p, "INVALID_TRIM", "trim_start_sec must be >= 0"));
@@ -218,6 +281,7 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
             &image_ids,
             &image_seq_ids,
             &video_ids,
+            &lottie_ids,
             &mut diags,
         );
     }
@@ -479,12 +543,72 @@ fn validate_stroke(stroke: &Option<StrokeSpec>, path: &str, diags: &mut Vec<Diag
     }
 }
 
+fn validate_camera(cam: &CameraSpec, path: &str, diags: &mut Vec<Diagnostic>) {
+    validate_anim_num(&cam.x, &format!("{path}.x"), diags);
+    validate_anim_num(&cam.y, &format!("{path}.y"), diags);
+    validate_anim_num(&cam.z, &format!("{path}.z"), diags);
+    validate_anim_num(&cam.zoom, &format!("{path}.zoom"), diags);
+    if let AnimatedNumber::Constant { value } = cam.zoom {
+        if value <= 0.0 {
+            diags.push(Diagnostic::new(
+                format!("{path}.zoom"),
+                "INVALID_CAMERA_ZOOM",
+                "camera zoom must be > 0",
+            ));
+        }
+    }
+    validate_anim_num(&cam.rotation_deg, &format!("{path}.rotation_deg"), diags);
+    validate_anim_num(&cam.rotate_x_deg, &format!("{path}.rotate_x_deg"), diags);
+    validate_anim_num(&cam.rotate_y_deg, &format!("{path}.rotate_y_deg"), diags);
+    validate_anim_num(&cam.perspective, &format!("{path}.perspective"), diags);
+    if let AnimatedNumber::Constant { value } = cam.perspective {
+        if value < 0.0 {
+            diags.push(Diagnostic::new(
+                format!("{path}.perspective"),
+                "INVALID_PERSPECTIVE",
+                "camera perspective must be >= 0",
+            ));
+        }
+    }
+    if let Some(px) = &cam.pivot_x {
+        validate_anim_num(px, &format!("{path}.pivot_x"), diags);
+    }
+    if let Some(py) = &cam.pivot_y {
+        validate_anim_num(py, &format!("{path}.pivot_y"), diags);
+    }
+}
+
+fn validate_motion_blur(mb: &MotionBlurSpec, path: &str, diags: &mut Vec<Diagnostic>) {
+    if mb.samples < 2 || mb.samples > 32 {
+        diags.push(Diagnostic::new(
+            format!("{path}.samples"),
+            "INVALID_MOTION_BLUR",
+            format!("motion_blur samples must be in 2..=32, got {}", mb.samples),
+        ));
+    }
+    if !mb.shutter_angle.is_finite() || mb.shutter_angle <= 0.0 || mb.shutter_angle > 360.0 {
+        diags.push(Diagnostic::new(
+            format!("{path}.shutter_angle"),
+            "INVALID_MOTION_BLUR",
+            format!("shutter_angle must be in (0, 360], got {}", mb.shutter_angle),
+        ));
+    }
+    if !mb.shutter_phase.is_finite() || mb.shutter_phase < -360.0 || mb.shutter_phase > 360.0 {
+        diags.push(Diagnostic::new(
+            format!("{path}.shutter_phase"),
+            "INVALID_MOTION_BLUR",
+            format!("shutter_phase must be in [-360, 360], got {}", mb.shutter_phase),
+        ));
+    }
+}
+
 fn validate_layer(
     layer: &LayerNode,
     path: &str,
     image_ids: &HashSet<&str>,
     image_seq_ids: &HashSet<&str>,
     video_ids: &HashSet<&str>,
+    lottie_ids: &HashSet<&str>,
     diags: &mut Vec<Diagnostic>,
 ) {
     if layer.id.trim().is_empty() {
@@ -631,8 +755,12 @@ fn validate_layer(
             image_ids,
             image_seq_ids,
             video_ids,
+            lottie_ids,
             diags,
         );
+    }
+    if let Some(mb) = &layer.motion_blur {
+        validate_motion_blur(mb, &format!("{path}.motion_blur"), diags);
     }
 
     match &layer.kind {
@@ -644,6 +772,7 @@ fn validate_layer(
                     image_ids,
                     image_seq_ids,
                     video_ids,
+                    lottie_ids,
                     diags,
                 );
             }
@@ -829,6 +958,145 @@ fn validate_layer(
             validate_anim_num(width, &format!("{path}.width"), diags);
             validate_anim_num(height, &format!("{path}.height"), diags);
             validate_anim_num(radius, &format!("{path}.radius"), diags);
+        }
+        LayerKind::MeshWarp {
+            asset_id,
+            src_rect,
+            fill,
+            mesh,
+            ..
+        } => {
+            if let Some(aid) = asset_id {
+                if !image_ids.contains(aid.as_str()) {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.asset_id"),
+                        "UNKNOWN_IMAGE_ASSET",
+                        format!("mesh_warp asset '{aid}' is not declared in scene.images"),
+                    ));
+                }
+            }
+            validate_source_rect(src_rect, &format!("{path}.src_rect"), diags);
+            validate_paint_fill(fill, &format!("{path}.fill"), image_ids, diags);
+            match mesh {
+                MeshWarpMode::CoonsPatch {
+                    cubics,
+                    colors,
+                    tex_coords,
+                } => {
+                    for (i, pt) in cubics.iter().enumerate() {
+                        validate_anim_num(&pt.x, &format!("{path}.mesh.cubics[{i}].x"), diags);
+                        validate_anim_num(&pt.y, &format!("{path}.mesh.cubics[{i}].y"), diags);
+                    }
+                    if let Some(cs) = colors {
+                        for (i, c) in cs.iter().enumerate() {
+                            validate_anim_color(c, &format!("{path}.mesh.colors[{i}]"), diags);
+                        }
+                    }
+                    if let Some(tc) = tex_coords {
+                        for (i, pt) in tc.iter().enumerate() {
+                            if !pt.x.is_finite() || !pt.y.is_finite() {
+                                diags.push(Diagnostic::new(
+                                    format!("{path}.mesh.tex_coords[{i}]"),
+                                    "NON_FINITE_NUMBER",
+                                    "mesh tex_coords must be finite",
+                                ));
+                            }
+                        }
+                    }
+                }
+                MeshWarpMode::Grid {
+                    cols,
+                    rows,
+                    points,
+                    colors,
+                } => {
+                    if *cols == 0 || *rows == 0 {
+                        diags.push(Diagnostic::new(
+                            format!("{path}.mesh"),
+                            "INVALID_MESH_GRID",
+                            "mesh grid cols and rows must be >= 1",
+                        ));
+                    } else {
+                        let expected = ((*cols as usize) + 1).saturating_mul((*rows as usize) + 1);
+                        if expected > u16::MAX as usize {
+                            diags.push(Diagnostic::new(
+                                format!("{path}.mesh"),
+                                "MESH_GRID_TOO_LARGE",
+                                format!("mesh grid vertex count ({expected}) exceeds u16::MAX"),
+                            ));
+                        }
+                        if points.len() != expected {
+                            diags.push(Diagnostic::new(
+                                format!("{path}.mesh.points"),
+                                "MESH_POINTS_LENGTH_MISMATCH",
+                                format!(
+                                    "mesh grid points length ({}) must equal (cols+1)*(rows+1) ({expected})",
+                                    points.len()
+                                ),
+                            ));
+                        }
+                        if let Some(cs) = colors {
+                            if cs.len() != expected {
+                                diags.push(Diagnostic::new(
+                                    format!("{path}.mesh.colors"),
+                                    "MESH_COLORS_LENGTH_MISMATCH",
+                                    format!(
+                                        "mesh grid colors length ({}) must equal (cols+1)*(rows+1) ({expected})",
+                                        cs.len()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    for (i, pt) in points.iter().enumerate() {
+                        validate_anim_num(&pt.x, &format!("{path}.mesh.points[{i}].x"), diags);
+                        validate_anim_num(&pt.y, &format!("{path}.mesh.points[{i}].y"), diags);
+                    }
+                    if let Some(cs) = colors {
+                        for (i, c) in cs.iter().enumerate() {
+                            validate_anim_color(c, &format!("{path}.mesh.colors[{i}]"), diags);
+                        }
+                    }
+                }
+            }
+        }
+        LayerKind::Lottie {
+            asset_id,
+            width,
+            height,
+            radius,
+            trim_start_sec,
+            playback_rate,
+            frame,
+            ..
+        } => {
+            if !lottie_ids.contains(asset_id.as_str()) {
+                diags.push(Diagnostic::new(
+                    format!("{path}.asset_id"),
+                    "UNKNOWN_LOTTIE_ASSET",
+                    format!("lottie asset '{asset_id}' is not declared in scene.lotties"),
+                ));
+            }
+            if !trim_start_sec.is_finite() || *trim_start_sec < 0.0 {
+                diags.push(Diagnostic::new(
+                    format!("{path}.trim_start_sec"),
+                    "INVALID_TRIM",
+                    "lottie trim_start_sec must be finite and >= 0",
+                ));
+            }
+            if !playback_rate.is_finite() || *playback_rate <= 0.0 {
+                diags.push(Diagnostic::new(
+                    format!("{path}.playback_rate"),
+                    "INVALID_PLAYBACK_RATE",
+                    "lottie playback_rate must be finite and > 0",
+                ));
+            }
+            validate_anim_num(width, &format!("{path}.width"), diags);
+            validate_anim_num(height, &format!("{path}.height"), diags);
+            validate_anim_num(radius, &format!("{path}.radius"), diags);
+            if let Some(f) = frame {
+                validate_anim_num(f, &format!("{path}.frame"), diags);
+            }
         }
     }
 }

@@ -30,6 +30,7 @@ BlendMode = Literal[
     "difference",
     "exclusion",
     "plus",
+    "modulate",
 ]
 
 MatteMode = Literal["alpha", "alpha_inverted", "luma", "luma_inverted"]

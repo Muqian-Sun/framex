@@ -387,6 +387,8 @@ pub struct RenderSession {
     #[cfg(target_os = "linux")]
     egl_ctx: Option<crate::egl_headless::EglGpuContext>,
     readback_buf: Vec<u8>,
+    /// Lazily allocated temporal accumulator for cinema shutter-angle motion blur.
+    mb_accum: Vec<u32>,
 }
 
 impl Drop for RenderSession {
@@ -439,6 +441,7 @@ impl RenderSession {
                             surfaces: vec![surface],
                             metal_ctx: Some(mctx),
                             readback_buf: vec![0u8; (pw as usize) * (ph as usize) * 4],
+                            mb_accum: Vec::new(),
                         });
                     }
                     Err(e) => {
@@ -475,6 +478,7 @@ impl RenderSession {
                             #[cfg(target_os = "linux")]
                             egl_ctx: None,
                             readback_buf: vec![0u8; (pw as usize) * (ph as usize) * 4],
+                            mb_accum: Vec::new(),
                         });
                     }
                     Err(e) => format!("Vulkan surface init failed: {e}"),
@@ -503,6 +507,7 @@ impl RenderSession {
                                 vulkan_ctx: None,
                                 egl_ctx: Some(ectx),
                                 readback_buf: vec![0u8; (pw as usize) * (ph as usize) * 4],
+                                mb_accum: Vec::new(),
                             });
                         }
                         Err(e) => {
@@ -571,6 +576,7 @@ impl RenderSession {
             #[cfg(target_os = "linux")]
             egl_ctx: None,
             readback_buf: Vec::new(),
+            mb_accum: Vec::new(),
         })
     }
 
@@ -904,6 +910,149 @@ impl RenderSession {
     ) -> Result<Vec<u8>, RenderError> {
         let mut out = Vec::new();
         self.render_into_rgba_buf(eval, video_frames, unpremul, &mut out)?;
+        Ok(out)
+    }
+
+    /// Renders 1 or N temporal sub-frame samples and averages them in premultiplied RGBA8888 space
+    /// (exact physical shutter integral for motion blur across CPU, Metal, Vulkan, and EGL).
+    /// When `samples.len() == 1`, dispatches straight to `render_into_rgba_buf` with zero overhead.
+    pub fn render_samples_into_rgba_buf(
+        &mut self,
+        samples: &[(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)],
+        unpremul: bool,
+        dst_buf: &mut Vec<u8>,
+    ) -> Result<(u32, u32), RenderError> {
+        if samples.is_empty() {
+            return Err(RenderError::ReadPixels);
+        }
+        if samples.len() == 1 {
+            return self.render_into_rgba_buf(&samples[0].0, &samples[0].1, unpremul, dst_buf);
+        }
+
+        let needed = (self.width as usize) * (self.height as usize) * 4;
+        if self.mb_accum.len() != needed {
+            self.mb_accum.resize(needed, 0);
+        } else {
+            self.mb_accum.fill(0);
+        }
+
+        let premul_info = ImageInfo::new(
+            (self.width as i32, self.height as i32),
+            ColorType::RGBA8888,
+            AlphaType::Premul,
+            None,
+        );
+
+        for (eval, vframes) in samples {
+            {
+                #[cfg(target_os = "macos")]
+                let mut gpu_ctx = self.metal_ctx.as_mut().map(|m| &mut m.direct_context);
+                #[cfg(target_os = "linux")]
+                let mut gpu_ctx = self
+                    .vulkan_ctx
+                    .as_mut()
+                    .map(|v| &mut v.direct_context)
+                    .or_else(|| self.egl_ctx.as_mut().map(|e| &mut e.direct_context));
+                #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+                let mut gpu_ctx = self.vulkan_ctx.as_mut().map(|v| &mut v.direct_context);
+
+                let canvas = self.surfaces[0].canvas();
+                draw_evaluated_frame(
+                    canvas,
+                    eval,
+                    self.scale,
+                    &self.assets,
+                    &mut self.state,
+                    vframes,
+                    gpu_ctx.as_deref_mut(),
+                );
+            }
+
+            let mut accumulated_zero_copy = false;
+            if self.backend == ActiveBackend::Cpu {
+                if let Some(pixmap) = self.surfaces[0].peek_pixels() {
+                    if let Some(bytes) = pixmap.bytes() {
+                        if pixmap.row_bytes() == (self.width as usize) * 4 && bytes.len() == needed {
+                            for (acc, &px) in self.mb_accum.iter_mut().zip(bytes.iter()) {
+                                *acc += px as u32;
+                            }
+                            accumulated_zero_copy = true;
+                        }
+                    }
+                }
+            }
+            if !accumulated_zero_copy {
+                if self.readback_buf.len() != needed {
+                    self.readback_buf.resize(needed, 0);
+                }
+                if !self.surfaces[0].read_pixels(
+                    &premul_info,
+                    &mut self.readback_buf,
+                    (self.width as usize) * 4,
+                    (0, 0),
+                ) {
+                    return Err(RenderError::ReadPixels);
+                }
+                for (acc, &px) in self.mb_accum.iter_mut().zip(self.readback_buf.iter()) {
+                    *acc += px as u32;
+                }
+            }
+        }
+
+        if dst_buf.len() != needed {
+            dst_buf.resize(needed, 0);
+        }
+        let n = samples.len() as u32;
+        let half = n / 2;
+        if !unpremul {
+            for (dst, &acc) in dst_buf.iter_mut().zip(self.mb_accum.iter()) {
+                *dst = ((acc + half) / n).min(255) as u8;
+            }
+        } else {
+            for (dst_px, acc_px) in dst_buf.chunks_exact_mut(4).zip(self.mb_accum.chunks_exact(4)) {
+                let a = ((acc_px[3] + half) / n).min(255);
+                if a == 0 {
+                    dst_px.copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let pr = ((acc_px[0] + half) / n).min(a);
+                    let pg = ((acc_px[1] + half) / n).min(a);
+                    let pb = ((acc_px[2] + half) / n).min(a);
+                    dst_px[0] = ((pr * 255 + a / 2) / a).min(255) as u8;
+                    dst_px[1] = ((pg * 255 + a / 2) / a).min(255) as u8;
+                    dst_px[2] = ((pb * 255 + a / 2) / a).min(255) as u8;
+                    dst_px[3] = a as u8;
+                }
+            }
+        }
+        Ok((self.width, self.height))
+    }
+
+    /// Renders 1 or N temporal samples and invokes `consumer` with the finalized RGBA slice.
+    pub fn render_samples_and_consume<R, F>(
+        &mut self,
+        samples: &[(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)],
+        unpremul: bool,
+        consumer: F,
+    ) -> Result<R, RenderError>
+    where
+        F: FnOnce(&[u8], u32, u32) -> R,
+    {
+        if samples.len() == 1 {
+            return self.render_and_consume(&samples[0].0, &samples[0].1, unpremul, consumer);
+        }
+        let mut buf = Vec::new();
+        let (w, h) = self.render_samples_into_rgba_buf(samples, unpremul, &mut buf)?;
+        Ok(consumer(&buf, w, h))
+    }
+
+    /// Convenience helper returning owned RGBA bytes for 1 or N temporal samples.
+    pub fn render_samples_to_rgba(
+        &mut self,
+        samples: &[(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)],
+        unpremul: bool,
+    ) -> Result<Vec<u8>, RenderError> {
+        let mut out = Vec::new();
+        self.render_samples_into_rgba_buf(samples, unpremul, &mut out)?;
         Ok(out)
     }
 }

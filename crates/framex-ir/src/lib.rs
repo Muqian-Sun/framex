@@ -85,10 +85,13 @@ mod tests {
             fps: 30.0,
             total_frames: 30,
             background: None,
+            camera: None,
+            motion_blur: None,
             fonts: vec![],
             images: vec![],
             image_sequences: vec![],
             videos: vec![],
+            lotties: vec![],
             audio_tracks: vec![],
             frame_keys: Some(vec![None; 10]), // mismatch
             layers: vec![
@@ -103,6 +106,7 @@ mod tests {
                     filter: None,
                     clip: None,
                     matte: None,
+                    motion_blur: None,
                     kind: LayerKind::Image {
                         asset_id: "missing_img".into(),
                         width: AnimatedNumber::constant(100.0),
@@ -124,6 +128,7 @@ mod tests {
                     filter: None,
                     clip: None,
                     matte: None,
+                    motion_blur: None,
                     kind: LayerKind::Video {
                         asset_id: "missing_vid".into(),
                         width: AnimatedNumber::constant(100.0),
@@ -216,5 +221,125 @@ mod tests {
         assert_eq!(seq.resolve_path(0).as_deref(), Some("/tmp/f_001.png"));
         assert_eq!(seq.resolve_path(4).as_deref(), Some("/tmp/f_005.png"));
         assert_eq!(seq.resolve_path(5), None);
+    }
+
+    #[test]
+    fn p1_subframe_eval_and_validation_work() {
+        // Sub-frame interpolation works for Interpolate and Samples
+        let interp = AnimatedNumber::Interpolate {
+            input_range: vec![0.0, 10.0],
+            output_range: vec![0.0, 100.0],
+            easing: Easing::Linear,
+            extrapolate_left: Extrapolation::Clamp,
+            extrapolate_right: Extrapolation::Clamp,
+        };
+        assert!((eval_number_at(&interp, 2.5, 30.0) - 25.0).abs() < 1e-6);
+
+        let samples = AnimatedNumber::Samples {
+            values: vec![10.0, 20.0, 40.0],
+        };
+        assert!((eval_number_at(&samples, 0.5, 30.0) - 15.0).abs() < 1e-6);
+        assert!((eval_number_at(&samples, 1.25, 30.0) - 25.0).abs() < 1e-6);
+
+        // Fail-closed validation catches P1 schema errors
+        let bad_p1 = SceneDocument {
+            id: "bad_p1".into(),
+            width: 320,
+            height: 240,
+            fps: 30.0,
+            total_frames: 30,
+            background: Some(ColorRgba::BLACK),
+            camera: Some(CameraSpec {
+                zoom: AnimatedNumber::constant(0.0),
+                perspective: AnimatedNumber::constant(-10.0),
+                ..CameraSpec::default()
+            }),
+            motion_blur: Some(MotionBlurSpec {
+                samples: 1,
+                shutter_angle: 400.0,
+                shutter_phase: 0.0,
+            }),
+            fonts: vec![],
+            images: vec![],
+            image_sequences: vec![],
+            videos: vec![],
+            lotties: vec![],
+            audio_tracks: vec![AudioTrack {
+                path: "/nonexistent.wav".into(),
+                start_frame: 0,
+                volume: AnimatedNumber::constant(-0.5),
+                pan: AnimatedNumber::constant(0.0),
+                lowpass_hz: Some(AnimatedNumber::constant(0.0)),
+                highpass_hz: None,
+                filter_q: 0.0,
+                trim_start_sec: 0.0,
+                duration_sec: None,
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                playback_rate: 1.0,
+                loop_audio: false,
+            }],
+            frame_keys: None,
+            layers: vec![
+                LayerNode {
+                    id: "bad_mesh".into(),
+                    from: 0,
+                    duration: 30,
+                    visible: true,
+                    cache_key: None,
+                    transform: TransformSpec::default(),
+                    blend_mode: BlendMode::SrcOver,
+                    filter: None,
+                    clip: None,
+                    matte: None,
+                    motion_blur: None,
+                    kind: LayerKind::MeshWarp {
+                        asset_id: None,
+                        src_rect: None,
+                        fill: None,
+                        color_blend_mode: BlendMode::Modulate,
+                        mesh: MeshWarpMode::Grid {
+                            cols: 2,
+                            rows: 2,
+                            points: vec![AnimatedPoint2::constant(0.0, 0.0); 4], // should be 9
+                            colors: None,
+                        },
+                    },
+                },
+                LayerNode {
+                    id: "bad_lottie".into(),
+                    from: 0,
+                    duration: 30,
+                    visible: true,
+                    cache_key: None,
+                    transform: TransformSpec::default(),
+                    blend_mode: BlendMode::SrcOver,
+                    filter: None,
+                    clip: None,
+                    matte: None,
+                    motion_blur: None,
+                    kind: LayerKind::Lottie {
+                        asset_id: "missing_lot".into(),
+                        width: AnimatedNumber::constant(100.0),
+                        height: AnimatedNumber::constant(100.0),
+                        fit: FitMode::Contain,
+                        radius: AnimatedNumber::constant(0.0),
+                        trim_start_sec: 0.0,
+                        playback_rate: 1.0,
+                        frame: None,
+                        overflow: VideoOverflow::Loop,
+                    },
+                },
+            ],
+        };
+        let diags = validate_scene(&bad_p1, false);
+        assert!(diags.iter().any(|d| d.code == "INVALID_CAMERA_ZOOM"));
+        assert!(diags.iter().any(|d| d.code == "INVALID_PERSPECTIVE"));
+        assert!(diags.iter().any(|d| d.code == "INVALID_MOTION_BLUR"));
+        assert!(diags.iter().any(|d| d.code == "INVALID_VOLUME"));
+        assert!(diags.iter().any(|d| d.code == "INVALID_FILTER_FREQ"));
+        assert!(diags.iter().any(|d| d.code == "INVALID_FILTER_Q"));
+        assert!(diags.iter().any(|d| d.code == "MESH_POINTS_LENGTH_MISMATCH"));
+        assert!(diags.iter().any(|d| d.code == "UNKNOWN_LOTTIE_ASSET"));
     }
 }

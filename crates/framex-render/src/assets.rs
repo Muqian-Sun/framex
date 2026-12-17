@@ -13,6 +13,8 @@ use skia_safe::textlayout::{FontCollection, TypefaceFontProvider};
 use skia_safe::{AlphaType, ColorType, Data, FontMgr, Image, ImageInfo, RuntimeEffect};
 use thiserror::Error;
 
+use crate::lottie::validate_lottie_bytes;
+
 #[derive(Debug, Error)]
 pub enum RenderError {
     #[error("I/O error reading asset '{path}': {source}")]
@@ -23,6 +25,12 @@ pub enum RenderError {
     },
     #[error("failed to decode image asset '{id}' ({path})")]
     ImageDecode { id: String, path: String },
+    #[error("failed to load Lottie asset '{id}' ({path}): {detail}")]
+    LottieLoad {
+        id: String,
+        path: String,
+        detail: String,
+    },
     #[error("failed to load font '{family}' ({path})")]
     FontLoad { family: String, path: String },
     #[error("failed to initialize Skia surface ({width}x{height})")]
@@ -280,6 +288,7 @@ fn decode_raster_bytes(bytes: &[u8], path: &str, id: &str) -> Result<SharedRgbaI
 pub struct AssetPool {
     pub images: HashMap<String, StoredImageAsset>,
     pub image_sequences: HashMap<String, ImageSequenceAsset>,
+    pub lotties: HashMap<String, Arc<Vec<u8>>>,
     pub fonts: Vec<(String, Arc<Vec<u8>>)>,
     pub layer_cache: SharedLayerCache,
     pub sequence_cache: SharedImageSequenceCache,
@@ -316,6 +325,20 @@ impl AssetPool {
             image_sequences.insert(seq.id.clone(), seq.clone());
         }
 
+        let mut lotties = HashMap::with_capacity(scene.lotties.len());
+        for lot in &scene.lotties {
+            let bytes = fs::read(&lot.path).map_err(|source| RenderError::AssetIo {
+                path: lot.path.clone(),
+                source,
+            })?;
+            validate_lottie_bytes(&bytes).map_err(|detail| RenderError::LottieLoad {
+                id: lot.id.clone(),
+                path: lot.path.clone(),
+                detail,
+            })?;
+            lotties.insert(lot.id.clone(), Arc::new(bytes));
+        }
+
         let mut fonts = Vec::with_capacity(scene.fonts.len());
         let fm = FontMgr::new();
         for font in &scene.fonts {
@@ -337,6 +360,7 @@ impl AssetPool {
         Ok(Arc::new(Self {
             images,
             image_sequences,
+            lotties,
             fonts,
             layer_cache: SharedLayerCache::new(budget_bytes),
             sequence_cache: SharedImageSequenceCache::new(budget_bytes),
@@ -470,7 +494,8 @@ pub fn validate_scene_sksl(scene: &SceneDocument) -> Vec<Diagnostic> {
             LayerKind::Rect { fill, .. }
             | LayerKind::Circle { fill, .. }
             | LayerKind::Polygon { fill, .. }
-            | LayerKind::Path { fill, .. } => {
+            | LayerKind::Path { fill, .. }
+            | LayerKind::MeshWarp { fill, .. } => {
                 walk_fill(fill, &format!("{path}.fill"), compiled, diags);
             }
             _ => {}
@@ -479,6 +504,24 @@ pub fn validate_scene_sksl(scene: &SceneDocument) -> Vec<Diagnostic> {
 
     for (i, layer) in scene.layers.iter().enumerate() {
         walk_layer(layer, &format!("scene.layers[{i}]"), &mut compiled, &mut diags);
+    }
+    diags
+}
+
+/// Fail-closed validation of declared Lottie JSON assets on disk via ThorVG.
+pub fn validate_scene_lotties(scene: &SceneDocument) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    for (i, lot) in scene.lotties.iter().enumerate() {
+        let p = format!("scene.lotties[{i}]");
+        if let Ok(bytes) = fs::read(&lot.path) {
+            if let Err(detail) = validate_lottie_bytes(&bytes) {
+                diags.push(Diagnostic::new(
+                    p,
+                    "INVALID_LOTTIE_ASSET",
+                    format!("lottie asset '{}' failed to parse: {detail}", lot.id),
+                ));
+            }
+        }
     }
     diags
 }

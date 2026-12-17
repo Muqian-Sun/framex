@@ -115,7 +115,8 @@ export type BlendMode =
   | 'soft_light'
   | 'difference'
   | 'exclusion'
-  | 'plus';
+  | 'plus'
+  | 'modulate';
 
 export interface DropShadowSpec {
   offset_x: AnimatedNumber;
@@ -279,6 +280,58 @@ export interface ImageSequenceAsset {
   count?: number;
 }
 
+export interface LottieAsset {
+  id: string;
+  path: string;
+}
+
+export interface CameraSpec {
+  x: AnimatedNumber;
+  y: AnimatedNumber;
+  z?: AnimatedNumber;
+  zoom: AnimatedNumber;
+  rotation_deg?: AnimatedNumber;
+  rotate_x_deg?: AnimatedNumber;
+  rotate_y_deg?: AnimatedNumber;
+  perspective?: AnimatedNumber;
+  pivot_x?: AnimatedNumber | null;
+  pivot_y?: AnimatedNumber | null;
+}
+
+export interface MotionBlurSpec {
+  samples?: number;
+  shutter_angle?: number;
+  shutter_phase?: number;
+}
+
+export type MeshWarpMode =
+  | {
+      mode: 'coons_patch';
+      cubics: [
+        AnimatedPoint2,
+        AnimatedPoint2,
+        AnimatedPoint2,
+        AnimatedPoint2,
+        AnimatedPoint2,
+        AnimatedPoint2,
+        AnimatedPoint2,
+        AnimatedPoint2,
+        AnimatedPoint2,
+        AnimatedPoint2,
+        AnimatedPoint2,
+        AnimatedPoint2,
+      ];
+      colors?: [AnimatedColor, AnimatedColor, AnimatedColor, AnimatedColor] | null;
+      tex_coords?: [Point2, Point2, Point2, Point2] | null;
+    }
+  | {
+      mode: 'grid';
+      cols: number;
+      rows: number;
+      points: AnimatedPoint2[];
+      colors?: AnimatedColor[] | null;
+    };
+
 export type LayerKind =
   | { type: 'group'; children: LayerNode[] }
   | {
@@ -359,6 +412,26 @@ export type LayerKind =
       overflow?: VideoOverflow;
       include_audio?: boolean;
       audio_volume?: number;
+    }
+  | {
+      type: 'mesh_warp';
+      asset_id?: string | null;
+      src_rect?: SourceRectSpec | null;
+      fill?: PaintFill | null;
+      color_blend_mode?: BlendMode;
+      mesh: MeshWarpMode;
+    }
+  | {
+      type: 'lottie';
+      asset_id: string;
+      width: AnimatedNumber;
+      height: AnimatedNumber;
+      fit?: FitMode;
+      radius?: AnimatedNumber;
+      trim_start_sec?: number;
+      playback_rate?: number;
+      frame?: AnimatedNumber | null;
+      overflow?: VideoOverflow;
     };
 
 export interface LayerNode {
@@ -372,13 +445,18 @@ export interface LayerNode {
   filter?: LayerFilter | null;
   clip?: ClipSpec | null;
   matte?: MatteSpec | null;
+  motion_blur?: MotionBlurSpec | null;
   kind: LayerKind;
 }
 
 export interface AudioTrack {
   path: string;
   start_frame?: number;
-  volume?: number;
+  volume?: AnimatedNumber;
+  pan?: AnimatedNumber;
+  lowpass_hz?: AnimatedNumber | null;
+  highpass_hz?: AnimatedNumber | null;
+  filter_q?: number;
   trim_start_sec?: number;
   duration_sec?: number | null;
   fade_in_sec?: number;
@@ -394,10 +472,13 @@ export interface SceneDocument {
   fps: number;
   total_frames: number;
   background: ColorRgba | null;
+  camera?: CameraSpec | null;
+  motion_blur?: MotionBlurSpec | null;
   fonts: Array<{ family: string; path: string }>;
   images: Array<{ id: string; path: string }>;
   image_sequences: ImageSequenceAsset[];
   videos: Array<{ id: string; path: string }>;
+  lotties: LottieAsset[];
   audio_tracks: AudioTrack[];
   frame_keys: Array<string | null> | null;
   layers: LayerNode[];

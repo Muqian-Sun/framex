@@ -48,6 +48,10 @@ mod tests {
     }
 
     fn write_sine_wav(path: &std::path::Path, duration_sec: f64, sr: u32) {
+        write_freq_wav(path, duration_sec, sr, 440.0, 12000.0);
+    }
+
+    fn write_freq_wav(path: &std::path::Path, duration_sec: f64, sr: u32, freq_hz: f64, amp: f64) {
         let n = (duration_sec * sr as f64).round() as usize;
         let data_bytes = (n * 2) as u32;
         let mut buf = Vec::with_capacity(44 + data_bytes as usize);
@@ -64,7 +68,7 @@ mod tests {
         buf.extend_from_slice(b"data");
         buf.extend_from_slice(&data_bytes.to_le_bytes());
         for i in 0..n {
-            let s = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / (sr as f64)).sin() * 12000.0) as i16;
+            let s = ((2.0 * std::f64::consts::PI * freq_hz * (i as f64) / (sr as f64)).sin() * amp) as i16;
             buf.extend_from_slice(&s.to_le_bytes());
         }
         fs::write(path, buf).unwrap();
@@ -96,7 +100,11 @@ mod tests {
             &[AudioTrack {
                 path: wav.to_string_lossy().into(),
                 start_frame: 0,
-                volume: 0.8,
+                volume: AnimatedNumber::constant(0.8),
+                pan: AnimatedNumber::constant(0.0),
+                lowpass_hz: None,
+                highpass_hz: None,
+                filter_q: std::f64::consts::FRAC_1_SQRT_2,
                 trim_start_sec: 0.0,
                 duration_sec: None,
                 fade_in_sec: 0.05,
@@ -439,6 +447,166 @@ mod tests {
         assert!(
             allocs >= 1 && allocs <= 3,
             "expected VideoDecoderPool to reuse buffers (<= 3 allocs across 20 frames), got {allocs}"
+        );
+    }
+
+    #[test]
+    fn p1_9_audio_envelope_stereo_pan_and_biquad_filters() {
+        let dir = tempdir().unwrap();
+        let wav_low = dir.path().join("tone_150hz.wav");
+        let wav_high = dir.path().join("tone_4000hz.wav");
+        write_freq_wav(&wav_low, 1.0, 48000, 150.0, 14000.0);
+        write_freq_wav(&wav_high, 1.0, 48000, 4000.0, 14000.0);
+
+        let rms_channel = |buf: &[f32], start: usize, end: usize, ch: usize| -> f64 {
+            let mut sum = 0.0f64;
+            let n = end - start;
+            for i in start..end {
+                let s = buf[i * 2 + ch] as f64;
+                sum += s * s;
+            }
+            (sum / (n.max(1) as f64)).sqrt()
+        };
+
+        // 1. Dynamic volume envelope (ducking from 1.0 -> 0.1)
+        let ducked = mix_audio_tracks(
+            &[AudioTrack {
+                path: wav_low.to_string_lossy().into(),
+                start_frame: 0,
+                volume: AnimatedNumber::Interpolate {
+                    input_range: vec![0.0, 10.0, 20.0, 30.0],
+                    output_range: vec![1.0, 1.0, 0.1, 0.1],
+                    easing: Easing::Linear,
+                    extrapolate_left: Extrapolation::Clamp,
+                    extrapolate_right: Extrapolation::Clamp,
+                },
+                pan: AnimatedNumber::constant(0.0),
+                lowpass_hz: None,
+                highpass_hz: None,
+                filter_q: std::f64::consts::FRAC_1_SQRT_2,
+                trim_start_sec: 0.0,
+                duration_sec: None,
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                playback_rate: 1.0,
+                loop_audio: false,
+            }],
+            30.0,
+            0,
+            30,
+            48000,
+        )
+        .unwrap()
+        .unwrap();
+        let rms_early = rms_channel(&ducked.interleaved_f32, 2000, 14000, 0);
+        let rms_late = rms_channel(&ducked.interleaved_f32, 34000, 46000, 0);
+        assert!(
+            rms_early > 0.18 && rms_late < rms_early * 0.15,
+            "volume envelope must duck late segment: early={rms_early:.4}, late={rms_late:.4}"
+        );
+
+        // 2. Animated stereo pan: hard left (-1.0) in first third -> hard right (+1.0) in last third
+        let panned = mix_audio_tracks(
+            &[AudioTrack {
+                path: wav_low.to_string_lossy().into(),
+                start_frame: 0,
+                volume: AnimatedNumber::constant(0.5),
+                pan: AnimatedNumber::Interpolate {
+                    input_range: vec![0.0, 9.0, 21.0, 30.0],
+                    output_range: vec![-1.0, -1.0, 1.0, 1.0],
+                    easing: Easing::Linear,
+                    extrapolate_left: Extrapolation::Clamp,
+                    extrapolate_right: Extrapolation::Clamp,
+                },
+                lowpass_hz: None,
+                highpass_hz: None,
+                filter_q: std::f64::consts::FRAC_1_SQRT_2,
+                trim_start_sec: 0.0,
+                duration_sec: None,
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                playback_rate: 1.0,
+                loop_audio: false,
+            }],
+            30.0,
+            0,
+            30,
+            48000,
+        )
+        .unwrap()
+        .unwrap();
+        let early_l = rms_channel(&panned.interleaved_f32, 2000, 12000, 0);
+        let early_r = rms_channel(&panned.interleaved_f32, 2000, 12000, 1);
+        let late_l = rms_channel(&panned.interleaved_f32, 36000, 46000, 0);
+        let late_r = rms_channel(&panned.interleaved_f32, 36000, 46000, 1);
+        assert!(
+            early_l > 0.15 && early_r < 0.005,
+            "hard-left pan must isolate L channel: L={early_l:.4}, R={early_r:.4}"
+        );
+        assert!(
+            late_r > 0.15 && late_l < 0.005,
+            "hard-right pan must isolate R channel: L={late_l:.4}, R={late_r:.4}"
+        );
+
+        // 3. Lowpass filter @ 400 Hz: passes 150 Hz, strongly attenuates 4000 Hz (> 25 dB)
+        let make_track = |p: &std::path::Path, lp: Option<f64>, hp: Option<f64>| AudioTrack {
+            path: p.to_string_lossy().into(),
+            start_frame: 0,
+            volume: AnimatedNumber::constant(1.0),
+            pan: AnimatedNumber::constant(0.0),
+            lowpass_hz: lp.map(AnimatedNumber::constant),
+            highpass_hz: hp.map(AnimatedNumber::constant),
+            filter_q: std::f64::consts::FRAC_1_SQRT_2,
+            trim_start_sec: 0.0,
+            duration_sec: None,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            playback_rate: 1.0,
+            loop_audio: false,
+        };
+
+        let raw_low = mix_audio_tracks(&[make_track(&wav_low, None, None)], 30.0, 0, 30, 48000)
+            .unwrap()
+            .unwrap();
+        let raw_high = mix_audio_tracks(&[make_track(&wav_high, None, None)], 30.0, 0, 30, 48000)
+            .unwrap()
+            .unwrap();
+        let lp_low = mix_audio_tracks(&[make_track(&wav_low, Some(400.0), None)], 30.0, 0, 30, 48000)
+            .unwrap()
+            .unwrap();
+        let lp_high = mix_audio_tracks(&[make_track(&wav_high, Some(400.0), None)], 30.0, 0, 30, 48000)
+            .unwrap()
+            .unwrap();
+
+        let r_raw_low = rms_channel(&raw_low.interleaved_f32, 4800, 44000, 0);
+        let r_raw_high = rms_channel(&raw_high.interleaved_f32, 4800, 44000, 0);
+        let r_lp_low = rms_channel(&lp_low.interleaved_f32, 4800, 44000, 0);
+        let r_lp_high = rms_channel(&lp_high.interleaved_f32, 4800, 44000, 0);
+        assert!(
+            r_lp_low > r_raw_low * 0.85,
+            "400Hz LPF must pass 150Hz sine: raw={r_raw_low:.4}, lp={r_lp_low:.4}"
+        );
+        assert!(
+            r_lp_high < r_raw_high * 0.05,
+            "400Hz LPF must attenuate 4kHz sine (>25 dB): raw={r_raw_high:.4}, lp={r_lp_high:.4}"
+        );
+
+        // 4. Highpass filter @ 2000 Hz: passes 4000 Hz, strongly attenuates 150 Hz (> 25 dB)
+        let hp_low = mix_audio_tracks(&[make_track(&wav_low, None, Some(2000.0))], 30.0, 0, 30, 48000)
+            .unwrap()
+            .unwrap();
+        let hp_high = mix_audio_tracks(&[make_track(&wav_high, None, Some(2000.0))], 30.0, 0, 30, 48000)
+            .unwrap()
+            .unwrap();
+        let r_hp_low = rms_channel(&hp_low.interleaved_f32, 4800, 44000, 0);
+        let r_hp_high = rms_channel(&hp_high.interleaved_f32, 4800, 44000, 0);
+        assert!(
+            r_hp_high > r_raw_high * 0.80,
+            "2kHz HPF must pass 4kHz sine: raw={r_raw_high:.4}, hp={r_hp_high:.4}"
+        );
+        assert!(
+            r_hp_low < r_raw_low * 0.05,
+            "2kHz HPF must attenuate 150Hz sine (>25 dB): raw={r_raw_low:.4}, hp={r_hp_low:.4}"
         );
     }
 }

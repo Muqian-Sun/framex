@@ -2,7 +2,8 @@
 
 use std::ffi::CString;
 
-use framex_ir::{AudioTrack, VideoCodec};
+use biquad::{Biquad, Coefficients, DirectForm1, Hertz, Type};
+use framex_ir::{eval_number_at, AudioTrack, VideoCodec};
 use rsmpeg::avcodec::{AVCodec, AVCodecContext};
 use rsmpeg::avformat::{AVFormatContextInput, AVFormatContextOutput};
 use rsmpeg::avutil::{AVChannelLayout, AVFrame, AVRational};
@@ -93,19 +94,114 @@ pub fn mix_audio_tracks(
         let n_frames = (decoded.len() / 2).min(total_samples - dst_offset_samples);
         let fade_in_n = (track.fade_in_sec * (sample_rate as f64)).round() as usize;
         let fade_out_n = (track.fade_out_sec * (sample_rate as f64)).round() as usize;
-        let vol = track.volume as f32;
 
-        for i in 0..n_frames {
-            let mut g = vol;
-            if fade_in_n > 0 && i < fade_in_n {
-                g *= (i as f32) / (fade_in_n as f32);
+        let sr_f = sample_rate as f32;
+        let max_cutoff = (sr_f * 0.45).max(100.0);
+        let q = (track.filter_q as f32).clamp(0.1, 20.0);
+        let init_frame = seek_extra * fps;
+
+        let make_filter_pair = |ty: Type<f32>, hz_opt: &Option<framex_ir::AnimatedNumber>| -> Option<(DirectForm1<f32>, DirectForm1<f32>, f32)> {
+            let spec = hz_opt.as_ref()?;
+            let f0 = (eval_number_at(spec, init_frame, fps) as f32).clamp(20.0, max_cutoff);
+            let coeffs = Coefficients::<f32>::from_params(
+                ty,
+                Hertz::from_hz(sr_f).ok()?,
+                Hertz::from_hz(f0).ok()?,
+                q,
+            )
+            .ok()?;
+            Some((DirectForm1::<f32>::new(coeffs), DirectForm1::<f32>::new(coeffs), f0))
+        };
+
+        let mut lp_pair = make_filter_pair(Type::LowPass, &track.lowpass_hz);
+        let mut hp_pair = make_filter_pair(Type::HighPass, &track.highpass_hz);
+
+        // Process in 64-sample blocks (~1.33 ms @ 48 kHz) with per-sample linear ramping of
+        // volume/pan and smooth DirectForm1 biquad coefficient retuning to prevent zipper noise.
+        const BLOCK: usize = 64;
+        let mut blk = 0usize;
+        while blk < n_frames {
+            let blk_end = (blk + BLOCK).min(n_frames);
+            let blk_len = blk_end - blk;
+            let f0 = (seek_extra + (blk as f64) / (sample_rate as f64)) * fps;
+            let f1 = (seek_extra + (blk_end as f64) / (sample_rate as f64)) * fps;
+            let f_mid = 0.5 * (f0 + f1);
+
+            let vol0 = eval_number_at(&track.volume, f0, fps).max(0.0) as f32;
+            let vol1 = eval_number_at(&track.volume, f1, fps).max(0.0) as f32;
+            let pan0 = eval_number_at(&track.pan, f0, fps).clamp(-1.0, 1.0) as f32;
+            let pan1 = eval_number_at(&track.pan, f1, fps).clamp(-1.0, 1.0) as f32;
+
+            if let (Some(spec), Some((fl, fr, last_hz))) = (&track.lowpass_hz, &mut lp_pair) {
+                let hz = (eval_number_at(spec, f_mid, fps) as f32).clamp(20.0, max_cutoff);
+                if (hz - *last_hz).abs() > 0.5 {
+                    if let (Ok(fs_h), Ok(f0_h)) = (Hertz::from_hz(sr_f), Hertz::from_hz(hz)) {
+                        if let Ok(c) = Coefficients::<f32>::from_params(Type::LowPass, fs_h, f0_h, q) {
+                            fl.update_coefficients(c);
+                            fr.update_coefficients(c);
+                            *last_hz = hz;
+                        }
+                    }
+                }
             }
-            if fade_out_n > 0 && i + fade_out_n >= n_frames {
-                g *= ((n_frames - i) as f32) / (fade_out_n as f32);
+            if let (Some(spec), Some((fl, fr, last_hz))) = (&track.highpass_hz, &mut hp_pair) {
+                let hz = (eval_number_at(spec, f_mid, fps) as f32).clamp(20.0, max_cutoff);
+                if (hz - *last_hz).abs() > 0.5 {
+                    if let (Ok(fs_h), Ok(f0_h)) = (Hertz::from_hz(sr_f), Hertz::from_hz(hz)) {
+                        if let Ok(c) = Coefficients::<f32>::from_params(Type::HighPass, fs_h, f0_h, q) {
+                            fl.update_coefficients(c);
+                            fr.update_coefficients(c);
+                            *last_hz = hz;
+                        }
+                    }
+                }
             }
-            let d = (dst_offset_samples + i) * 2;
-            mix[d] += decoded[i * 2] * g;
-            mix[d + 1] += decoded[i * 2 + 1] * g;
+
+            let inv_len = 1.0 / (blk_len as f32);
+            for k in 0..blk_len {
+                let i = blk + k;
+                let t = (k as f32) * inv_len;
+                let mut l = decoded[i * 2];
+                let mut r = decoded[i * 2 + 1];
+
+                if let Some((fl, fr, _)) = &mut lp_pair {
+                    l = fl.run(l);
+                    r = fr.run(r);
+                }
+                if let Some((fl, fr, _)) = &mut hp_pair {
+                    l = fl.run(l);
+                    r = fr.run(r);
+                }
+
+                // Exact W3C Web Audio StereoPannerNode stereo panning law
+                let pan = pan0 + (pan1 - pan0) * t;
+                let (pl, pr) = if pan.abs() <= 1e-5 {
+                    (l, r)
+                } else if pan <= 0.0 {
+                    let x = (pan + 1.0) * std::f32::consts::FRAC_PI_2;
+                    let gl = x.cos();
+                    let gr = x.sin();
+                    (l + r * gl, r * gr)
+                } else {
+                    let x = pan * std::f32::consts::FRAC_PI_2;
+                    let gl = x.cos();
+                    let gr = x.sin();
+                    (l * gl, r + l * gr)
+                };
+
+                let mut g = vol0 + (vol1 - vol0) * t;
+                if fade_in_n > 0 && i < fade_in_n {
+                    g *= (i as f32) / (fade_in_n as f32);
+                }
+                if fade_out_n > 0 && i + fade_out_n >= n_frames {
+                    g *= ((n_frames - i) as f32) / (fade_out_n as f32);
+                }
+
+                let d = (dst_offset_samples + i) * 2;
+                mix[d] += pl * g;
+                mix[d + 1] += pr * g;
+            }
+            blk = blk_end;
         }
     }
 

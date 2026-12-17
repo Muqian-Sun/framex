@@ -18,8 +18,8 @@ use framex_media::{
     MediaError, MixedAudio, VideoDecoderPool, VideoStreamEncoder,
 };
 use framex_render::{
-    compose_grid_png, encode_rgba_png, probe_gpu, validate_scene_sksl, ActiveBackend, AssetPool,
-    DecodedVideoFrame, RenderError, RenderSession,
+    compose_grid_png, encode_rgba_png, probe_gpu, validate_scene_lotties, validate_scene_sksl,
+    ActiveBackend, AssetPool, DecodedVideoFrame, RenderError, RenderSession,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -154,6 +154,15 @@ fn asset_fingerprint(scene: &SceneDocument, cache_budget_mb: usize) -> String {
             last
         ));
     }
+    for lot in &scene.lotties {
+        let mtime = fs::metadata(&lot.path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        parts.push(format!("lot:{}={}@{}", lot.id, lot.path, mtime));
+    }
     for font in &scene.fonts {
         let mtime = fs::metadata(&font.path)
             .and_then(|m| m.modified())
@@ -188,7 +197,34 @@ pub fn probe_host() -> HostProbeReport {
 pub fn validate_document(scene: &SceneDocument, check_files: bool) -> Vec<Diagnostic> {
     let mut diags = validate_scene(scene, check_files);
     diags.extend(validate_scene_sksl(scene));
+    if check_files {
+        diags.extend(validate_scene_lotties(scene));
+    }
     diags
+}
+
+type FrameSamples = Vec<(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)>;
+
+fn evaluate_frame_samples(
+    scene: &SceneDocument,
+    frame: u32,
+    mut vpool: Option<&mut VideoDecoderPool>,
+) -> Result<FrameSamples, MediaError> {
+    let n = frame_motion_blur_samples(scene, frame);
+    let mut out = Vec::with_capacity(n as usize);
+    for k in 0..n {
+        let eval = if n <= 1 {
+            evaluate_frame(scene, frame)
+        } else {
+            evaluate_frame_sample(scene, frame, k, n)
+        };
+        let vframes = match vpool.as_deref_mut() {
+            Some(pool) => fetch_video_frames_for_eval(&eval, pool)?,
+            None => HashMap::new(),
+        };
+        out.push((eval, vframes));
+    }
+    Ok(out)
 }
 
 fn fetch_video_frames_for_eval(
@@ -260,11 +296,10 @@ pub fn render_still_with_cache(
     };
     let mut session = RenderSession::new(scene.width, scene.height, scale, backend, assets)?;
     let mut vpool = VideoDecoderPool::new(&scene.videos);
-    let eval = evaluate_frame(scene, frame);
-    let vframes = fetch_video_frames_for_eval(&eval, &mut vpool)?;
+    let samples = evaluate_frame_samples(scene, frame, Some(&mut vpool))?;
     let unpremul = scene.background.is_none();
 
-    let png = session.render_and_consume(&eval, &vframes, unpremul, |rgba, w, h| {
+    let png = session.render_samples_and_consume(&samples, unpremul, |rgba, w, h| {
         encode_rgba_png(rgba, w, h, unpremul)
     })??;
 
@@ -359,9 +394,8 @@ pub fn render_grid_with_cache(
         let bname = session.active_backend().as_str().to_string();
         let mut tiles = Vec::with_capacity(frames.len());
         for &f in frames {
-            let eval = evaluate_frame(scene, f);
-            let vframes = fetch_video_frames_for_eval(&eval, &mut vpool)?;
-            let rgba = session.render_to_rgba(&eval, &vframes, false)?;
+            let samples = evaluate_frame_samples(scene, f, Some(&mut vpool))?;
+            let rgba = session.render_samples_to_rgba(&samples, false)?;
             tiles.push((f, rgba));
         }
         (tiles, bname)
@@ -392,9 +426,8 @@ pub fn render_grid_with_cache(
                             }));
                         }
                     };
-                    let eval = evaluate_frame(scene, f);
-                    let vframes = fetch_video_frames_for_eval(&eval, vpool)?;
-                    let rgba = session.render_to_rgba(&eval, &vframes, false)?;
+                    let samples = evaluate_frame_samples(scene, f, Some(vpool))?;
+                    let rgba = session.render_samples_to_rgba(&samples, false)?;
                     Ok((f, rgba))
                 },
             )
@@ -970,7 +1003,7 @@ impl<'scope, 'env> MultiEncoderSink<'scope, 'env> {
     }
 }
 
-type PreparedFrame = (u32, EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>);
+type PreparedFrame = (u32, FrameSamples);
 
 #[cfg(test)]
 static TEST_CPU_STALL_OFFSET0_MS: AtomicU32 = AtomicU32::new(0);
@@ -1047,11 +1080,9 @@ where
                     enc.repeat_last_frame(i as i64)?;
                 }
             } else {
-                let eval = evaluate_frame(scene, start_frame + i);
-                let vframes = fetch_video_frames_for_eval(&eval, &mut vpool)?;
-                let enc_res: Result<(), MediaError> = session.render_and_consume(
-                    &eval,
-                    &vframes,
+                let samples = evaluate_frame_samples(scene, start_frame + i, Some(&mut vpool))?;
+                let enc_res: Result<(), MediaError> = session.render_samples_and_consume(
+                    &samples,
                     needs_unpremul,
                     |rgba, w, h| {
                         if encoders.len() == 1 {
@@ -1116,6 +1147,7 @@ where
     let use_zero_copy_avframe = encoders.len() == 1 && direct_yuv_fmt.is_some();
     let decouple_gpu_simd = will_try_gpu && direct_yuv_fmt.is_some();
     let has_videos = !scene.videos.is_empty();
+    let has_motion_blur = scene_has_motion_blur(scene);
 
     let producer_count = if will_try_gpu {
         1
@@ -1169,16 +1201,15 @@ where
                     if aborted_ref.load(Ordering::Relaxed) {
                         break;
                     }
-                    let eval = evaluate_frame(scene, start_frame + offset);
-                    let vframes = match fetch_video_frames_for_eval(&eval, &mut vpool) {
-                        Ok(v) => v,
+                    let samples = match evaluate_frame_samples(scene, start_frame + offset, Some(&mut vpool)) {
+                        Ok(s) => s,
                         Err(e) => {
                             aborted_ref.store(true, Ordering::Relaxed);
                             let _ = done_tx_err.send(Err(e.into()));
                             break;
                         }
                     };
-                    if work_tx.send((offset, eval, vframes)).is_err() {
+                    if work_tx.send((offset, samples)).is_err() {
                         break;
                     }
                 }
@@ -1229,9 +1260,8 @@ where
                         session.active_backend().as_str().to_string(),
                         session.fallback_reason().map(String::from),
                     ));
-                    let empty_vframes: HashMap<VideoFrameKey, DecodedVideoFrame> = HashMap::new();
 
-                    let mut use_async_yuv = session.supports_async_gpu_yuv();
+                    let mut use_async_yuv = !has_motion_blur && session.supports_async_gpu_yuv();
                     let ring_depth = if use_async_yuv {
                         session.enable_ring_buffers(3).max(1)
                     } else {
@@ -1335,10 +1365,10 @@ where
                     let mut process_one =
                         |session: &mut RenderSession,
                          offset: u32,
-                         eval: &EvaluatedFrame,
-                         vframes: &HashMap<VideoFrameKey, DecodedVideoFrame>|
+                         samples: &FrameSamples|
                          -> Result<bool, EngineError> {
-                            if use_async_yuv {
+                            if use_async_yuv && samples.len() == 1 {
+                                let (eval, vframes) = &samples[0];
                                 // Drain any already-completed async readbacks before enqueuing
                                 drain_ready(session, false, &mut use_async_yuv, &mut async_failed_offsets)?;
                                 let mut empty_polls = 0u32;
@@ -1400,22 +1430,22 @@ where
                                 }
                             }
 
-                            // Sync RGBA -> parallel CPU SIMD fallback path
+                            // Sync RGBA (or motion-blur multi-sample accumulation) -> parallel CPU SIMD path
                             ensure_fallback_pool();
                             let Ok(mut rgba_buf) = rgba_free_rx.recv() else {
                                 return Ok(false);
                             };
-                            session.render_into_rgba_buf(eval, vframes, needs_unpremul, &mut rgba_buf)?;
+                            session.render_samples_into_rgba_buf(samples, needs_unpremul, &mut rgba_buf)?;
                             Ok(rgba_done_tx.send((offset, rgba_buf)).is_ok())
                         };
 
                     let mut loop_res: Result<(), EngineError> = Ok(());
                     if let Some(work_rx) = work_rx_gpu {
                         while !aborted_ref.load(Ordering::Relaxed) {
-                            let Ok((offset, eval, vframes)) = work_rx.recv() else {
+                            let Ok((offset, samples)) = work_rx.recv() else {
                                 break;
                             };
-                            match process_one(&mut session, offset, &eval, &vframes) {
+                            match process_one(&mut session, offset, &samples) {
                                 Ok(true) => {}
                                 Ok(false) => break,
                                 Err(e) => {
@@ -1423,15 +1453,16 @@ where
                                     break;
                                 }
                             }
-                            drop(vframes);
+                            drop(samples);
                         }
                     } else {
                         for &offset in render_offsets_ref {
                             if aborted_ref.load(Ordering::Relaxed) {
                                 break;
                             }
-                            let eval = evaluate_frame(scene, start_frame + offset);
-                            match process_one(&mut session, offset, &eval, &empty_vframes) {
+                            let samples = evaluate_frame_samples(scene, start_frame + offset, None)
+                                .expect("video-free evaluate_frame_samples cannot fail");
+                            match process_one(&mut session, offset, &samples) {
                                 Ok(true) => {}
                                 Ok(false) => break,
                                 Err(e) => {
@@ -1557,8 +1588,6 @@ where
                             session.fallback_reason().map(String::from),
                         ));
                     }
-                    let empty_vframes: HashMap<VideoFrameKey, DecodedVideoFrame> = HashMap::new();
-
                     while !aborted.load(Ordering::Relaxed) {
                         let Ok(mut slot) = free_rx.recv() else {
                             break;
@@ -1566,18 +1595,20 @@ where
                         if aborted.load(Ordering::Relaxed) {
                             break;
                         }
-                        let (offset, eval, vframes_opt) = if let Some(wrx) = &work_rx_clone {
-                            let Ok((off, ev, vf)) = wrx.recv() else {
+                        let (offset, samples) = if let Some(wrx) = &work_rx_clone {
+                            let Ok((off, s)) = wrx.recv() else {
                                 break;
                             };
-                            (off, ev, Some(vf))
+                            (off, s)
                         } else {
                             let k = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
                             if k >= render_offsets.len() {
                                 break;
                             }
                             let off = render_offsets[k];
-                            (off, evaluate_frame(scene, start_frame + off), None)
+                            let s = evaluate_frame_samples(scene, start_frame + off, None)
+                                .expect("video-free evaluate_frame_samples cannot fail");
+                            (off, s)
                         };
                         #[cfg(test)]
                         {
@@ -1588,9 +1619,8 @@ where
                             }
                         }
 
-                        let vframes_ref = vframes_opt.as_ref().unwrap_or(&empty_vframes);
                         let render_res: Result<Result<(), MediaError>, RenderError> =
-                            session.render_and_consume(&eval, vframes_ref, needs_unpremul, |px, w, h| {
+                            session.render_samples_and_consume(&samples, needs_unpremul, |px, w, h| {
                                 match &mut slot {
                                     FrameSlot::DirectFrame(frame) => frame.fill_from_rgba(px, w, h),
                                     FrameSlot::Bytes(buf) => {
@@ -1603,7 +1633,7 @@ where
                                     }
                                 }
                             });
-                        drop(vframes_opt);
+                        drop(samples);
                         match render_res {
                             Ok(Ok(())) => {
                                 if done_tx.send(Ok((offset, slot))).is_err() {
@@ -1750,6 +1780,7 @@ mod tests {
             filter: None,
             clip: None,
             matte: None,
+            motion_blur: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(90.0),
@@ -1781,6 +1812,7 @@ mod tests {
                     filter: None,
                     clip: None,
                     matte: None,
+                    motion_blur: None,
                     kind: LayerKind::Video {
                         asset_id: va.id,
                         width: AnimatedNumber::constant(160.0),
@@ -1814,10 +1846,13 @@ mod tests {
             } else {
                 Some(ColorRgba::new(10, 15, 28, 255))
             },
+            camera: None,
+            motion_blur: None,
             fonts: vec![],
             images: vec![],
             image_sequences: vec![],
             videos,
+            lotties: vec![],
             audio_tracks: vec![],
             frame_keys: Some(frame_keys),
             layers,
@@ -1980,10 +2015,13 @@ mod tests {
             fps: 30.0,
             total_frames: 20,
             background: Some(ColorRgba::BLACK),
+            camera: None,
+            motion_blur: None,
             fonts: vec![],
             images: vec![],
             image_sequences: vec![],
             videos: vec![],
+            lotties: vec![],
             audio_tracks: vec![],
             frame_keys: None,
             layers: vec![
@@ -1998,6 +2036,7 @@ mod tests {
                     filter: None,
                     clip: None,
                     matte: None,
+                    motion_blur: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
@@ -2019,6 +2058,7 @@ mod tests {
                     filter: None,
                     clip: None,
                     matte: None,
+                    motion_blur: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
@@ -2071,6 +2111,8 @@ mod tests {
             fps: 30.0,
             total_frames: 5,
             background: Some(ColorRgba::BLACK),
+            camera: None,
+            motion_blur: None,
             fonts: vec![],
             images: vec![],
             image_sequences: vec![],
@@ -2078,6 +2120,7 @@ mod tests {
                 id: "shared".into(),
                 path: clip_mp4.to_string_lossy().into(),
             }],
+            lotties: vec![],
             audio_tracks: vec![],
             frame_keys: None,
             layers: vec![
@@ -2092,6 +2135,7 @@ mod tests {
                     filter: None,
                     clip: None,
                     matte: None,
+                    motion_blur: None,
                     kind: LayerKind::Video {
                         asset_id: "shared".into(),
                         width: AnimatedNumber::constant(160.0),
@@ -2119,6 +2163,7 @@ mod tests {
                     filter: None,
                     clip: None,
                     matte: None,
+                    motion_blur: None,
                     kind: LayerKind::Video {
                         asset_id: "shared".into(),
                         width: AnimatedNumber::constant(160.0),
@@ -2222,10 +2267,13 @@ mod tests {
             fps: 30.0,
             total_frames,
             background: Some(ColorRgba::new(12, 18, 32, 255)),
+            camera: None,
+            motion_blur: None,
             fonts: vec![],
             images: vec![],
             image_sequences: vec![],
             videos: vec![],
+            lotties: vec![],
             audio_tracks: vec![],
             frame_keys: None,
             layers: vec![LayerNode {
@@ -2249,6 +2297,7 @@ mod tests {
                 filter: None,
                 clip: None,
                 matte: None,
+                motion_blur: None,
                 kind: LayerKind::Rect {
                     width: AnimatedNumber::constant(80.0),
                     height: AnimatedNumber::constant(80.0),
@@ -2414,5 +2463,150 @@ mod tests {
             .unwrap();
         let nb = String::from_utf8_lossy(&probe.stdout).trim().to_string();
         assert_eq!(nb, "40", "expected 40 encoded frames after async fallback, got {nb}");
+    }
+
+    #[test]
+    fn p1_8_shutter_angle_motion_blur_scene_and_per_layer() {
+        // Two fast-moving 20x30 white bars moving 80 px/frame from x=20 (f=0) to x=260 (f=3):
+        // top bar at y=20, bottom bar at y=110. At integer frame 1, both sit at x=[100..120).
+        let fast_x = AnimatedNumber::Interpolate {
+            input_range: vec![0.0, 3.0],
+            output_range: vec![20.0, 260.0],
+            easing: Easing::Linear,
+            extrapolate_left: Extrapolation::Clamp,
+            extrapolate_right: Extrapolation::Clamp,
+        };
+        let make_bar = |id: &str, y: f64, mb: Option<MotionBlurSpec>| LayerNode {
+            id: id.into(),
+            from: 0,
+            duration: 10,
+            visible: true,
+            cache_key: None,
+            transform: TransformSpec {
+                x: fast_x.clone(),
+                y: AnimatedNumber::constant(y),
+                ..Default::default()
+            },
+            blend_mode: BlendMode::SrcOver,
+            filter: None,
+            clip: None,
+            matte: None,
+            motion_blur: mb,
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(20.0),
+                height: AnimatedNumber::constant(30.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(ColorRgba::WHITE),
+                }),
+                stroke: None,
+            },
+        };
+
+        let make_scene = |scene_mb: Option<MotionBlurSpec>, top_mb: Option<MotionBlurSpec>| SceneDocument {
+            id: "mb-test".into(),
+            width: 320,
+            height: 180,
+            fps: 30.0,
+            total_frames: 10,
+            background: Some(ColorRgba::BLACK),
+            camera: None,
+            motion_blur: scene_mb,
+            fonts: vec![],
+            images: vec![],
+            image_sequences: vec![],
+            videos: vec![],
+            lotties: vec![],
+            audio_tracks: vec![],
+            frame_keys: None,
+            layers: vec![make_bar("top", 20.0, top_mb), make_bar("bottom", 110.0, None)],
+        };
+
+        let px_r = |rgba: &[u8], x: u32, y: u32| -> u8 { rgba[((y * 320 + x) * 4) as usize] };
+
+        // 1. No motion blur: frame 1 has sharp white [100..120), pure black at trail x=85 & x=130
+        let sharp_scene = make_scene(None, None);
+        assert!(!scene_has_motion_blur(&sharp_scene));
+        let a_sharp = AssetPool::load(&sharp_scene, 32).unwrap();
+        let mut s_sharp = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, a_sharp).unwrap();
+        let samples_sharp = evaluate_frame_samples(&sharp_scene, 1, None).unwrap();
+        assert_eq!(samples_sharp.len(), 1);
+        let px_sharp = s_sharp.render_samples_to_rgba(&samples_sharp, false).unwrap();
+        assert_eq!(px_r(&px_sharp, 85, 35), 0);
+        assert_eq!(px_r(&px_sharp, 110, 35), 255);
+        assert_eq!(px_r(&px_sharp, 130, 35), 0);
+
+        // 2. Per-layer selective motion blur on TOP bar only: top bar streaks into x=85 & x=130,
+        // while bottom bar stays razor-sharp (0 at x=85 & x=130, 255 at x=110)!
+        let mb = MotionBlurSpec {
+            samples: 16,
+            shutter_angle: 180.0,
+            shutter_phase: -90.0,
+        };
+        let selective_scene = make_scene(None, Some(mb));
+        assert!(scene_has_motion_blur(&selective_scene));
+        let a_sel = AssetPool::load(&selective_scene, 32).unwrap();
+        let mut s_sel = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, a_sel).unwrap();
+        let samples_sel = evaluate_frame_samples(&selective_scene, 1, None).unwrap();
+        assert_eq!(samples_sel.len(), 16);
+        let px_sel = s_sel.render_samples_to_rgba(&samples_sel, false).unwrap();
+
+        let top_trail_l = px_r(&px_sel, 85, 35);
+        let top_trail_r = px_r(&px_sel, 130, 35);
+        assert!(
+            top_trail_l > 20 && top_trail_l < 235 && top_trail_r > 20 && top_trail_r < 235,
+            "per-layer motion blur must create intermediate trail on top bar: L={top_trail_l}, R={top_trail_r}"
+        );
+        assert_eq!(px_r(&px_sel, 85, 125), 0, "unblurred bottom bar must stay sharp at x=85");
+        assert_eq!(px_r(&px_sel, 110, 125), 255, "unblurred bottom bar must stay crisp white at x=110");
+        assert_eq!(px_r(&px_sel, 130, 125), 0, "unblurred bottom bar must stay sharp at x=130");
+
+        // 3. Scene-level motion blur blurs BOTH bars AND renders end-to-end through overlapped pipeline!
+        let global_scene = make_scene(Some(mb), None);
+        let a_glob = AssetPool::load(&global_scene, 32).unwrap();
+        let mut s_glob = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, a_glob).unwrap();
+        let samples_glob = evaluate_frame_samples(&global_scene, 1, None).unwrap();
+        let px_glob = s_glob.render_samples_to_rgba(&samples_glob, false).unwrap();
+        let bot_trail_l = px_r(&px_glob, 85, 125);
+        let bot_trail_r = px_r(&px_glob, 130, 125);
+        assert!(
+            bot_trail_l > 20 && bot_trail_l < 235 && bot_trail_r > 20 && bot_trail_r < 235,
+            "scene motion blur must streak bottom bar too: L={bot_trail_l}, R={bot_trail_r}"
+        );
+
+        let dir = tempdir().unwrap();
+        let mp4 = dir.path().join("mb_e2e.mp4");
+        let res = render_video::<fn(ProgressEvent)>(
+            &global_scene,
+            &RenderOptions {
+                scale: 1.0,
+                start_frame: None,
+                end_frame: None,
+                backend: BackendPreference::Auto,
+                workers: Some(2),
+                chunks: Some(1),
+                muted: true,
+                cache_budget_mb: Some(32),
+                outputs: vec![OutputSpec {
+                    output_path: mp4.to_string_lossy().into(),
+                    codec: VideoCodec::H264,
+                    encoder: EncoderPreference::Software,
+                    alpha: false,
+                    width: None,
+                    height: None,
+                    crop: None,
+                    bitrate: Some(2_000_000),
+                    crf: None,
+                    gop: Some(5),
+                    preset: Some("ultrafast".into()),
+                    audio_bitrate: None,
+                    audio_sample_rate: None,
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.frames_rendered, 10);
+        assert!(res.outputs[0].bytes > 1000);
     }
 }

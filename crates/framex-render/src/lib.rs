@@ -4,10 +4,11 @@ pub mod assets;
 pub mod backend;
 pub mod draw;
 mod egl_headless;
+pub mod lottie;
 
 pub use assets::{
-    validate_scene_sksl, AssetPool, CachedLayerEntry, DecodedVideoFrame, RenderError,
-    SharedImageSequenceCache, SharedLayerCache, SharedRgbaImage,
+    validate_scene_lotties, validate_scene_sksl, AssetPool, CachedLayerEntry, DecodedVideoFrame,
+    RenderError, SharedImageSequenceCache, SharedLayerCache, SharedRgbaImage,
 };
 pub use backend::{probe_gpu, ActiveBackend, AsyncYuvFrame, GpuProbeInfo, RenderSession};
 
@@ -148,10 +149,13 @@ mod tests {
             } else {
                 Some(ColorRgba::new(10, 20, 30, 255))
             },
+            camera: None,
+            motion_blur: None,
             fonts: vec![],
             images: vec![],
             image_sequences: vec![],
             videos: vec![],
+            lotties: vec![],
             audio_tracks: vec![],
             frame_keys: None,
             layers: vec![
@@ -179,6 +183,7 @@ mod tests {
                     }),
                     clip: None,
                     matte: None,
+                    motion_blur: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(280.0),
                         height: AnimatedNumber::constant(140.0),
@@ -217,6 +222,7 @@ mod tests {
                     filter: None,
                     clip: None,
                     matte: None,
+                    motion_blur: None,
                     kind: LayerKind::Text {
                         text: AnimatedString::static_str("framex 中文测试"),
                         runs: vec![],
@@ -273,10 +279,13 @@ mod tests {
             fps: 30.0,
             total_frames: 4,
             background: Some(ColorRgba::BLACK),
+            camera: None,
+            motion_blur: None,
             fonts: vec![],
             images: vec![],
             image_sequences: vec![],
             videos: vec![],
+            lotties: vec![],
             audio_tracks: vec![],
             frame_keys: None,
             layers: vec![LayerNode {
@@ -300,6 +309,7 @@ mod tests {
                 filter: None,
                 clip: None,
                 matte: None,
+                motion_blur: None,
                 kind: LayerKind::Group {
                     children: vec![LayerNode {
                         id: "badge".into(),
@@ -312,6 +322,7 @@ mod tests {
                         filter: None,
                         clip: None,
                         matte: None,
+                        motion_blur: None,
                         kind: LayerKind::Rect {
                             width: AnimatedNumber::constant(40.0),
                             height: AnimatedNumber::constant(30.0),
@@ -393,10 +404,13 @@ mod tests {
             fps: 30.0,
             total_frames,
             background: Some(ColorRgba::BLACK),
+            camera: None,
+            motion_blur: None,
             fonts: vec![],
             images: vec![],
             image_sequences: vec![],
             videos: vec![],
+            lotties: vec![],
             audio_tracks: vec![],
             frame_keys: None,
             layers,
@@ -433,6 +447,7 @@ mod tests {
             filter: None,
             clip: None,
             matte: None,
+            motion_blur: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(100.0),
                 height: AnimatedNumber::constant(100.0),
@@ -474,6 +489,7 @@ mod tests {
             filter: None,
             clip: None,
             matte: None,
+            motion_blur: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(200.0),
                 height: AnimatedNumber::constant(100.0),
@@ -534,6 +550,7 @@ mod tests {
                 invert: true,
             }),
             matte: None,
+            motion_blur: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(320.0),
                 height: AnimatedNumber::constant(180.0),
@@ -570,6 +587,7 @@ mod tests {
                 filter: None,
                 clip: None,
                 matte: None,
+                motion_blur: None,
                 kind: LayerKind::Group {
                     children: vec![
                         LayerNode {
@@ -583,6 +601,7 @@ mod tests {
                             filter: None,
                             clip: None,
                             matte: None,
+                            motion_blur: None,
                             kind: LayerKind::Rect {
                                 width: AnimatedNumber::constant(160.0),
                                 height: AnimatedNumber::constant(180.0),
@@ -607,6 +626,7 @@ mod tests {
                             filter: None,
                             clip: None,
                             matte: None,
+                            motion_blur: None,
                             kind: LayerKind::Rect {
                                 width: AnimatedNumber::constant(160.0),
                                 height: AnimatedNumber::constant(180.0),
@@ -638,6 +658,7 @@ mod tests {
                         mode,
                         layer: Box::new(matte_group),
                     }),
+                    motion_blur: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
@@ -718,6 +739,7 @@ mod tests {
                     filter: None,
                     clip: None,
                     matte: None,
+                    motion_blur: None,
                     kind: LayerKind::Image {
                         asset_id: "atlas".into(),
                         width: AnimatedNumber::constant(80.0),
@@ -748,6 +770,7 @@ mod tests {
                     filter: None,
                     clip: None,
                     matte: None,
+                    motion_blur: None,
                     kind: LayerKind::ImageSequence {
                         asset_id: "anim_seq".into(),
                         width: AnimatedNumber::constant(80.0),
@@ -827,6 +850,7 @@ mod tests {
             }),
             clip: None,
             matte: None,
+            motion_blur: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(40.0),
                 height: AnimatedNumber::constant(40.0),
@@ -876,6 +900,7 @@ mod tests {
             }),
             clip: None,
             matte: None,
+            motion_blur: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(120.0),
@@ -906,6 +931,7 @@ mod tests {
             }),
             clip: None,
             matte: None,
+            motion_blur: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(120.0),
@@ -955,6 +981,7 @@ mod tests {
                 }),
                 clip: None,
                 matte: None,
+                motion_blur: None,
                 kind: LayerKind::Rect {
                     width: AnimatedNumber::constant(50.0),
                     height: AnimatedNumber::constant(50.0),
@@ -984,6 +1011,7 @@ mod tests {
             filter: None,
             clip: None,
             matte: None,
+            motion_blur: None,
             kind: LayerKind::Path {
                 d: AnimatedString::Samples {
                     values: vec![
@@ -1019,6 +1047,7 @@ mod tests {
             filter: None,
             clip: None,
             matte: None,
+            motion_blur: None,
             kind: LayerKind::Path {
                 d: AnimatedString::static_str("M 20 155 L 300 155"),
                 trim_start: AnimatedNumber::constant(0.0),
@@ -1055,5 +1084,344 @@ mod tests {
         // Dash offset shift at y=155, x=50 (starts at x=20: [20..40) on, [40..60) off at offset=0; inverted at offset=20)
         assert_eq!(px_at(&f0, 320, 50, 155)[2], 0, "x=50 must be in dash gap at dash_offset=0");
         assert!(px_at(&f1, 320, 50, 155)[2] > 200, "x=50 must be lit after dash_offset=20 shift");
+    }
+
+    #[test]
+    fn p1_6_mesh_warp_coons_patch_and_grid_deformation() {
+        let dir = tempfile::tempdir().unwrap();
+        // 64x64 two-tone texture: left half (x < 32) pure red, right half (x >= 32) pure blue
+        let mut tex_rgba = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let c: [u8; 4] = if x < 32 {
+                    [240, 15, 15, 255]
+                } else {
+                    [15, 15, 240, 255]
+                };
+                let idx = (y * 64 + x) * 4;
+                tex_rgba[idx..idx + 4].copy_from_slice(&c);
+            }
+        }
+        let tex_path = dir.path().join("split.png");
+        std::fs::write(&tex_path, encode_rgba_png(&tex_rgba, 64, 64, false).unwrap()).unwrap();
+
+        // 1. Coons Patch with top edge strongly bowed downward so (160, 40) falls OUTSIDE the patch
+        let coons_layer = LayerNode {
+            id: "coons".into(),
+            from: 0,
+            duration: 10,
+            visible: true,
+            cache_key: None,
+            transform: TransformSpec::default(),
+            blend_mode: BlendMode::SrcOver,
+            filter: None,
+            clip: None,
+            matte: None,
+            motion_blur: None,
+            kind: LayerKind::MeshWarp {
+                asset_id: Some("split".into()),
+                src_rect: None,
+                fill: None,
+                color_blend_mode: BlendMode::Modulate,
+                mesh: MeshWarpMode::CoonsPatch {
+                    cubics: [
+                        AnimatedPoint2::constant(40.0, 20.0),   // TL
+                        AnimatedPoint2::constant(100.0, 140.0), // top c1 (bowed down!)
+                        AnimatedPoint2::constant(220.0, 140.0), // top c2 (bowed down!)
+                        AnimatedPoint2::constant(280.0, 20.0),  // TR
+                        AnimatedPoint2::constant(280.0, 66.0),  // right c1
+                        AnimatedPoint2::constant(280.0, 113.0), // right c2
+                        AnimatedPoint2::constant(280.0, 160.0), // BR
+                        AnimatedPoint2::constant(200.0, 160.0), // bottom c1
+                        AnimatedPoint2::constant(120.0, 160.0), // bottom c2
+                        AnimatedPoint2::constant(40.0, 160.0),  // BL
+                        AnimatedPoint2::constant(40.0, 113.0),  // left c1
+                        AnimatedPoint2::constant(40.0, 66.0),   // left c2
+                    ],
+                    colors: None,
+                    tex_coords: None,
+                },
+            },
+        };
+        let mut scene_coons = empty_scene(320, 180, 10, vec![coons_layer]);
+        scene_coons.images.push(ImageAsset {
+            id: "split".into(),
+            path: tex_path.to_string_lossy().into(),
+        });
+        let a_coons = AssetPool::load(&scene_coons, 32).unwrap();
+        let mut s_coons = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, a_coons).unwrap();
+        let px_coons = s_coons
+            .render_to_rgba(&evaluate_frame(&scene_coons, 0), &HashMap::new(), false)
+            .unwrap();
+
+        // Top-center (160, 40) must be black background because top cubic bowed downward
+        assert_eq!(px_at(&px_coons, 320, 160, 40)[0], 0);
+        assert_eq!(px_at(&px_coons, 320, 160, 40)[2], 0);
+        // Lower-left inside patch (110, 135) must map to RED texture half; lower-right (210, 135) to BLUE
+        let left_c = px_at(&px_coons, 320, 110, 135);
+        let right_c = px_at(&px_coons, 320, 210, 135);
+        assert!(left_c[0] > 200 && left_c[2] < 40, "expected red Coons left, got {left_c:?}");
+        assert!(right_c[2] > 200 && right_c[0] < 40, "expected blue Coons right, got {right_c:?}");
+
+        // 2. 2x2 Grid Warp: center vertex (idx 4) animates right from x=160 (f=0) to x=240 (f=5),
+        // pulling the red/blue UV seam past x=200!
+        let center_x = AnimatedNumber::Interpolate {
+            input_range: vec![0.0, 5.0],
+            output_range: vec![160.0, 240.0],
+            easing: Easing::Linear,
+            extrapolate_left: Extrapolation::Clamp,
+            extrapolate_right: Extrapolation::Clamp,
+        };
+        let grid_layer = LayerNode {
+            id: "grid".into(),
+            from: 0,
+            duration: 10,
+            visible: true,
+            cache_key: None,
+            transform: TransformSpec::default(),
+            blend_mode: BlendMode::SrcOver,
+            filter: None,
+            clip: None,
+            matte: None,
+            motion_blur: None,
+            kind: LayerKind::MeshWarp {
+                asset_id: Some("split".into()),
+                src_rect: None,
+                fill: None,
+                color_blend_mode: BlendMode::Modulate,
+                mesh: MeshWarpMode::Grid {
+                    cols: 2,
+                    rows: 2,
+                    points: vec![
+                        AnimatedPoint2::constant(40.0, 20.0),
+                        AnimatedPoint2::constant(160.0, 20.0),
+                        AnimatedPoint2::constant(280.0, 20.0),
+                        AnimatedPoint2::constant(40.0, 90.0),
+                        AnimatedPoint2 {
+                            x: center_x,
+                            y: AnimatedNumber::constant(90.0),
+                        },
+                        AnimatedPoint2::constant(280.0, 90.0),
+                        AnimatedPoint2::constant(40.0, 160.0),
+                        AnimatedPoint2::constant(160.0, 160.0),
+                        AnimatedPoint2::constant(280.0, 160.0),
+                    ],
+                    colors: None,
+                },
+            },
+        };
+        let mut scene_grid = empty_scene(320, 180, 10, vec![grid_layer]);
+        scene_grid.images.push(ImageAsset {
+            id: "split".into(),
+            path: tex_path.to_string_lossy().into(),
+        });
+        let a_grid = AssetPool::load(&scene_grid, 32).unwrap();
+        let mut s_grid = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, a_grid).unwrap();
+        let g0 = s_grid.render_to_rgba(&evaluate_frame(&scene_grid, 0), &HashMap::new(), false).unwrap();
+        let g5 = s_grid.render_to_rgba(&evaluate_frame(&scene_grid, 5), &HashMap::new(), false).unwrap();
+
+        let probe0 = px_at(&g0, 320, 200, 90);
+        let probe5 = px_at(&g5, 320, 200, 90);
+        assert!(probe0[2] > 200 && probe0[0] < 40, "at f=0 (200,90) must be blue, got {probe0:?}");
+        assert!(probe5[0] > 200 && probe5[2] < 40, "at f=5 (200,90) must warp into red, got {probe5:?}");
+    }
+
+    #[test]
+    fn p1_7_cross_platform_thorvg_lottie_rendering_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        // Minimal valid Lottie v5.5.2 (200x200, 30fps, 30 frames): orange 40x40 square slides x=30 -> x=170
+        let lottie_json = r#"{
+            "v": "5.5.2",
+            "fr": 30,
+            "ip": 0,
+            "op": 30,
+            "w": 200,
+            "h": 200,
+            "nm": "sliding_box",
+            "ddd": 0,
+            "assets": [],
+            "layers": [{
+                "ddd": 0,
+                "ind": 1,
+                "ty": 4,
+                "nm": "box",
+                "sr": 1,
+                "ks": {
+                    "o": { "a": 0, "k": 100 },
+                    "r": { "a": 0, "k": 0 },
+                    "p": {
+                        "a": 1,
+                        "k": [
+                            { "t": 0, "s": [30, 100, 0], "e": [170, 100, 0], "i": { "x": 1, "y": 1 }, "o": { "x": 0, "y": 0 } },
+                            { "t": 29, "s": [170, 100, 0] }
+                        ]
+                    },
+                    "a": { "a": 0, "k": [0, 0, 0] },
+                    "s": { "a": 0, "k": [100, 100, 100] }
+                },
+                "ao": 0,
+                "shapes": [{
+                    "ty": "gr",
+                    "it": [
+                        { "ty": "rc", "d": 1, "s": { "a": 0, "k": [40, 40] }, "p": { "a": 0, "k": [0, 0] }, "r": { "a": 0, "k": 0 } },
+                        { "ty": "fl", "c": { "a": 0, "k": [0.95, 0.45, 0.05, 1] }, "o": { "a": 0, "k": 100 } },
+                        { "ty": "tr", "p": { "a": 0, "k": [0, 0] }, "a": { "a": 0, "k": [0, 0] }, "s": { "a": 0, "k": [100, 100] }, "r": { "a": 0, "k": 0 }, "o": { "a": 0, "k": 100 } }
+                    ]
+                }],
+                "ip": 0,
+                "op": 30,
+                "st": 0
+            }]
+        }"#;
+        let lot_path = dir.path().join("slide.json");
+        std::fs::write(&lot_path, lottie_json).unwrap();
+
+        let bad_lot_path = dir.path().join("broken.json");
+        std::fs::write(&bad_lot_path, "{ not valid lottie }").unwrap();
+
+        let mut bad_scene = empty_scene(200, 200, 30, vec![]);
+        bad_scene.lotties.push(LottieAsset {
+            id: "broken".into(),
+            path: bad_lot_path.to_string_lossy().into(),
+        });
+        let bad_diags = validate_scene_lotties(&bad_scene);
+        assert!(
+            bad_diags.iter().any(|d| d.code == "INVALID_LOTTIE_ASSET"),
+            "malformed Lottie JSON must fail validation, got {bad_diags:?}"
+        );
+
+        let mut scene = empty_scene(
+            200,
+            200,
+            30,
+            vec![LayerNode {
+                id: "lot1".into(),
+                from: 0,
+                duration: 30,
+                visible: true,
+                cache_key: None,
+                transform: TransformSpec::default(),
+                blend_mode: BlendMode::SrcOver,
+                filter: None,
+                clip: None,
+                matte: None,
+                motion_blur: None,
+                kind: LayerKind::Lottie {
+                    asset_id: "slide".into(),
+                    width: AnimatedNumber::constant(200.0),
+                    height: AnimatedNumber::constant(200.0),
+                    fit: FitMode::Contain,
+                    radius: AnimatedNumber::constant(0.0),
+                    trim_start_sec: 0.0,
+                    playback_rate: 1.0,
+                    frame: None,
+                    overflow: VideoOverflow::Hold,
+                },
+            }],
+        );
+        scene.lotties.push(LottieAsset {
+            id: "slide".into(),
+            path: lot_path.to_string_lossy().into(),
+        });
+        assert!(validate_scene_lotties(&scene).is_empty());
+
+        let assets = AssetPool::load(&scene, 32).unwrap();
+        let mut session = RenderSession::new(200, 200, 1.0, BackendPreference::Cpu, assets).unwrap();
+        let f0 = session.render_to_rgba(&evaluate_frame(&scene, 0), &HashMap::new(), false).unwrap();
+        let f29 = session.render_to_rgba(&evaluate_frame(&scene, 29), &HashMap::new(), false).unwrap();
+
+        // Frame 0: square centered at (30, 100) -> orange there, black at (170, 100)
+        let f0_left = px_at(&f0, 200, 30, 100);
+        let f0_right = px_at(&f0, 200, 170, 100);
+        assert!(f0_left[0] > 200 && f0_left[1] > 80 && f0_left[2] < 40, "f0 left={f0_left:?}");
+        assert_eq!(f0_right[0], 0, "f0 right must be black, got {f0_right:?}");
+
+        // Frame 29: square moved to (170, 100) -> black at (30, 100), orange at (170, 100)
+        let f29_left = px_at(&f29, 200, 30, 100);
+        let f29_right = px_at(&f29, 200, 170, 100);
+        assert_eq!(f29_left[0], 0, "f29 left must be black, got {f29_left:?}");
+        assert!(f29_right[0] > 200 && f29_right[1] > 80 && f29_right[2] < 40, "f29 right={f29_right:?}");
+
+        // Explicit frame override on frame 0 jumps directly to frame 29
+        if let LayerKind::Lottie { frame, .. } = &mut scene.layers[0].kind {
+            *frame = Some(AnimatedNumber::constant(29.0));
+        }
+        let f0_override = session
+            .render_to_rgba(&evaluate_frame(&scene, 0), &HashMap::new(), false)
+            .unwrap();
+        assert!(px_at(&f0_override, 200, 170, 100)[0] > 200);
+        assert_eq!(px_at(&f0_override, 200, 30, 100)[0], 0);
+    }
+
+    #[test]
+    fn p1_8_scene_camera_pan_zoom_and_3d_tilt() {
+        let box_layer = LayerNode {
+            id: "center-box".into(),
+            from: 0,
+            duration: 10,
+            visible: true,
+            cache_key: None,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(140.0),
+                y: AnimatedNumber::constant(70.0),
+                ..Default::default()
+            },
+            blend_mode: BlendMode::SrcOver,
+            filter: None,
+            clip: None,
+            matte: None,
+            motion_blur: None,
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(40.0),
+                height: AnimatedNumber::constant(40.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(ColorRgba::new(20, 235, 40, 255)),
+                }),
+                stroke: None,
+            },
+        };
+
+        let mut scene = empty_scene(320, 180, 10, vec![box_layer]);
+        scene.camera = Some(CameraSpec {
+            x: AnimatedNumber::Samples {
+                values: vec![0.0, 100.0, 0.0, 0.0],
+            },
+            zoom: AnimatedNumber::Samples {
+                values: vec![1.0, 1.0, 2.5, 1.0],
+            },
+            rotate_y_deg: AnimatedNumber::Samples {
+                values: vec![0.0, 0.0, 0.0, 60.0],
+            },
+            perspective: AnimatedNumber::constant(350.0),
+            ..CameraSpec::default()
+        });
+
+        let assets = AssetPool::load(&scene, 32).unwrap();
+        let mut session = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, assets).unwrap();
+        let f0 = session.render_to_rgba(&evaluate_frame(&scene, 0), &HashMap::new(), false).unwrap();
+        let f1 = session.render_to_rgba(&evaluate_frame(&scene, 1), &HashMap::new(), false).unwrap();
+        let f2 = session.render_to_rgba(&evaluate_frame(&scene, 2), &HashMap::new(), false).unwrap();
+        let f3 = session.render_to_rgba(&evaluate_frame(&scene, 3), &HashMap::new(), false).unwrap();
+
+        // f0: identity camera -> green at (160, 90), black at (160, 55) and (60, 90)
+        assert!(px_at(&f0, 320, 160, 90)[1] > 200);
+        assert_eq!(px_at(&f0, 320, 160, 55)[1], 0);
+        assert_eq!(px_at(&f0, 320, 60, 90)[1], 0);
+
+        // f1: camera panned right +100 -> world box shifts left to x=[40..80]
+        assert!(px_at(&f1, 320, 60, 90)[1] > 200, "camera pan right must shift box left to (60,90)");
+        assert_eq!(px_at(&f1, 320, 160, 90)[1], 0);
+
+        // f2: camera zoomed 2.5x -> box expands to 100x100 covering y=[40..140], so (160, 55) is green!
+        assert!(px_at(&f2, 320, 160, 55)[1] > 200, "camera zoom 2.5x must enlarge box to (160,55)");
+
+        // f3: camera yawed 60deg -> green area visibly foreshortened vs f0
+        let area_f0 = f0.chunks_exact(4).filter(|p| p[1] > 180).count();
+        let area_f3 = f3.chunks_exact(4).filter(|p| p[1] > 180).count();
+        assert!(
+            area_f3 > 300 && area_f3 < area_f0 * 7 / 10,
+            "camera 3D rotate_y must foreshorten scene: f0={area_f0}, f3={area_f3}"
+        );
     }
 }
