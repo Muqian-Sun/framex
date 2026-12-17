@@ -2272,6 +2272,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let out_mp4 = dir.path().join("cpu_no_deadlock.mp4");
         let scene = make_deadlock_test_scene(40);
+        // Warm up FontMgr/fontconfig cache outside the deadlock timer (cold Linux CI with
+        // fonts-noto-cjk in unoptimized debug builds can take >5s just on first FontMgr::new).
+        let warm_assets = AssetPool::load(&scene, 16).unwrap();
+        let _warm_session = RenderSession::new(32, 32, 1.0, BackendPreference::Cpu, warm_assets).unwrap();
+
         let opts = RenderOptions {
             scale: 1.0,
             start_frame: None,
@@ -2305,7 +2310,7 @@ mod tests {
         });
 
         let res = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .unwrap_or_else(|e| {
                 panic!(
                     "DEADLOCK: CPU multi-worker pipeline hung when frame 0 stalled (stall_hits={}): {e}",
@@ -2336,6 +2341,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let out_mp4 = dir.path().join("gpu_fallback_no_deadlock.mp4");
         let scene = make_deadlock_test_scene(40);
+        let warm_assets = AssetPool::load(&scene, 16).unwrap();
+        let _warm_session = RenderSession::new(32, 32, 1.0, BackendPreference::Auto, warm_assets).unwrap();
+
         let opts = RenderOptions {
             scale: 1.0,
             start_frame: None,
@@ -2369,7 +2377,7 @@ mod tests {
         });
 
         let res = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .unwrap_or_else(|e| {
                 panic!(
                     "DEADLOCK: GPU async YUV fallback or SIMD worker pool hung (async_none_hits={}, simd_stall_hits={}): {e}",
