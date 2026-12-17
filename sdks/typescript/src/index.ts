@@ -1,3 +1,3 @@
 export * from './types.js';
-export * from './runtime.js';
+export { FramexError, FramexSession } from './runtime.js';
 export * from './composition.js';

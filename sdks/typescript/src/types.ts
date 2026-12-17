@@ -2,9 +2,6 @@
  * Strict TypeScript IR types matching Rust `framex-ir` protocol v1.
  */
 
-export const PROTOCOL_MAGIC = 'FRMX';
-export const PROTOCOL_VERSION = 1;
-
 export interface ColorRgba {
   r: number;
   g: number;

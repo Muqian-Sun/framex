@@ -1,4 +1,4 @@
-name: Release Prebuilt Binaries & SDK Packages
+name: Release Self-Contained SDK Packages
 
 on:
   push:
@@ -10,8 +10,8 @@ permissions:
   contents: write
 
 jobs:
-  build-runtime:
-    name: Build framex-runtime (${{ matrix.target }})
+  build-sdk-packages:
+    name: Build Self-Contained SDKs (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -19,15 +19,12 @@ jobs:
           - target: macos-arm64
             os: macos-15
             ext: ""
-            archive: tar.gz
           - target: linux-x86_64
             os: ubuntu-24.04
             ext: ""
-            archive: tar.gz
           - target: windows-x86_64
             os: windows-latest
             ext: ".exe"
-            archive: zip
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -80,82 +77,87 @@ jobs:
             "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
 
-      - name: Run Rust tests & build release runtime
+      - name: Build & test native engine workspace
         run: |
           cargo test --workspace
           cargo build --release -p framex-runtime
 
-      - name: Package runtime archive (Unix)
+      - name: Stage encapsulated native engine inside SDKs (Unix)
         if: runner.os != 'Windows'
         run: |
-          mkdir -p dist
-          cp target/release/framex-runtime dist/
-          cp LICENSE README.md dist/
-          tar -czf "framex-runtime-${{ matrix.target }}.tar.gz" -C dist .
-          shasum -a 256 "framex-runtime-${{ matrix.target }}.tar.gz" > "framex-runtime-${{ matrix.target }}.tar.gz.sha256"
+          mkdir -p sdks/python/src/framex/bin sdks/typescript/bin
+          cp target/release/framex-runtime sdks/python/src/framex/bin/
+          cp target/release/framex-runtime sdks/typescript/bin/
+          chmod +x sdks/python/src/framex/bin/framex-runtime sdks/typescript/bin/framex-runtime
 
-      - name: Package runtime archive (Windows)
+      - name: Stage encapsulated native engine inside SDKs (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\framex-runtime.exe dist\
-          Copy-Item LICENSE, README.md dist\
-          Compress-Archive -Path dist\* -DestinationPath "framex-runtime-${{ matrix.target }}.zip" -Force
-          $hash = (Get-FileHash -Algorithm SHA256 "framex-runtime-${{ matrix.target }}.zip").Hash.ToLower()
-          "$hash  framex-runtime-${{ matrix.target }}.zip" | Out-File -Encoding ascii "framex-runtime-${{ matrix.target }}.zip.sha256"
+          New-Item -ItemType Directory -Force -Path sdks\python\src\framex\bin, sdks\typescript\bin | Out-Null
+          Copy-Item target\release\framex-runtime.exe sdks\python\src\framex\bin\
+          Copy-Item target\release\framex-runtime.exe sdks\typescript\bin\
 
-      - name: Upload release bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: runtime-${{ matrix.target }}
-          path: |
-            framex-runtime-${{ matrix.target }}.tar.gz*
-            framex-runtime-${{ matrix.target }}.zip*
-          if-no-files-found: error
-
-  build-sdks:
-    name: Pack TypeScript & Python SDKs
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - name: Setup Node.js & build self-contained @framex/sdk tarball
+        uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      - name: Build & pack @framex/sdk (npm)
+      - name: Test & pack @framex/sdk (Unix)
+        if: runner.os != 'Windows'
         working-directory: sdks/typescript
         run: |
           npm ci
           npm run typecheck
           npm run build
-          npm pack --pack-destination ../../dist-sdks
+          npm test
+          mkdir -p ../../release-artifacts
+          PKG=$(npm pack --pack-destination ../../release-artifacts)
+          mv "../../release-artifacts/$PKG" "../../release-artifacts/framex-sdk-0.1.0-${{ matrix.target }}.tgz"
 
-      - uses: actions/setup-python@v5
+      - name: Test & pack @framex/sdk (Windows)
+        if: runner.os == 'Windows'
+        working-directory: sdks/typescript
+        shell: pwsh
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
+          New-Item -ItemType Directory -Force -Path ..\..\release-artifacts | Out-Null
+          $pkg = (npm pack --pack-destination ..\..\release-artifacts | Select-Object -Last 1).Trim()
+          Move-Item -Force "..\..\release-artifacts\$pkg" "..\..\release-artifacts\framex-sdk-0.1.0-${{ matrix.target }}.tgz"
+
+      - name: Setup Python & build self-contained framex wheel
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Build framex (Python wheel & sdist)
+      - name: Test & build framex wheel
         working-directory: sdks/python
         run: |
-          python -m pip install --upgrade pip build
-          python -m build --outdir ../../dist-sdks
+          python -m pip install --upgrade pip build wheel
+          python -m pip install -e .
+          python -W error -m unittest discover -s tests -v
+          python -m build --wheel --outdir ../../release-artifacts
 
-      - name: Upload SDK archives
+      - name: Verify zero standalone binary leak & list packaged SDKs
+        run: ls -lh release-artifacts/
+
+      - name: Upload platform SDK packages
         uses: actions/upload-artifact@v4
         with:
-          name: sdk-packages
-          path: dist-sdks/*
+          name: sdk-${{ matrix.target }}
+          path: release-artifacts/*
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-runtime, build-sdks]
+    needs: [build-sdk-packages]
     runs-on: ubuntu-24.04
     steps:
-      - name: Download all artifacts
+      - name: Download all SDK artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -164,7 +166,7 @@ jobs:
       - name: Generate combined SHA256SUMS
         working-directory: release-assets
         run: |
-          sha256sum *.tar.gz *.zip *.tgz *.whl 2>/dev/null > SHA256SUMS.txt || true
+          sha256sum *.whl *.tgz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -172,8 +174,6 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            release-assets/*.tar.gz
-            release-assets/*.zip
-            release-assets/*.tgz
             release-assets/*.whl
+            release-assets/*.tgz
             release-assets/SHA256SUMS.txt

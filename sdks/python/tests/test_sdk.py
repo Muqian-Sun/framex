@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import struct
@@ -10,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import framex
 from framex import (
     Composition,
     Easing,
@@ -17,7 +19,6 @@ from framex import (
     FramexSession,
     anim,
     probe,
-    resolve_runtime_binary,
 )
 
 
@@ -48,8 +49,18 @@ def write_sine_wav(path: Path, duration_sec: float = 1.0, sr: int = 44100) -> No
 
 
 class TestFramexPythonSdk(unittest.TestCase):
+    def test_public_sdk_hides_engine_internals(self) -> None:
+        self.assertFalse(hasattr(framex, "resolve_runtime_binary"))
+        self.assertFalse(hasattr(framex, "runtime"))
+        self.assertFalse(hasattr(FramexSession, "invoke"))
+        self.assertNotIn("runtime_path", inspect.signature(Composition.__init__).parameters)
+        self.assertNotIn("runtime_path", inspect.signature(FramexSession.__init__).parameters)
+        self.assertNotIn("runtime_path", inspect.signature(probe).parameters)
+
     def test_private_runtime_rejects_direct_cli(self) -> None:
-        binary = resolve_runtime_binary()
+        from framex._runtime import _resolve_engine_binary
+
+        binary = _resolve_engine_binary()
         proc = subprocess.run([str(binary), "probe"], capture_output=True, text=True, check=False)
         self.assertNotEqual(proc.returncode, 0)
         data = json.loads(proc.stdout.strip())

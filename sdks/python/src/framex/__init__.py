@@ -1,5 +1,5 @@
 from .composition import Composition, Easing, SequenceBuilder, anim, parse_color, probe
-from .runtime import Diagnostic, FramexError, FramexSession, resolve_runtime_binary
+from ._runtime import Diagnostic, FramexError, FramexSession
 from .types import (
     BackendPreference,
     BlendMode,
@@ -53,5 +53,4 @@ __all__ = [
     "anim",
     "parse_color",
     "probe",
-    "resolve_runtime_binary",
 ]

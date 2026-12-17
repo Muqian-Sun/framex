@@ -1,6 +1,6 @@
 /**
- * Private IPC client & persistent FramexSession daemon driving the managed Rust `framex-runtime`
- * binary over framed MessagePack + NDJSON.
+ * Internal IPC client & persistent FramexSession managing the encapsulated native engine.
+ * Raw binary paths, IPC protocol constants, and transport invocation are kept private to the SDK.
  */
 
 import fs from 'node:fs';
@@ -9,13 +9,13 @@ import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { encode } from '@msgpack/msgpack';
-import {
-  PROTOCOL_MAGIC,
-  PROTOCOL_VERSION,
-  type Diagnostic,
-  type HostProbeReport,
-  type ProgressEvent,
-} from './types.js';
+import type { Diagnostic, HostProbeReport, ProgressEvent } from './types.js';
+
+const PROTOCOL_MAGIC = 'FRMX';
+const PROTOCOL_VERSION = 1;
+
+/** Internal symbol used by Composition/probe to dispatch requests through FramexSession. */
+export const INTERNAL_INVOKE = Symbol('framex.internalInvoke');
 
 export class FramexError extends Error {
   readonly code: string;
@@ -33,10 +33,23 @@ export class FramexError extends Error {
   }
 }
 
-export function resolveRuntimeBinary(explicitPath?: string): string {
+function ensureExecutable(filePath: string): void {
+  if (process.platform === 'win32') return;
+  try {
+    const mode = fs.statSync(filePath).mode;
+    if ((mode & 0o111) === 0) {
+      fs.chmodSync(filePath, mode | 0o755);
+    }
+  } catch {
+    // Best-effort permission normalization for bundled binaries
+  }
+}
+
+/** @internal */
+export function _resolveEngineBinary(): string {
   const candidates: string[] = [];
-  if (explicitPath) candidates.push(path.resolve(explicitPath));
-  if (process.env.FRAMEX_RUNTIME_PATH) candidates.push(path.resolve(process.env.FRAMEX_RUNTIME_PATH));
+  const envPath = process.env._FRAMEX_ENGINE_PATH || process.env.FRAMEX_RUNTIME_PATH;
+  if (envPath) candidates.push(path.resolve(envPath));
 
   const here = path.dirname(fileURLToPath(import.meta.url));
   const exe = process.platform === 'win32' ? 'framex-runtime.exe' : 'framex-runtime';
@@ -47,11 +60,14 @@ export function resolveRuntimeBinary(explicitPath?: string): string {
   );
 
   for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+    if (fs.existsSync(c)) {
+      ensureExecutable(c);
+      return c;
+    }
   }
   throw new FramexError(
-    'RUNTIME_NOT_FOUND',
-    `Could not locate framex-runtime binary. Checked:\n${candidates.join('\n')}`,
+    'ENGINE_NOT_FOUND',
+    'Could not locate bundled framex native engine binary inside @framex/sdk.',
   );
 }
 
@@ -75,27 +91,24 @@ interface PendingRequest {
 }
 
 /**
- * Persistent warm `framex-runtime --sdk-session` process for fast AI Agent iteration loops.
- * Eliminates repeated process startup, GPU probing, and image/font asset decoding across
+ * Persistent warm rendering session for fast AI Agent iteration loops.
+ * Eliminates repeated engine startup, GPU probing, and image/font asset decoding across
  * `probe -> validate -> still -> grid -> render`.
  */
 export class FramexSession {
-  private readonly runtimePath?: string;
   private child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
   private stdoutBuf = '';
   private stderrBuf = '';
   private active: PendingRequest | null = null;
   private queueTail: Promise<void> = Promise.resolve();
 
-  constructor(runtimePath?: string) {
-    this.runtimePath = runtimePath;
-  }
+  constructor() {}
 
   private ensureStarted(): ChildProcessByStdio<Writable, Readable, Readable> {
     if (this.child && this.child.exitCode === null && !this.child.killed) {
       return this.child;
     }
-    const bin = resolveRuntimeBinary(this.runtimePath);
+    const bin = _resolveEngineBinary();
     const child = spawn(bin, ['--sdk-session'], { stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
     this.stdoutBuf = '';
@@ -126,7 +139,7 @@ export class FramexSession {
         this.active = null;
         cur.reject(
           new FramexError(
-            msg.code ?? 'RUNTIME_ERROR',
+            msg.code ?? 'ENGINE_ERROR',
             msg.message ?? 'unknown error',
             msg.diagnostics ?? [],
           ),
@@ -153,7 +166,7 @@ export class FramexSession {
       const cur = this.active;
       this.active = null;
       this.child = null;
-      cur?.reject(new FramexError('SPAWN_ERROR', `Failed to start framex-runtime session: ${err.message}`));
+      cur?.reject(new FramexError('SPAWN_ERROR', `Failed to start framex native engine session: ${err.message}`));
     });
 
     child.on('close', (code) => {
@@ -165,7 +178,7 @@ export class FramexSession {
         cur.reject(
           new FramexError(
             'SESSION_CLOSED',
-            `framex-runtime session exited with code ${code}${this.stderrBuf ? `: ${this.stderrBuf.trim()}` : ''}`,
+            `framex native engine session exited with code ${code}${this.stderrBuf ? `: ${this.stderrBuf.trim()}` : ''}`,
           ),
         );
       }
@@ -174,7 +187,8 @@ export class FramexSession {
     return child;
   }
 
-  async invoke<T>(
+  /** @internal */
+  async [INTERNAL_INVOKE]<T>(
     command: Record<string, unknown>,
     opts: { onProgress?: (ev: ProgressEvent) => void } = {},
   ): Promise<T> {
@@ -206,7 +220,7 @@ export class FramexSession {
   }
 
   async probe(): Promise<HostProbeReport> {
-    return this.invoke<HostProbeReport>({ op: 'probe' });
+    return this[INTERNAL_INVOKE]<HostProbeReport>({ op: 'probe' });
   }
 
   async close(): Promise<void> {
@@ -241,19 +255,19 @@ export class FramexSession {
   }
 }
 
-export async function invokeRuntime<T>(
+/** @internal */
+export async function _invokeEngine<T>(
   command: Record<string, unknown>,
   opts: {
-    runtimePath?: string;
     session?: FramexSession;
     onProgress?: (ev: ProgressEvent) => void;
   } = {},
 ): Promise<T> {
   if (opts.session) {
-    return opts.session.invoke<T>(command, { onProgress: opts.onProgress });
+    return opts.session[INTERNAL_INVOKE]<T>(command, { onProgress: opts.onProgress });
   }
 
-  const bin = resolveRuntimeBinary(opts.runtimePath);
+  const bin = _resolveEngineBinary();
   const framed = encodeEnvelope(command);
 
   return new Promise<T>((resolve, reject) => {
@@ -283,7 +297,7 @@ export async function invokeRuntime<T>(
         resolve(msg.data as T);
       } else if (msg.event === 'error') {
         settled = true;
-        reject(new FramexError(msg.code ?? 'RUNTIME_ERROR', msg.message ?? 'unknown error', msg.diagnostics ?? []));
+        reject(new FramexError(msg.code ?? 'ENGINE_ERROR', msg.message ?? 'unknown error', msg.diagnostics ?? []));
       }
     };
 
@@ -305,7 +319,7 @@ export async function invokeRuntime<T>(
     child.on('error', (err) => {
       if (!settled) {
         settled = true;
-        reject(new FramexError('SPAWN_ERROR', `Failed to start framex-runtime: ${err.message}`));
+        reject(new FramexError('SPAWN_ERROR', `Failed to start framex native engine: ${err.message}`));
       }
     });
 
@@ -315,8 +329,8 @@ export async function invokeRuntime<T>(
         settled = true;
         reject(
           new FramexError(
-            'RUNTIME_EXIT',
-            `framex-runtime exited with code ${code} without result${stderrBuf ? `: ${stderrBuf.trim()}` : ''}`,
+            'ENGINE_EXIT',
+            `framex native engine exited with code ${code} without result${stderrBuf ? `: ${stderrBuf.trim()}` : ''}`,
           ),
         );
       }

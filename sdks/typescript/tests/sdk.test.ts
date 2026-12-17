@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
+import * as sdk from '../src/index.js';
 import {
   anim,
   Composition,
@@ -11,9 +12,9 @@ import {
   FramexError,
   FramexSession,
   probe,
-  resolveRuntimeBinary,
   type ProgressEvent,
 } from '../src/index.js';
+import { _resolveEngineBinary } from '../src/runtime.js';
 
 function writeWav(filePath: string, durationSec: number, sr = 44100): void {
   const n = Math.round(durationSec * sr);
@@ -37,8 +38,24 @@ function writeWav(filePath: string, durationSec: number, sr = 44100): void {
   fs.writeFileSync(filePath, buf);
 }
 
-test('private framex-runtime rejects direct CLI invocation (SDK-only contract)', () => {
-  const bin = resolveRuntimeBinary();
+test('public @framex/sdk API does not expose engine internals or runtime paths', () => {
+  const exportedKeys = new Set(Object.keys(sdk));
+  for (const forbidden of [
+    'resolveRuntimeBinary',
+    '_resolveEngineBinary',
+    'invokeRuntime',
+    '_invokeEngine',
+    'INTERNAL_INVOKE',
+    'PROTOCOL_MAGIC',
+    'PROTOCOL_VERSION',
+  ]) {
+    assert.equal(exportedKeys.has(forbidden), false, `unexpected internal export: ${forbidden}`);
+  }
+  assert.equal('invoke' in FramexSession.prototype, false, 'FramexSession must not expose raw invoke()');
+});
+
+test('private engine binary rejects direct CLI invocation (SDK-only contract)', () => {
+  const bin = _resolveEngineBinary();
   const res = spawnSync(bin, ['render', 'foo.json'], { encoding: 'utf8' });
   assert.notEqual(res.status, 0);
   const parsed = JSON.parse(res.stdout.trim()) as { ok: boolean; code: string };

@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from .runtime import FramexSession, invoke_runtime
+from ._runtime import FramexSession, _invoke_engine
 from .types import (
     BackendPreference,
     GridResult,
@@ -866,10 +866,8 @@ class Composition:
         total_frames: int,
         *,
         background: ColorInput | None = None,
-        runtime_path: str | Path | None = None,
         session: FramexSession | None = None,
     ) -> None:
-        self._runtime_path = runtime_path
         self._session = session
         self._layer_seq = 0
         self._doc: dict[str, Any] = {
@@ -1044,9 +1042,8 @@ class Composition:
         return self._doc
 
     def validate(self, *, session: FramexSession | None = None) -> ValidateResult:
-        return invoke_runtime(  # type: ignore[return-value]
+        return _invoke_engine(  # type: ignore[return-value]
             {"op": "validate", "scene": self._doc},
-            runtime_path=self._runtime_path,
             session=session or self._session,
         )
 
@@ -1059,7 +1056,7 @@ class Composition:
         backend: BackendPreference = "auto",
         session: FramexSession | None = None,
     ) -> StillResult:
-        return invoke_runtime(  # type: ignore[return-value]
+        return _invoke_engine(  # type: ignore[return-value]
             {
                 "op": "still",
                 "scene": self._doc,
@@ -1068,7 +1065,6 @@ class Composition:
                 "backend": backend,
                 "output_path": str(Path(output_path).resolve()),
             },
-            runtime_path=self._runtime_path,
             session=session or self._session,
         )
 
@@ -1085,7 +1081,7 @@ class Composition:
         backend: BackendPreference = "auto",
         session: FramexSession | None = None,
     ) -> GridResult:
-        return invoke_runtime(  # type: ignore[return-value]
+        return _invoke_engine(  # type: ignore[return-value]
             {
                 "op": "grid",
                 "scene": self._doc,
@@ -1098,7 +1094,6 @@ class Composition:
                 "backend": backend,
                 "output_path": str(Path(output_path).resolve()),
             },
-            runtime_path=self._runtime_path,
             session=session or self._session,
         )
 
@@ -1150,21 +1145,18 @@ class Composition:
             "cache_budget_mb": cache_budget_mb,
             "outputs": norm_outputs,
         }
-        return invoke_runtime(  # type: ignore[return-value]
+        return _invoke_engine(  # type: ignore[return-value]
             {"op": "render", "scene": self._doc, "options": options},
-            runtime_path=self._runtime_path,
             session=session or self._session,
             on_progress=on_progress,  # type: ignore[arg-type]
         )
 
 
 def probe(
-    runtime_path: str | Path | None = None,
     *,
     session: FramexSession | None = None,
 ) -> HostProbeReport:
-    return invoke_runtime(  # type: ignore[return-value]
+    return _invoke_engine(  # type: ignore[return-value]
         {"op": "probe"},
-        runtime_path=runtime_path,
         session=session,
     )

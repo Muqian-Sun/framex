@@ -2,10 +2,10 @@
 
 跨平台（macOS / Linux / Windows）、无 GPU 与 GPU 双轨自适应的高性能原生 Rust 程序化视频渲染引擎，面向 **AI Agent / 代码驱动视频生成** 工作流，彻底替代 Remotion / Headless Chromium，在 **720p / 1080p / 1440p / 4K 全画质** 与各类动效负载下实现原生满速渲染。
 
-- **SDK-Only 契约（面向 AI Agent）**：对外仅通过官方 **TypeScript SDK (`@framex/sdk`)** 与 **Python SDK (`framex`)** 调用；私有引擎二进制 `framex-runtime` 支持单次 `--sdk-ipc` 与常驻 **`--sdk-session`（`FramexSession` 复用热进程、GPU 探测结果与资产池，消除 Agent `validate → still → grid → render` 迭代冷启动）**，经 `FRMX` 协议握手 + MessagePack 二进制通信，拒绝裸命令行直调。
-- **零 Chromium · 进程内 FFmpeg 8 FFI**：基于 `skia-safe` + `thorvg-sys`（跨平台 Lottie）+ `biquad`（音频 DSP）+ `yuvutils-rs`（ARM NEON / x86 AVX2 SIMD）+ `rsmpeg` 进程内直连 `libavcodec` / `libavformat` / `libswscale` / `libswresample`，零浏览器、零管道拷贝。
+- **纯 SDK 对外封装（内核完全私有）**：原生 Rust + Skia + FFmpeg 8 渲染内核严格私有封装于官方 **TypeScript SDK (`@framex/sdk`)** 与 **Python SDK (`framex`)** 内部，不向 AI Agent 或最终用户暴露任何底层二进制路径、CLI 命令行或传输协议；内置 **`FramexSession`** 常驻热会话复用引擎状态与资产池，消除 Agent `probe → validate → still → grid → render` 迭代冷启动。
+- **零 Chromium · 进程内 FFmpeg 8 FFI**：引擎内部基于 `skia-safe` + `thorvg-sys`（跨平台 Lottie）+ `biquad`（音频 DSP）+ `yuvutils-rs`（ARM NEON / x86 AVX2 SIMD）+ `rsmpeg` 进程内直连 `libavcodec` / `libavformat` / `libswscale` / `libswresample`，在 **720p / 1080p / 1440p / 4K 全画质** 彻底消除浏览器与跨进程管道开销。
 - **有 GPU 吃满 GPU，无 GPU 吃满全核 CPU**：
-  - **有 GPU**：macOS Metal / Linux **Vulkan → Headless EGL（零 X11/Wayland，自动发现容器 NVIDIA GLVND）** / Windows Vulkan 硬件离屏光栅化（自动过滤 `llvmpipe` 等软光栅）+ **三缓冲 GPU 异步 YUV420 着色器直出回读**（PCIe 回读带宽直降 62.5%，免 CPU RGBA→YUV）+ **VRAM 内 `RGBAF16` 运动模糊累加直连异步 YUV420**（消除每子帧回读，4K 8× 运动模糊提速 **12×**）+ 独立顺序视频预解码线程 + VideoToolbox / NVENC / QSV / AMF / MediaFoundation 硬件编码（支持 `crf` / 码率与原生 NV12）+ 硬件解码；驱动异常自动无感降级 CPU。
+  - **有 GPU**：macOS Metal / Linux **Vulkan → Headless EGL（零 X11/Wayland，自动发现容器 NVIDIA GLVND）** / Windows Vulkan 硬件离屏光栅化（自动过滤 `llvmpipe` 等软光栅）+ **三缓冲 GPU 异步 YUV420 着色器直出回读**（PCIe 回读带宽直降 62.5%，免 CPU RGBA→YUV）+ **VRAM 内 `RGBAF16` 运动模糊累加直连异步 YUV420**（4K 8× 运动模糊提速 **12×**）+ 独立顺序视频预解码 + VideoToolbox / NVENC / QSV / AMF / MediaFoundation 硬件编码（支持 `crf` / 码率与原生 NV12）+ 硬件解码；驱动异常自动无感降级 CPU。
   - **无 GPU**：`Arc` 全局共享素材 + 紧包围盒局部空间 LRU `cacheLayer` & 紧包围盒 Matte 离屏隔离 + 线程级 `Paragraph` 排版缓存 & SVG `Path` 缓存 + `u16` 定点位移零分配运动模糊累加 + `peek_pixels()` 零拷贝读取 + Worker 线程内 SIMD 直写零拷贝 `AVFrame` 环形池 + 独立顺序视频预解码 + 全局 `mimalloc` + 去重加权均衡分片 `libx264` 与进程内无损合流 + 多路输出独立编码线程。
 - **完整影视级 2D / 2.5D 合成与多媒体能力**：
   - **2.5D & 形变**：`M44` 透视旋转（`rotateX/Y`、`z`、`perspective`）、斜切（`skewX/Y`）、四点透视 **Corner Pin**、全局 2D/3D **Camera**（平移/缩放/3D 倾角）、**Mesh Warp**（Coons Patch 12 控制点曲面 & 任意 `cols×rows` 网格变形）。
@@ -46,9 +46,9 @@ with FramexSession() as session:
             color="#F8FAFC",
         )
 
-    comp.validate()                                        # 1. Fail-closed 静态 + SkSL/Lottie 校验
-    comp.grid("qc_grid.png", [0, 30, 60, 90, 119], cols=3) # 2. ~0.3s 生成审图拼图供 Agent 视觉自检
-    comp.render([{"path": "out.mp4", "codec": "h264", "crf": 20}])  # 3. 硬件/多核满速出片
+    comp.validate()                                                # 1. Fail-closed 静态 + SkSL/Lottie 校验
+    comp.grid("qc_grid.png", [0, 30, 60, 90, 119], cols=3)         # 2. ~0.3s 生成审图拼图供 Agent 视觉自检
+    comp.render([{"path": "out.mp4", "codec": "h264", "crf": 20}]) # 3. 硬件/多核满速出片
 ```
 
 ### TypeScript SDK (`@framex/sdk`)
@@ -125,7 +125,9 @@ try {
 
 ---
 
-## 构建内核与测试
+## 贡献者本地源码构建与测试
+
+> 注：终端开发者与 AI Agent 仅需直接安装 `@framex/sdk` 或 `framex` 包（底层原生引擎已自包含封装）；以下仅用于引擎内核源码贡献者开发与验证。
 
 ```bash
 cargo test --workspace

@@ -1,9 +1,13 @@
-"""Private IPC client & persistent FramexSession daemon driving `framex-runtime` via FRMX MessagePack + NDJSON."""
+"""Internal IPC client & persistent FramexSession managing the encapsulated native engine.
+
+Raw binary paths, protocol framing, and low-level invocation remain private to the SDK.
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import stat
 import struct
 import subprocess
 import sys
@@ -14,8 +18,8 @@ from typing import Any, Callable
 
 import msgpack
 
-PROTOCOL_MAGIC = b"FRMX"
-PROTOCOL_VERSION = 1
+_PROTOCOL_MAGIC = b"FRMX"
+_PROTOCOL_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -36,11 +40,20 @@ class FramexError(RuntimeError):
         super().__init__(f"{code}: {message}{detail}")
 
 
-def resolve_runtime_binary(explicit_path: str | Path | None = None) -> Path:
+def _ensure_executable(path: Path) -> None:
+    if sys.platform == "win32":
+        return
+    try:
+        mode = path.stat().st_mode
+        if (mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)) == 0:
+            path.chmod(mode | 0o755)
+    except OSError:
+        pass
+
+
+def _resolve_engine_binary() -> Path:
     candidates: list[Path] = []
-    if explicit_path is not None:
-        candidates.append(Path(explicit_path).resolve())
-    env_path = os.environ.get("FRAMEX_RUNTIME_PATH")
+    env_path = os.environ.get("_FRAMEX_ENGINE_PATH") or os.environ.get("FRAMEX_RUNTIME_PATH")
     if env_path:
         candidates.append(Path(env_path).resolve())
 
@@ -56,24 +69,25 @@ def resolve_runtime_binary(explicit_path: str | Path | None = None) -> Path:
 
     for c in candidates:
         if c.is_file():
+            _ensure_executable(c)
             return c
     raise FramexError(
-        "RUNTIME_NOT_FOUND",
-        "Could not locate framex-runtime binary. Checked:\n" + "\n".join(str(c) for c in candidates),
+        "ENGINE_NOT_FOUND",
+        "Could not locate bundled framex native engine binary inside the framex package.",
     )
 
 
 def _encode_envelope(command: dict[str, Any]) -> bytes:
     envelope = {
         "magic": "FRMX",
-        "version": PROTOCOL_VERSION,
+        "version": _PROTOCOL_VERSION,
         "sdk_name": "framex-py",
         "sdk_version": "0.1.0",
         "command": command,
     }
     packed = msgpack.packb(envelope, use_bin_type=True)
     assert isinstance(packed, (bytes, bytearray))
-    return PROTOCOL_MAGIC + bytes(packed)
+    return _PROTOCOL_MAGIC + bytes(packed)
 
 
 def _parse_event_line(
@@ -109,7 +123,7 @@ def _parse_event_line(
         return (
             "error",
             FramexError(
-                msg.get("code", "RUNTIME_ERROR"),
+                msg.get("code", "ENGINE_ERROR"),
                 msg.get("message", "unknown error"),
                 diags,
             ),
@@ -118,21 +132,20 @@ def _parse_event_line(
 
 
 class FramexSession:
-    """Persistent warm `framex-runtime --sdk-session` process for fast Agent iteration loops.
+    """Persistent warm rendering session for fast Agent iteration loops.
 
-    Eliminates repeated subprocess startup, GPU probing, and image/font asset decoding across
+    Eliminates repeated engine startup, GPU probing, and image/font asset decoding across
     `probe -> validate -> still -> grid -> render` calls.
     """
 
-    def __init__(self, runtime_path: str | Path | None = None) -> None:
-        self._runtime_path = runtime_path
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
 
     def _ensure_started(self) -> subprocess.Popen[bytes]:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
-        binary = resolve_runtime_binary(self._runtime_path)
+        binary = _resolve_engine_binary()
         self._proc = subprocess.Popen(
             [str(binary), "--sdk-session"],
             stdin=subprocess.PIPE,
@@ -141,7 +154,7 @@ class FramexSession:
         )
         return self._proc
 
-    def invoke(
+    def _invoke(
         self,
         command: dict[str, Any],
         *,
@@ -168,7 +181,7 @@ class FramexSession:
                     self._reset_locked()
                     raise FramexError(
                         "SESSION_CLOSED",
-                        f"framex-runtime session exited unexpectedly with code {rc}"
+                        f"framex native engine session exited unexpectedly with code {rc}"
                         + (f": {stderr_text}" if stderr_text else ""),
                     )
                 kind, data = _parse_event_line(raw_line, on_progress)
@@ -178,7 +191,7 @@ class FramexSession:
                     raise data
 
     def probe(self) -> dict[str, Any]:
-        return self.invoke({"op": "probe"})
+        return self._invoke({"op": "probe"})
 
     def _reset_locked(self) -> None:
         proc = self._proc
@@ -220,17 +233,16 @@ class FramexSession:
             pass
 
 
-def invoke_runtime(
+def _invoke_engine(
     command: dict[str, Any],
     *,
-    runtime_path: str | Path | None = None,
     session: FramexSession | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if session is not None:
-        return session.invoke(command, on_progress=on_progress)
+        return session._invoke(command, on_progress=on_progress)
 
-    binary = resolve_runtime_binary(runtime_path)
+    binary = _resolve_engine_binary()
     payload = _encode_envelope(command)
 
     result_data: dict[str, Any] | None = None
@@ -264,7 +276,7 @@ def invoke_runtime(
     if result_data is not None:
         return result_data
     raise FramexError(
-        "RUNTIME_EXIT",
-        f"framex-runtime exited with code {rc} without result"
+        "ENGINE_EXIT",
+        f"framex native engine exited with code {rc} without result"
         + (f": {stderr_text}" if stderr_text else ""),
     )
