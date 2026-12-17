@@ -957,6 +957,19 @@ impl<'scope, 'env> MultiEncoderSink<'scope, 'env> {
 
 type PreparedFrame = (u32, EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>);
 
+#[cfg(test)]
+static TEST_CPU_STALL_OFFSET0_MS: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+static TEST_CPU_STALL_HITS: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+static TEST_FORCE_ASYNC_YUV_NONE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static TEST_ASYNC_YUV_NONE_HITS: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+static TEST_SIMD_STALL_OFFSET0_MS: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+static TEST_SIMD_STALL_HITS: AtomicU32 = AtomicU32::new(0);
+
 #[allow(clippy::too_many_arguments)]
 fn render_single_slice<F>(
     scene: &SceneDocument,
@@ -1179,10 +1192,10 @@ where
                 let done_tx_gpu = done_tx.clone();
                 let free_rx_gpu = free_rx.clone();
                 let work_rx_gpu = work_rx_opt;
-                let rgba_free_tx_init = rgba_free_tx.clone();
+                let mut rgba_free_tx_init = Some(rgba_free_tx.clone());
 
                 scope.spawn(move || {
-                    let mut fallback_pool_inited = false;
+                    let mut fallback_vpool: Option<VideoDecoderPool> = None;
                     let mut session = match RenderSession::new(
                         scene.width,
                         scene.height,
@@ -1210,7 +1223,8 @@ where
                         1
                     };
 
-                    // Keep pending frame metadata only for fallback recovery if first async frame returns None
+                    // Failed async offsets are recovered IMMEDIATELY upon fallback transition so
+                    // consumer reorder buffer `pending` can never stall waiting for an earlier frame.
                     let mut async_failed_offsets: Vec<u32> = Vec::new();
 
                     let drain_ready = |session: &mut RenderSession,
@@ -1219,6 +1233,15 @@ where
                                        failed_offsets: &mut Vec<u32>|
                      -> Result<usize, EngineError> {
                         session.poll_async_yuv420(sync_wait, |tag, frame_opt| {
+                            #[cfg(test)]
+                            let frame_opt = if tag == 0
+                                && TEST_FORCE_ASYNC_YUV_NONE.load(Ordering::Relaxed)
+                            {
+                                TEST_ASYNC_YUV_NONE_HITS.fetch_add(1, Ordering::Relaxed);
+                                None
+                            } else {
+                                frame_opt
+                            };
                             let Some(yuv) = frame_opt else {
                                 *use_async_yuv = false;
                                 failed_offsets.push(tag);
@@ -1246,13 +1269,53 @@ where
                     };
 
                     let mut ensure_fallback_pool = || {
-                        if !fallback_pool_inited {
-                            fallback_pool_inited = true;
+                        // Drop `rgba_free_tx_init` immediately after populating so `rgba_free_rx`
+                        // closes cleanly if all SIMD workers exit on consumer abort.
+                        if let Some(tx) = rgba_free_tx_init.take() {
                             for _ in 0..rgba_pool_size {
-                                let _ = rgba_free_tx_init.send(vec![0u8; rgba_bytes]);
+                                let _ = tx.send(vec![0u8; rgba_bytes]);
                             }
                         }
                     };
+
+                    let flush_and_recover_failed =
+                        |session: &mut RenderSession,
+                         use_async_yuv: &mut bool,
+                         failed_offsets: &mut Vec<u32>,
+                         fallback_vpool: &mut Option<VideoDecoderPool>,
+                         ensure_pool: &mut dyn FnMut()|
+                         -> Result<bool, EngineError> {
+                            if session.async_in_flight() > 0 {
+                                drain_ready(session, true, use_async_yuv, failed_offsets)?;
+                            }
+                            if failed_offsets.is_empty() {
+                                return Ok(true);
+                            }
+                            failed_offsets.sort_unstable();
+                            ensure_pool();
+                            let vpool = fallback_vpool
+                                .get_or_insert_with(|| VideoDecoderPool::new(&scene.videos));
+                            for off in failed_offsets.drain(..) {
+                                if aborted_ref.load(Ordering::Relaxed) {
+                                    return Ok(false);
+                                }
+                                let eval = evaluate_frame(scene, start_frame + off);
+                                let vframes = fetch_video_frames_for_eval(&eval, vpool)?;
+                                let Ok(mut rgba_buf) = rgba_free_rx.recv() else {
+                                    return Ok(false);
+                                };
+                                session.render_into_rgba_buf(
+                                    &eval,
+                                    &vframes,
+                                    needs_unpremul,
+                                    &mut rgba_buf,
+                                )?;
+                                if rgba_done_tx.send((off, rgba_buf)).is_err() {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        };
 
                     let mut process_one =
                         |session: &mut RenderSession,
@@ -1294,9 +1357,31 @@ where
                                             &mut use_async_yuv,
                                             &mut async_failed_offsets,
                                         )?;
-                                        return Ok(true);
+                                        if use_async_yuv {
+                                            return Ok(true);
+                                        }
+                                        // Driver rejected an async readback mid-flight: flush and
+                                        // re-render failed earlier frames immediately before moving on!
+                                        return flush_and_recover_failed(
+                                            session,
+                                            &mut use_async_yuv,
+                                            &mut async_failed_offsets,
+                                            &mut fallback_vpool,
+                                            &mut ensure_fallback_pool,
+                                        );
                                     }
                                     use_async_yuv = false;
+                                }
+                                // Async YUV turned off before enqueueing `offset`: flush & recover any
+                                // failed earlier frames NOW so consumer never deadlocks waiting for them!
+                                if !flush_and_recover_failed(
+                                    session,
+                                    &mut use_async_yuv,
+                                    &mut async_failed_offsets,
+                                    &mut fallback_vpool,
+                                    &mut ensure_fallback_pool,
+                                )? {
+                                    return Ok(false);
                                 }
                             }
 
@@ -1342,38 +1427,16 @@ where
                         }
                     }
 
-                    // Flush all remaining in-flight GPU async YUV readbacks
-                    if loop_res.is_ok() && !aborted_ref.load(Ordering::Relaxed) && session.async_in_flight() > 0 {
-                        loop_res = drain_ready(&mut session, true, &mut use_async_yuv, &mut async_failed_offsets)
-                            .map(|_| ());
-                    }
-
-                    // Re-render any frame whose async callback returned None via fallback path
-                    if loop_res.is_ok() && !async_failed_offsets.is_empty() && !aborted_ref.load(Ordering::Relaxed) {
-                        ensure_fallback_pool();
-                        let mut fallback_vpool = VideoDecoderPool::new(&scene.videos);
-                        for off in async_failed_offsets {
-                            let eval = evaluate_frame(scene, start_frame + off);
-                            let vframes = match fetch_video_frames_for_eval(&eval, &mut fallback_vpool) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    loop_res = Err(e.into());
-                                    break;
-                                }
-                            };
-                            let Ok(mut rgba_buf) = rgba_free_rx.recv() else {
-                                break;
-                            };
-                            if let Err(e) =
-                                session.render_into_rgba_buf(&eval, &vframes, needs_unpremul, &mut rgba_buf)
-                            {
-                                loop_res = Err(e.into());
-                                break;
-                            }
-                            if rgba_done_tx.send((off, rgba_buf)).is_err() {
-                                break;
-                            }
-                        }
+                    // Flush all remaining in-flight GPU async YUV readbacks and recover any tail failures
+                    if loop_res.is_ok() && !aborted_ref.load(Ordering::Relaxed) {
+                        loop_res = flush_and_recover_failed(
+                            &mut session,
+                            &mut use_async_yuv,
+                            &mut async_failed_offsets,
+                            &mut fallback_vpool,
+                            &mut ensure_fallback_pool,
+                        )
+                        .map(|_| ());
                     }
 
                     if let Err(e) = loop_res {
@@ -1384,6 +1447,8 @@ where
             }
 
             // Spawn Parallel CPU SIMD conversion workers (idle/zero-cost when GPU async YUV succeeds!)
+            // CRITICAL: Acquire `FrameSlot` from `free_rx` BEFORE pulling `(offset, rgba_buf)` from
+            // `rgba_done_rx` so the worker receiving `next_write` always holds a slot (deadlock-free!).
             for _ in 0..simd_worker_count {
                 let rgba_done_rx = rgba_done_rx.clone();
                 let rgba_free_tx = rgba_free_tx.clone();
@@ -1393,13 +1458,23 @@ where
 
                 scope.spawn(move || {
                     while !aborted_ref.load(Ordering::Relaxed) {
+                        let Ok(mut slot) = free_rx.recv() else {
+                            break;
+                        };
+                        if aborted_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let Ok((offset, rgba_buf)) = rgba_done_rx.recv() else {
                             break;
                         };
-                        let Ok(mut slot) = free_rx.recv() else {
-                            let _ = rgba_free_tx.send(rgba_buf);
-                            break;
-                        };
+                        #[cfg(test)]
+                        {
+                            let stall_ms = TEST_SIMD_STALL_OFFSET0_MS.load(Ordering::Relaxed);
+                            if stall_ms > 0 && offset == 0 {
+                                TEST_SIMD_STALL_HITS.fetch_add(1, Ordering::Relaxed);
+                                std::thread::sleep(std::time::Duration::from_millis(stall_ms as u64));
+                            }
+                        }
                         let conv_res = match &mut slot {
                             FrameSlot::DirectFrame(frame) => {
                                 frame.fill_from_rgba(&rgba_buf, pixel_w, pixel_h)
@@ -1427,7 +1502,10 @@ where
             drop(rgba_free_tx);
             drop(rgba_done_rx);
         } else {
-            // Standard CPU multi-worker (or GPU RGBA multi-output/alpha) producers
+            // Standard CPU multi-worker (or GPU RGBA multi-output/alpha) producers.
+            // CRITICAL: Acquire `FrameSlot` from `free_rx` BEFORE claiming a frame offset (`next_idx`
+            // or `work_rx`). Otherwise a worker holding `next_write` can stall before `free_rx.recv()`
+            // while sibling workers fill all `pool_size` slots into consumer `pending` -> permanent deadlock.
             for p_idx in 0..producer_count {
                 let free_rx = free_rx.clone();
                 let done_tx = done_tx.clone();
@@ -1467,6 +1545,12 @@ where
                     let empty_vframes: HashMap<VideoFrameKey, DecodedVideoFrame> = HashMap::new();
 
                     while !aborted.load(Ordering::Relaxed) {
+                        let Ok(mut slot) = free_rx.recv() else {
+                            break;
+                        };
+                        if aborted.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let (offset, eval, vframes_opt) = if let Some(wrx) = &work_rx_clone {
                             let Ok((off, ev, vf)) = wrx.recv() else {
                                 break;
@@ -1480,10 +1564,15 @@ where
                             let off = render_offsets[k];
                             (off, evaluate_frame(scene, start_frame + off), None)
                         };
+                        #[cfg(test)]
+                        {
+                            let stall_ms = TEST_CPU_STALL_OFFSET0_MS.load(Ordering::Relaxed);
+                            if stall_ms > 0 && offset == 0 {
+                                TEST_CPU_STALL_HITS.fetch_add(1, Ordering::Relaxed);
+                                std::thread::sleep(std::time::Duration::from_millis(stall_ms as u64));
+                            }
+                        }
 
-                        let Ok(mut slot) = free_rx.recv() else {
-                            break;
-                        };
                         let vframes_ref = vframes_opt.as_ref().unwrap_or(&empty_vframes);
                         let render_res: Result<Result<(), MediaError>, RenderError> =
                             session.render_and_consume(&eval, vframes_ref, needs_unpremul, |px, w, h| {
@@ -1520,6 +1609,7 @@ where
                     }
                 });
             }
+            drop(work_rx_opt);
         }
         drop(done_tx);
 
@@ -2087,5 +2177,208 @@ mod tests {
         let (w_per_chunk, t_per_chunk) = choose_chunk_thread_budget(8, None, 2);
         assert_eq!(w_per_chunk, 2);
         assert_eq!(t_per_chunk, 4);
+    }
+
+    static TEST_HOOK_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TestHookResetGuard;
+    impl Drop for TestHookResetGuard {
+        fn drop(&mut self) {
+            TEST_CPU_STALL_OFFSET0_MS.store(0, Ordering::Relaxed);
+            TEST_FORCE_ASYNC_YUV_NONE.store(false, Ordering::Relaxed);
+            TEST_SIMD_STALL_OFFSET0_MS.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn make_deadlock_test_scene(total_frames: u32) -> SceneDocument {
+        SceneDocument {
+            id: "deadlock-regression".into(),
+            width: 320,
+            height: 180,
+            fps: 30.0,
+            total_frames,
+            background: Some(ColorRgba::new(12, 18, 32, 255)),
+            fonts: vec![],
+            images: vec![],
+            videos: vec![],
+            audio_tracks: vec![],
+            frame_keys: None,
+            layers: vec![LayerNode {
+                id: "box".into(),
+                from: 0,
+                duration: total_frames,
+                visible: true,
+                cache_key: None,
+                transform: TransformSpec {
+                    x: AnimatedNumber::Interpolate {
+                        input_range: vec![0.0, (total_frames - 1) as f64],
+                        output_range: vec![10.0, 200.0],
+                        easing: Easing::Linear,
+                        extrapolate_left: Extrapolation::Clamp,
+                        extrapolate_right: Extrapolation::Clamp,
+                    },
+                    y: AnimatedNumber::constant(40.0),
+                    ..Default::default()
+                },
+                blend_mode: BlendMode::SrcOver,
+                filter: None,
+                clip: None,
+                kind: LayerKind::Rect {
+                    width: AnimatedNumber::constant(80.0),
+                    height: AnimatedNumber::constant(80.0),
+                    radius: AnimatedNumber::constant(8.0),
+                    fill: Some(PaintFill::Solid {
+                        color: AnimatedColor::solid(ColorRgba::new(56, 189, 248, 255)),
+                    }),
+                    stroke: None,
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn multi_worker_cpu_pipeline_does_not_deadlock_when_frame0_stalls() {
+        let _lock = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TestHookResetGuard;
+        TEST_CPU_STALL_HITS.store(0, Ordering::Relaxed);
+        TEST_CPU_STALL_OFFSET0_MS.store(120, Ordering::Relaxed);
+
+        let dir = tempdir().unwrap();
+        let out_mp4 = dir.path().join("cpu_no_deadlock.mp4");
+        let scene = make_deadlock_test_scene(40);
+        let opts = RenderOptions {
+            scale: 1.0,
+            start_frame: None,
+            end_frame: None,
+            backend: BackendPreference::Cpu,
+            workers: Some(4),
+            chunks: Some(1),
+            muted: true,
+            cache_budget_mb: Some(32),
+            outputs: vec![OutputSpec {
+                output_path: out_mp4.to_string_lossy().into(),
+                codec: VideoCodec::H264,
+                encoder: EncoderPreference::Software,
+                alpha: false,
+                width: None,
+                height: None,
+                crop: None,
+                bitrate: None,
+                crf: Some(23),
+                gop: Some(15),
+                preset: Some("ultrafast".into()),
+                audio_bitrate: None,
+                audio_sample_rate: None,
+            }],
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = render_video::<fn(ProgressEvent)>(&scene, &opts, None);
+            let _ = tx.send(res);
+        });
+
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "DEADLOCK: CPU multi-worker pipeline hung when frame 0 stalled (stall_hits={}): {e}",
+                    TEST_CPU_STALL_HITS.load(Ordering::Relaxed)
+                )
+            })
+            .unwrap();
+        assert!(
+            TEST_CPU_STALL_HITS.load(Ordering::Relaxed) >= 1,
+            "stall hook must have fired"
+        );
+        assert_eq!(res.frames_rendered, 40);
+        assert!(out_mp4.metadata().unwrap().len() > 0);
+    }
+
+    #[test]
+    fn gpu_async_yuv_fallback_and_simd_stall_do_not_deadlock() {
+        if !probe_gpu().available {
+            return;
+        }
+        let _lock = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TestHookResetGuard;
+        TEST_ASYNC_YUV_NONE_HITS.store(0, Ordering::Relaxed);
+        TEST_SIMD_STALL_HITS.store(0, Ordering::Relaxed);
+        TEST_FORCE_ASYNC_YUV_NONE.store(true, Ordering::Relaxed);
+        TEST_SIMD_STALL_OFFSET0_MS.store(120, Ordering::Relaxed);
+
+        let dir = tempdir().unwrap();
+        let out_mp4 = dir.path().join("gpu_fallback_no_deadlock.mp4");
+        let scene = make_deadlock_test_scene(40);
+        let opts = RenderOptions {
+            scale: 1.0,
+            start_frame: None,
+            end_frame: None,
+            backend: BackendPreference::Auto,
+            workers: Some(4),
+            chunks: Some(1),
+            muted: true,
+            cache_budget_mb: Some(32),
+            outputs: vec![OutputSpec {
+                output_path: out_mp4.to_string_lossy().into(),
+                codec: VideoCodec::H264,
+                encoder: EncoderPreference::Software,
+                alpha: false,
+                width: None,
+                height: None,
+                crop: None,
+                bitrate: None,
+                crf: Some(23),
+                gop: Some(15),
+                preset: Some("ultrafast".into()),
+                audio_bitrate: None,
+                audio_sample_rate: None,
+            }],
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = render_video::<fn(ProgressEvent)>(&scene, &opts, None);
+            let _ = tx.send(res);
+        });
+
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "DEADLOCK: GPU async YUV fallback or SIMD worker pool hung (async_none_hits={}, simd_stall_hits={}): {e}",
+                    TEST_ASYNC_YUV_NONE_HITS.load(Ordering::Relaxed),
+                    TEST_SIMD_STALL_HITS.load(Ordering::Relaxed),
+                )
+            })
+            .unwrap();
+        assert!(
+            TEST_ASYNC_YUV_NONE_HITS.load(Ordering::Relaxed) >= 1,
+            "async YUV None injection must have fired"
+        );
+        assert!(
+            TEST_SIMD_STALL_HITS.load(Ordering::Relaxed) >= 1,
+            "SIMD offset-0 stall hook must have fired"
+        );
+        assert_eq!(res.frames_rendered, 40);
+
+        // Verify no frames were dropped during async->fallback recovery
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-count_frames",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=nb_read_frames",
+                "-of",
+                "default=nokey=1:noprint_wrappers=1",
+                out_mp4.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let nb = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+        assert_eq!(nb, "40", "expected 40 encoded frames after async fallback, got {nb}");
     }
 }
