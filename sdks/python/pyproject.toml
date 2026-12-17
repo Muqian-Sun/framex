@@ -5,12 +5,28 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "framex"
 version = "0.1.0"
-description = "Official Python SDK for the framex cross-platform GPU/CPU Rust video rendering engine."
+description = "Official Python SDK for the framex cross-platform GPU/CPU Rust video rendering engine for AI Agents."
 requires-python = ">=3.10"
+license = "GPL-3.0-or-later"
+keywords = ["video", "rendering", "remotion", "skia", "ffmpeg", "rust", "ai-agent"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Multimedia :: Video",
+  "Typing :: Typed",
+]
 dependencies = ["msgpack>=1.0.8"]
+
+[project.urls]
+Homepage = "https://github.com/Muqian-Sun/framex"
+Repository = "https://github.com/Muqian-Sun/framex"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-framex = ["py.typed"]
+framex = ["py.typed", "bin/*"]

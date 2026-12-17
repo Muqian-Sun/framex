@@ -4,7 +4,7 @@
  */
 
 import path from 'node:path';
-import { invokeRuntime } from './runtime.js';
+import { FramexSession, invokeRuntime } from './runtime.js';
 import type {
   AnimatedColor,
   AnimatedNumber,
@@ -472,6 +472,7 @@ export class SequenceBuilder {
 export class Composition {
   private readonly doc: SceneDocument;
   private readonly runtimePath?: string;
+  private readonly session?: FramexSession;
   private layerSeq = 0;
 
   constructor(spec: {
@@ -482,8 +483,10 @@ export class Composition {
     totalFrames: number;
     background?: ColorInput | null;
     runtimePath?: string;
+    session?: FramexSession;
   }) {
     this.runtimePath = spec.runtimePath;
+    this.session = spec.session;
     this.doc = {
       id: spec.id,
       width: spec.width,
@@ -529,6 +532,8 @@ export class Composition {
     durationSec?: number;
     fadeInSec?: number;
     fadeOutSec?: number;
+    playbackRate?: number;
+    loopAudio?: boolean;
   }): this {
     const t: AudioTrack = {
       path: path.resolve(track.path),
@@ -538,6 +543,8 @@ export class Composition {
       duration_sec: track.durationSec ?? null,
       fade_in_sec: track.fadeInSec ?? 0,
       fade_out_sec: track.fadeOutSec ?? 0,
+      playback_rate: track.playbackRate ?? 1,
+      loop_audio: track.loopAudio ?? false,
     };
     this.doc.audio_tracks.push(t);
     return this;
@@ -564,16 +571,16 @@ export class Composition {
     return this.doc;
   }
 
-  async validate(): Promise<{ valid: boolean; diagnostics: unknown[] }> {
+  async validate(opts: { session?: FramexSession } = {}): Promise<{ valid: boolean; diagnostics: unknown[] }> {
     return invokeRuntime(
       { op: 'validate', scene: this.doc },
-      { runtimePath: this.runtimePath },
+      { runtimePath: this.runtimePath, session: opts.session ?? this.session },
     );
   }
 
   async still(
     outputPath: string,
-    opts: { frame?: number; scale?: number; backend?: BackendPreference } = {},
+    opts: { frame?: number; scale?: number; backend?: BackendPreference; session?: FramexSession } = {},
   ): Promise<StillResult> {
     return invokeRuntime<StillResult>(
       {
@@ -584,7 +591,7 @@ export class Composition {
         backend: opts.backend ?? 'auto',
         output_path: path.resolve(outputPath),
       },
-      { runtimePath: this.runtimePath },
+      { runtimePath: this.runtimePath, session: opts.session ?? this.session },
     );
   }
 
@@ -598,6 +605,7 @@ export class Composition {
       padding?: number;
       background?: ColorInput;
       backend?: BackendPreference;
+      session?: FramexSession;
     } = {},
   ): Promise<GridResult> {
     return invokeRuntime<GridResult>(
@@ -613,7 +621,7 @@ export class Composition {
         backend: opts.backend ?? 'auto',
         output_path: path.resolve(outputPath),
       },
-      { runtimePath: this.runtimePath },
+      { runtimePath: this.runtimePath, session: opts.session ?? this.session },
     );
   }
 
@@ -627,6 +635,7 @@ export class Composition {
       chunks?: number;
       muted?: boolean;
       cacheBudgetMb?: number;
+      session?: FramexSession;
       outputs: Array<{
         path: string;
         codec?: OutputSpec['codec'];
@@ -672,11 +681,14 @@ export class Composition {
     };
     return invokeRuntime<RenderResult>(
       { op: 'render', scene: this.doc, options: renderOptions },
-      { runtimePath: this.runtimePath, onProgress },
+      { runtimePath: this.runtimePath, session: opts.session ?? this.session, onProgress },
     );
   }
 }
 
-export async function probe(runtimePath?: string): Promise<HostProbeReport> {
-  return invokeRuntime<HostProbeReport>({ op: 'probe' }, { runtimePath });
+export async function probe(opts?: string | { runtimePath?: string; session?: FramexSession }): Promise<HostProbeReport> {
+  if (typeof opts === 'string') {
+    return invokeRuntime<HostProbeReport>({ op: 'probe' }, { runtimePath: opts });
+  }
+  return invokeRuntime<HostProbeReport>({ op: 'probe' }, opts ?? {});
 }

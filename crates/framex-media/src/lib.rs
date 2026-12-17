@@ -8,9 +8,12 @@ pub mod decoder;
 pub mod encoder;
 pub mod probe;
 
-pub use audio::{mix_audio_tracks, MixedAudio};
+pub use audio::{mix_audio_tracks, AudioStreamWriter, MixedAudio};
 pub use concat::concat_and_mux;
-pub use convert::{convert_rgba_to_packed_yuv, packed_yuv_buffer_size, DirectYuvFormat, DirectYuvFrame};
+pub use convert::{
+    convert_rgba_to_packed_yuv, pack_yuv420_planes, packed_yuv_buffer_size, DirectYuvFormat,
+    DirectYuvFrame,
+};
 pub use decoder::{DecodedRgbaFrame, VideoDecoderPool};
 pub use encoder::{EncodedOutputInfo, VideoStreamEncoder};
 pub use probe::{has_encoder, probe_media_capabilities, resolve_encoder, HostMediaCapabilities, MediaError, ResolvedEncoder};
@@ -98,6 +101,8 @@ mod tests {
                 duration_sec: None,
                 fade_in_sec: 0.05,
                 fade_out_sec: 0.05,
+                playback_rate: 1.0,
+                loop_audio: false,
             }],
             30.0,
             0,

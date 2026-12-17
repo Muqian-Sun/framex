@@ -45,7 +45,12 @@ pub fn mix_audio_tracks(
             continue;
         }
         let seek_extra = if rel_start_sec < 0.0 { -rel_start_sec } else { 0.0 };
-        let src_start_sec = track.trim_start_sec + seek_extra;
+        let rate = if track.playback_rate > 0.0 && track.playback_rate.is_finite() {
+            track.playback_rate
+        } else {
+            1.0
+        };
+        let src_start_sec = track.trim_start_sec + seek_extra * rate;
         let dst_offset_samples = if rel_start_sec > 0.0 {
             (rel_start_sec * (sample_rate as f64)).round() as usize
         } else {
@@ -69,9 +74,19 @@ pub fn mix_audio_tracks(
             continue;
         }
 
-        let decoded = decode_track_to_f32_stereo(&track.path, src_start_sec, max_samples, sample_rate)?;
+        let mut decoded =
+            decode_track_to_f32_stereo(&track.path, src_start_sec, max_samples, sample_rate, rate)?;
         if decoded.is_empty() {
             continue;
+        }
+        if track.loop_audio && decoded.len() / 2 < max_samples {
+            let single_len = decoded.len();
+            let target_len = max_samples * 2;
+            decoded.reserve(target_len.saturating_sub(single_len));
+            while decoded.len() < target_len {
+                let take = (target_len - decoded.len()).min(single_len);
+                decoded.extend_from_within(0..take);
+            }
         }
         any_audio = true;
 
@@ -115,6 +130,7 @@ fn decode_track_to_f32_stereo(
     start_sec: f64,
     max_samples: usize,
     out_rate: u32,
+    playback_rate: f64,
 ) -> Result<Vec<f32>, MediaError> {
     let cpath = CString::new(path).map_err(|_| MediaError::Audio(format!("invalid path: {path}")))?;
     let mut ictx = AVFormatContextInput::open(&cpath)
@@ -141,6 +157,7 @@ fn decode_track_to_f32_stereo(
         let _ = ictx.seek(stream_idx as i32, ts, ffi::AVSEEK_FLAG_BACKWARD as i32);
     }
 
+    let eff_in_rate = ((dctx.sample_rate as f64) * playback_rate).round().max(1000.0) as i32;
     let out_layout = AVChannelLayout::from_nb_channels(2);
     let mut swr = SwrContext::new(
         &out_layout,
@@ -148,13 +165,14 @@ fn decode_track_to_f32_stereo(
         out_rate as i32,
         &dctx.ch_layout,
         dctx.sample_fmt,
-        dctx.sample_rate,
+        eff_in_rate,
     )
     .map_err(|e| MediaError::Audio(format!("SwrContext::new failed: {e}")))?;
     swr.init()
         .map_err(|e| MediaError::Audio(format!("SwrContext::init failed: {e}")))?;
 
     let mut out = Vec::with_capacity(max_samples * 2);
+    let mut tmp: Vec<f32> = Vec::new();
     let skip_target_sec = start_sec;
 
     let mut drain_frames = |dctx: &mut AVCodecContext, out: &mut Vec<f32>| -> Result<bool, MediaError> {
@@ -169,16 +187,18 @@ fn decode_track_to_f32_stereo(
                     let nb_in = frame.nb_samples as i64;
                     let max_out_nb = unsafe {
                         ffi::av_rescale_rnd(
-                            ffi::swr_get_delay(swr.as_mut_ptr(), dctx.sample_rate as i64) + nb_in,
+                            ffi::swr_get_delay(swr.as_mut_ptr(), eff_in_rate as i64) + nb_in,
                             out_rate as i64,
-                            dctx.sample_rate as i64,
+                            eff_in_rate as i64,
                             ffi::AV_ROUND_UP,
                         )
                     } as usize;
                     if max_out_nb == 0 {
                         continue;
                     }
-                    let mut tmp = vec![0.0f32; max_out_nb * 2];
+                    if tmp.len() < max_out_nb * 2 {
+                        tmp.resize(max_out_nb * 2, 0.0);
+                    }
                     let converted = unsafe {
                         let mut out_ptr = tmp.as_mut_ptr() as *mut u8;
                         ffi::swr_convert(
@@ -194,12 +214,12 @@ fn decode_track_to_f32_stereo(
                     }
                     let conv_n = converted as usize;
                     // Trim samples earlier than exact `start_sec` after keyframe seek
-                    let frame_end_sec = frame_sec + (conv_n as f64) / (out_rate as f64);
+                    let frame_end_sec = frame_sec + ((conv_n as f64) / (out_rate as f64)) * playback_rate;
                     if frame_end_sec <= skip_target_sec {
                         continue;
                     }
                     let skip_n = if frame_sec < skip_target_sec {
-                        ((skip_target_sec - frame_sec) * (out_rate as f64)).round() as usize
+                        (((skip_target_sec - frame_sec) / playback_rate) * (out_rate as f64)).round() as usize
                     } else {
                         0
                     }
@@ -297,7 +317,16 @@ impl AudioStreamWriter {
         })
     }
 
-    /// Encodes and writes the entire pre-mixed stereo PCM buffer to the output container.
+    /// Returns the actual encoder sample rate required by the audio stream for `video_codec`.
+    pub fn effective_sample_rate(video_codec: VideoCodec, requested: Option<u32>) -> u32 {
+        match video_codec {
+            VideoCodec::Vp9 => 48000,
+            VideoCodec::Prores4444 | VideoCodec::H264 | VideoCodec::H265 => requested.unwrap_or(48000),
+        }
+    }
+
+    /// Encodes and writes the entire pre-mixed stereo PCM buffer to the output container,
+    /// reusing a single `AVFrame` across chunks to avoid per-frame allocations.
     pub fn write_all(
         &mut self,
         octx: &mut AVFormatContextOutput,
@@ -307,17 +336,25 @@ impl AudioStreamWriter {
         let mut cursor = 0usize;
         let mut pts: i64 = 0;
 
+        let mut frame = AVFrame::new();
+        let mut allocated_samples = 0usize;
+
         while cursor < total {
             let chunk = (total - cursor).min(self.frame_size);
-            let mut frame = AVFrame::new();
-            frame.set_nb_samples(chunk as i32);
-            frame.set_format(self.sample_fmt);
-            frame.set_sample_rate(self.sample_rate as i32);
-            let layout = AVChannelLayout::from_nb_channels(2);
-            frame.set_ch_layout(layout.into_inner());
-            frame
-                .alloc_buffer()
-                .map_err(|e| MediaError::Audio(format!("audio frame alloc_buffer: {e}")))?;
+            if chunk != allocated_samples || !frame.is_writable().unwrap_or(false) {
+                unsafe {
+                    ffi::av_frame_unref(frame.as_mut_ptr());
+                }
+                frame.set_nb_samples(chunk as i32);
+                frame.set_format(self.sample_fmt);
+                frame.set_sample_rate(self.sample_rate as i32);
+                let layout = AVChannelLayout::from_nb_channels(2);
+                frame.set_ch_layout(layout.into_inner());
+                frame
+                    .alloc_buffer()
+                    .map_err(|e| MediaError::Audio(format!("audio frame alloc_buffer: {e}")))?;
+                allocated_samples = chunk;
+            }
             frame.set_pts(pts);
 
             unsafe {

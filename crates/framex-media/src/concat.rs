@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 
 use framex_ir::{OutputSpec, VideoCodec};
 use rsmpeg::avformat::{AVFormatContextInput, AVFormatContextOutput};
-use rsmpeg::avutil::{AVDictionary, AVRational};
+use rsmpeg::avutil::AVDictionary;
 use rsmpeg::ffi;
 
 use crate::audio::{AudioStreamWriter, MixedAudio};
+use crate::encoder::fps_to_time_base;
 use crate::probe::MediaError;
 
 /// Concatenates chunked video files losslessly (`packet copy`, zero video re-encoding) and muxes continuous audio.
@@ -98,11 +99,7 @@ pub fn concat_and_mux(
 
     let out_tb = octx.streams()[out_v_idx].time_base;
     let mut cumulative_frames: i64 = 0;
-    let fps_tb = if (fps - fps.round()).abs() < 1e-4 {
-        AVRational { num: 1, den: fps.round() as i32 }
-    } else {
-        AVRational { num: 1000, den: (fps * 1000.0).round() as i32 }
-    };
+    let fps_tb = fps_to_time_base(fps);
 
     for (chunk_i, chunk_path) in chunk_paths.iter().enumerate() {
         let cp = CString::new(chunk_path.to_string_lossy().as_ref()).unwrap();

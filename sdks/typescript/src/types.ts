@@ -219,6 +219,8 @@ export interface AudioTrack {
   duration_sec?: number | null;
   fade_in_sec?: number;
   fade_out_sec?: number;
+  playback_rate?: number;
+  loop_audio?: boolean;
 }
 
 export interface SceneDocument {

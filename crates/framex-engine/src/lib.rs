@@ -1,5 +1,6 @@
-//! framex-engine: Dual-track CPU/GPU orchestrator, bounded-buffer overlapped pipeline,
-//! true frameKey dedup, multi-output parallel encoding, CPU chunked lossless concat, and still/grid QC.
+//! framex-engine: Dual-track CPU/GPU orchestrator, 4-stage overlapped pipeline
+//! (sequential video prefetch -> GPU/CPU Skia render -> parallel SIMD YUV -> decoupled multi-output encoders),
+//! true frameKey dedup, CPU chunked lossless concat, persistent AssetPool reuse, and still/grid QC.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -12,9 +13,9 @@ use crossbeam_channel::bounded;
 use framex_ir::*;
 use framex_media::{
     concat_and_mux, convert_rgba_to_packed_yuv, init_ffmpeg_logging, mix_audio_tracks,
-    packed_yuv_buffer_size, probe_media_capabilities, resolve_encoder, DirectYuvFormat,
-    DirectYuvFrame, EncodedOutputInfo, HostMediaCapabilities, MediaError, MixedAudio,
-    VideoDecoderPool, VideoStreamEncoder,
+    pack_yuv420_planes, packed_yuv_buffer_size, probe_media_capabilities, resolve_encoder,
+    AudioStreamWriter, DirectYuvFormat, DirectYuvFrame, EncodedOutputInfo, HostMediaCapabilities,
+    MediaError, MixedAudio, VideoDecoderPool, VideoStreamEncoder,
 };
 use framex_render::{
     compose_grid_png, encode_rgba_png, probe_gpu, ActiveBackend, AssetPool, DecodedVideoFrame,
@@ -97,6 +98,61 @@ pub struct RenderResult {
     pub outputs: Vec<EncodedOutputInfo>,
 }
 
+/// Optional warm asset cache carried across requests in persistent `--sdk-session` mode so
+/// AI Agents running `validate -> grid -> still -> render` skip repeated image/font decoding.
+#[derive(Default)]
+pub struct SessionAssetCache {
+    entries: HashMap<String, Arc<AssetPool>>,
+}
+
+impl SessionAssetCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_load(
+        &mut self,
+        scene: &SceneDocument,
+        cache_budget_mb: usize,
+    ) -> Result<Arc<AssetPool>, RenderError> {
+        let key = asset_fingerprint(scene, cache_budget_mb);
+        if let Some(pool) = self.entries.get(&key) {
+            return Ok(Arc::clone(pool));
+        }
+        let pool = AssetPool::load(scene, cache_budget_mb)?;
+        // Cap warm session entries to avoid unbounded memory growth across unrelated scenes
+        if self.entries.len() >= 4 {
+            self.entries.clear();
+        }
+        self.entries.insert(key, Arc::clone(&pool));
+        Ok(pool)
+    }
+}
+
+fn asset_fingerprint(scene: &SceneDocument, cache_budget_mb: usize) -> String {
+    let mut parts = Vec::with_capacity(scene.images.len() + scene.fonts.len() + 2);
+    parts.push(format!("b:{cache_budget_mb}"));
+    for img in &scene.images {
+        let mtime = fs::metadata(&img.path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        parts.push(format!("i:{}={}@{}", img.id, img.path, mtime));
+    }
+    for font in &scene.fonts {
+        let mtime = fs::metadata(&font.path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        parts.push(format!("f:{}={}@{}", font.family, font.path, mtime));
+    }
+    parts.join("|")
+}
+
 pub fn engine_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
@@ -123,16 +179,21 @@ pub fn validate_document(scene: &SceneDocument, check_files: bool) -> Vec<Diagno
 fn fetch_video_frames_for_eval(
     eval: &EvaluatedFrame,
     pool: &mut VideoDecoderPool,
-) -> Result<HashMap<String, DecodedVideoFrame>, MediaError> {
+) -> Result<HashMap<VideoFrameKey, DecodedVideoFrame>, MediaError> {
     let reqs = collect_video_requests(eval);
     let mut map = HashMap::with_capacity(reqs.len());
-    for (asset_id, t_sec, overflow) in reqs {
-        if map.contains_key(&asset_id) {
+    for req in reqs {
+        if map.contains_key(&req.key) {
             continue;
         }
-        if let Some(df) = pool.fetch_frame(&asset_id, t_sec, overflow)? {
+        if let Some(df) = pool.fetch_frame_for_stream(
+            &req.stream_key,
+            &req.key.asset_id,
+            req.source_time_sec,
+            req.key.overflow,
+        )? {
             map.insert(
-                asset_id,
+                req.key,
                 DecodedVideoFrame {
                     width: df.width,
                     height: df.height,
@@ -151,6 +212,17 @@ pub fn render_still(
     backend: BackendPreference,
     output_path: &str,
 ) -> Result<StillResult, EngineError> {
+    render_still_with_cache(scene, frame, scale, backend, output_path, None)
+}
+
+pub fn render_still_with_cache(
+    scene: &SceneDocument,
+    frame: u32,
+    scale: f64,
+    backend: BackendPreference,
+    output_path: &str,
+    asset_cache: Option<&mut SessionAssetCache>,
+) -> Result<StillResult, EngineError> {
     init_ffmpeg_logging();
     let t0 = Instant::now();
     let diags = validate_scene(scene, true);
@@ -167,7 +239,10 @@ pub fn render_still(
         return Err(EngineError::Other(format!("invalid scale {scale}")));
     }
 
-    let assets = AssetPool::load(scene, 256)?;
+    let assets = match asset_cache {
+        Some(cache) => cache.get_or_load(scene, 256)?,
+        None => AssetPool::load(scene, 256)?,
+    };
     let mut session = RenderSession::new(scene.width, scene.height, scale, backend, assets)?;
     let mut vpool = VideoDecoderPool::new(&scene.videos);
     let eval = evaluate_frame(scene, frame);
@@ -210,6 +285,33 @@ pub fn render_grid(
     backend: BackendPreference,
     output_path: &str,
 ) -> Result<GridResult, EngineError> {
+    render_grid_with_cache(
+        scene,
+        frames,
+        cols,
+        tile_width,
+        tile_height,
+        padding,
+        background,
+        backend,
+        output_path,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_grid_with_cache(
+    scene: &SceneDocument,
+    frames: &[u32],
+    cols: u32,
+    tile_width: Option<u32>,
+    tile_height: Option<u32>,
+    padding: u32,
+    background: ColorRgba,
+    backend: BackendPreference,
+    output_path: &str,
+    asset_cache: Option<&mut SessionAssetCache>,
+) -> Result<GridResult, EngineError> {
     init_ffmpeg_logging();
     let t0 = Instant::now();
     let diags = validate_scene(scene, true);
@@ -231,15 +333,10 @@ pub fn render_grid(
     let tw = tile_width.unwrap_or((scene.width / 2).max(1));
     let scale = (tw as f64) / (scene.width as f64);
     let th = tile_height.unwrap_or(((scene.height as f64) * scale).round().max(1.0) as u32);
-    let assets = AssetPool::load(scene, 256)?;
-
-    // Parallel CPU tile rendering when CPU or auto-parallel is preferred and count >= 4; otherwise sequential on GPU
-    let used_backend = if backend == BackendPreference::Gpu {
-        ActiveBackend::Metal // will report actual session backend below
-    } else {
-        ActiveBackend::Cpu
+    let assets = match asset_cache {
+        Some(cache) => cache.get_or_load(scene, 256)?,
+        None => AssetPool::load(scene, 256)?,
     };
-    let _ = used_backend;
 
     let (tiles, actual_backend): (Vec<(u32, Vec<u8>)>, String) = if backend == BackendPreference::Gpu {
         let mut session = RenderSession::new(scene.width, scene.height, scale, backend, assets)?;
@@ -254,17 +351,38 @@ pub fn render_grid(
         }
         (tiles, bname)
     } else {
+        // Reuse one RenderSession (FontCollection + Paragraph/Path caches) and VideoDecoderPool
+        // per Rayon worker thread instead of re-initializing Skia on every tile!
         let results: Result<Vec<(u32, Vec<u8>)>, EngineError> = frames
             .par_iter()
-            .map(|&f| {
-                let mut session =
-                    RenderSession::new(scene.width, scene.height, scale, BackendPreference::Cpu, assets.clone())?;
-                let mut vpool = VideoDecoderPool::new(&scene.videos);
-                let eval = evaluate_frame(scene, f);
-                let vframes = fetch_video_frames_for_eval(&eval, &mut vpool)?;
-                let rgba = session.render_to_rgba(&eval, &vframes, false)?;
-                Ok((f, rgba))
-            })
+            .map_init(
+                || {
+                    let sess = RenderSession::new(
+                        scene.width,
+                        scene.height,
+                        scale,
+                        BackendPreference::Cpu,
+                        assets.clone(),
+                    );
+                    let vpool = VideoDecoderPool::new(&scene.videos);
+                    (sess, vpool)
+                },
+                |(sess_res, vpool), &f| {
+                    let session = match sess_res {
+                        Ok(s) => s,
+                        Err(_) => {
+                            return Err(EngineError::Render(RenderError::SurfaceInit {
+                                width: tw,
+                                height: th,
+                            }));
+                        }
+                    };
+                    let eval = evaluate_frame(scene, f);
+                    let vframes = fetch_video_frames_for_eval(&eval, vpool)?;
+                    let rgba = session.render_to_rgba(&eval, &vframes, false)?;
+                    Ok((f, rgba))
+                },
+            )
             .collect();
         (results?, ActiveBackend::Cpu.as_str().to_string())
     };
@@ -421,6 +539,18 @@ pub fn render_video<F>(
 where
     F: Fn(ProgressEvent) + Send + Sync,
 {
+    render_video_with_cache(scene, options, on_progress, None)
+}
+
+pub fn render_video_with_cache<F>(
+    scene: &SceneDocument,
+    options: &RenderOptions,
+    on_progress: Option<F>,
+    asset_cache: Option<&mut SessionAssetCache>,
+) -> Result<RenderResult, EngineError>
+where
+    F: Fn(ProgressEvent) + Send + Sync,
+{
     init_ffmpeg_logging();
     let t0 = Instant::now();
 
@@ -437,20 +567,30 @@ where
     let pixel_h = ((scene.height as f64) * options.scale).round() as u32;
     let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
 
-    let assets = AssetPool::load(scene, options.cache_budget_mb.unwrap_or(512))?;
-
-    // Mix all effective audio tracks once for the full range
-    let mixed_audio: Option<MixedAudio> = if options.muted {
-        None
-    } else {
-        let eff_tracks = collect_effective_audio_tracks(scene);
-        let sr = options
-            .outputs
-            .first()
-            .and_then(|o| o.audio_sample_rate)
-            .unwrap_or(48000);
-        mix_audio_tracks(&eff_tracks, scene.fps, start_frame, frame_count, sr)?
+    let budget_mb = options.cache_budget_mb.unwrap_or(512);
+    let assets = match asset_cache {
+        Some(cache) => cache.get_or_load(scene, budget_mb)?,
+        None => AssetPool::load(scene, budget_mb)?,
     };
+
+    // Mix effective audio tracks once per distinct output sample rate (prevents pitch/sync drift
+    // when multi-output combines e.g. 44.1 kHz MP4 and 48 kHz Opus WebM).
+    let mut mixed_audio_by_rate: HashMap<u32, MixedAudio> = HashMap::new();
+    if !options.muted {
+        let eff_tracks = collect_effective_audio_tracks(scene);
+        if !eff_tracks.is_empty() {
+            for out in &options.outputs {
+                let sr = AudioStreamWriter::effective_sample_rate(out.codec, out.audio_sample_rate);
+                if !mixed_audio_by_rate.contains_key(&sr) {
+                    if let Some(mixed) =
+                        mix_audio_tracks(&eff_tracks, scene.fps, start_frame, frame_count, sr)?
+                    {
+                        mixed_audio_by_rate.insert(sr, mixed);
+                    }
+                }
+            }
+        }
+    }
 
     // Determine whether any output uses hardware acceleration
     let any_hw_encoder = options.outputs.iter().any(|o| {
@@ -461,14 +601,18 @@ where
 
     // Decide chunking:
     // - Explicit chunks >= 2 always honored (clamped to min 15 frames/chunk)
-    // - Auto chunks for pure-CPU software encoding on >= 4 cores & >= 60 frames (scales linearly on headless servers!)
+    // - Auto chunks for pure-CPU software encoding on >= 4 cores & >= 60 frames (scales linearly across 720p..4K!)
     let requested_chunks = match options.chunks {
         Some(c) => c.max(1),
         None => {
             if !any_hw_encoder && frame_count >= 60 && cpu_cores >= 4 {
-                // Empirically tuned: 4 cores/chunk keeps each x264 encoder saturated without oversubscription
-                // (8 cores -> 2 chunks, 16 cores -> 4 chunks, 32 cores -> 8 chunks)
-                (cpu_cores / 4).min((frame_count as usize) / 30).clamp(2, 8)
+                // Avoid chunk/concat overhead on very short low-res clips (< 90 frames at <= 720p)
+                let pixels = (pixel_w as u64) * (pixel_h as u64);
+                if pixels <= 1280 * 720 && frame_count < 90 {
+                    1
+                } else {
+                    (cpu_cores / 4).min((frame_count as usize) / 30).clamp(2, 8)
+                }
             } else {
                 1
             }
@@ -476,9 +620,6 @@ where
     };
     let effective_chunks = requested_chunks.min(((frame_count as usize) / 15).max(1));
 
-    // Optimal worker count:
-    // - On hardware-encoded hosts, keep 2..=4 render workers so even 2-vCPU cloud GPU nodes
-    //   overlap Skia rendering + SIMD YUV conversion against NVENC/VideoToolbox without saturating memory bandwidth.
     let default_workers = choose_default_workers(cpu_cores, any_hw_encoder);
     let total_workers = options.workers.unwrap_or(default_workers).max(1);
 
@@ -496,7 +637,7 @@ where
             total_workers,
             0, // auto FFmpeg threads for single slice
             true,
-            mixed_audio.as_ref(),
+            &mixed_audio_by_rate,
             false,
             t0,
             on_prog_ref,
@@ -512,6 +653,7 @@ where
             choose_chunk_thread_budget(cpu_cores, options.workers, effective_chunks);
         let global_done = Arc::new(AtomicU32::new(0));
         let chunk_frame_counts: Vec<u32> = ranges.iter().map(|r| r.2).collect();
+        let empty_audio: HashMap<u32, MixedAudio> = HashMap::new();
 
         // Prepare temporary chunk output paths [output_idx][chunk_idx]
         let mut chunk_paths_by_output: Vec<Vec<PathBuf>> =
@@ -564,7 +706,7 @@ where
                         workers_per_chunk,
                         threads_per_chunk,
                         false, // skip +faststart on temp chunks!
-                        None,  // mute temp chunks; mux continuous audio in concat pass
+                        &empty_audio,
                         true,  // VideoToolbox frames_before/after hints
                         t0,
                         Some(&cb),
@@ -583,11 +725,13 @@ where
             .par_iter()
             .enumerate()
             .map(|(o_idx, out)| {
+                let sr = AudioStreamWriter::effective_sample_rate(out.codec, out.audio_sample_rate);
+                let audio_ref = mixed_audio_by_rate.get(&sr);
                 let bytes = concat_and_mux(
                     &chunk_paths_by_output[o_idx],
                     Path::new(&out.output_path),
                     out,
-                    mixed_audio.as_ref(),
+                    audio_ref,
                     scene.fps,
                     &chunk_frame_counts,
                 )?;
@@ -624,6 +768,195 @@ where
     })
 }
 
+enum FrameSlot {
+    /// True zero-copy path: Worker writes SIMD NV12/YUV420P straight into aligned FFmpeg `AVFrame`
+    /// planes and consumer calls `avcodec_send_frame` with ZERO intermediate memcpy.
+    DirectFrame(DirectYuvFrame),
+    /// Compact packed YUV or RGBA byte buffer (used for multi-output, crop, scale, or alpha).
+    Bytes(Vec<u8>),
+}
+
+enum MultiEncMsg {
+    Frame { pts: i64, buf: Arc<Vec<u8>> },
+    Repeat { pts: i64 },
+}
+
+/// Dispatches ordered frames to either a single in-thread encoder (zero overhead) or
+/// independent per-output encoder threads (eliminates frame-level barrier between fast HW and slow SW/VP9 encoders).
+struct MultiEncoderSink<'scope, 'env> {
+    single: Option<(VideoStreamEncoder, Option<&'env MixedAudio>)>,
+    channels: Vec<crossbeam_channel::Sender<MultiEncMsg>>,
+    handles: Vec<std::thread::ScopedJoinHandle<'scope, Result<EncodedOutputInfo, MediaError>>>,
+    in_flight_arcs: Vec<Arc<Vec<u8>>>,
+    idle_bufs: Vec<Vec<u8>>,
+}
+
+impl<'scope, 'env> MultiEncoderSink<'scope, 'env> {
+    fn new(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        encoders: Vec<VideoStreamEncoder>,
+        outputs: &'env [OutputSpec],
+        audio_by_rate: &'env HashMap<u32, MixedAudio>,
+        pixel_w: u32,
+        pixel_h: u32,
+        is_direct_yuv: bool,
+    ) -> Self {
+        if encoders.len() == 1 {
+            let enc = encoders.into_iter().next().unwrap();
+            let sr = AudioStreamWriter::effective_sample_rate(
+                outputs[0].codec,
+                outputs[0].audio_sample_rate,
+            );
+            let audio_ref = audio_by_rate.get(&sr);
+            return Self {
+                single: Some((enc, audio_ref)),
+                channels: Vec::new(),
+                handles: Vec::new(),
+                in_flight_arcs: Vec::new(),
+                idle_bufs: Vec::new(),
+            };
+        }
+
+        let mut channels = Vec::with_capacity(encoders.len());
+        let mut handles = Vec::with_capacity(encoders.len());
+        for (idx, mut enc) in encoders.into_iter().enumerate() {
+            let (tx, rx) = bounded::<MultiEncMsg>(8);
+            let sr = AudioStreamWriter::effective_sample_rate(
+                outputs[idx].codec,
+                outputs[idx].audio_sample_rate,
+            );
+            let audio_ref = audio_by_rate.get(&sr);
+            let handle = scope.spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        MultiEncMsg::Frame { pts, buf } => {
+                            if is_direct_yuv {
+                                enc.encode_prebuilt_yuv(pts, &buf)?;
+                            } else {
+                                enc.encode_rgba(pts, &buf, pixel_w, pixel_h)?;
+                            }
+                        }
+                        MultiEncMsg::Repeat { pts } => {
+                            enc.repeat_last_frame(pts)?;
+                        }
+                    }
+                }
+                enc.finish(audio_ref)
+            });
+            channels.push(tx);
+            handles.push(handle);
+        }
+
+        Self {
+            single: None,
+            channels,
+            handles,
+            in_flight_arcs: Vec::new(),
+            idle_bufs: Vec::new(),
+        }
+    }
+
+    fn reclaim_or_alloc(&mut self, len: usize) -> Vec<u8> {
+        let mut i = self.in_flight_arcs.len();
+        while i > 0 {
+            i -= 1;
+            if Arc::strong_count(&self.in_flight_arcs[i]) == 1 {
+                let arc = self.in_flight_arcs.swap_remove(i);
+                if let Ok(buf) = Arc::try_unwrap(arc) {
+                    if buf.len() == len && self.idle_bufs.len() < 12 {
+                        self.idle_bufs.push(buf);
+                    }
+                }
+            }
+        }
+        if let Some(pos) = self.idle_bufs.iter().position(|b| b.len() == len) {
+            return self.idle_bufs.swap_remove(pos);
+        }
+        vec![0u8; len]
+    }
+
+    /// Submits one ordered frame slot and returns a reusable `FrameSlot` back to the producer ring pool.
+    fn submit_slot(
+        &mut self,
+        pts: i64,
+        mut slot: FrameSlot,
+        pixel_w: u32,
+        pixel_h: u32,
+        is_direct_yuv: bool,
+    ) -> Result<FrameSlot, MediaError> {
+        if let Some((enc, _)) = &mut self.single {
+            match &mut slot {
+                FrameSlot::DirectFrame(frame) => enc.encode_direct_frame(pts, frame)?,
+                FrameSlot::Bytes(buf) => {
+                    if is_direct_yuv {
+                        enc.encode_prebuilt_yuv(pts, buf)?;
+                    } else {
+                        enc.encode_rgba(pts, buf, pixel_w, pixel_h)?;
+                    }
+                }
+            }
+            return Ok(slot);
+        }
+
+        // Multi-output: wrap bytes in Arc (0 copy across outputs!) and return a reclaimed buffer to producer
+        match slot {
+            FrameSlot::Bytes(buf) => {
+                let len = buf.len();
+                let arc = Arc::new(buf);
+                for ch in &self.channels {
+                    ch.send(MultiEncMsg::Frame {
+                        pts,
+                        buf: Arc::clone(&arc),
+                    })
+                    .map_err(|_| MediaError::Ffmpeg {
+                        context: "multi_encoder send",
+                        detail: "encoder worker thread terminated early".into(),
+                    })?;
+                }
+                if self.in_flight_arcs.len() < 24 {
+                    self.in_flight_arcs.push(arc);
+                }
+                Ok(FrameSlot::Bytes(self.reclaim_or_alloc(len)))
+            }
+            FrameSlot::DirectFrame(_) => Err(MediaError::Convert(
+                "DirectFrame slot unexpected in multi-output mode".into(),
+            )),
+        }
+    }
+
+    fn repeat_last_frame(&mut self, pts: i64) -> Result<(), MediaError> {
+        if let Some((enc, _)) = &mut self.single {
+            return enc.repeat_last_frame(pts);
+        }
+        for ch in &self.channels {
+            ch.send(MultiEncMsg::Repeat { pts }).map_err(|_| MediaError::Ffmpeg {
+                context: "multi_encoder repeat",
+                detail: "encoder worker thread terminated early".into(),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<EncodedOutputInfo>, MediaError> {
+        if let Some((enc, audio_ref)) = self.single {
+            return Ok(vec![enc.finish(audio_ref)?]);
+        }
+        // Drop all senders so encoder threads flush and write trailers in parallel
+        drop(self.channels);
+        let mut out = Vec::with_capacity(self.handles.len());
+        for h in self.handles {
+            let info = h.join().map_err(|_| MediaError::Ffmpeg {
+                context: "multi_encoder join",
+                detail: "encoder worker thread panicked".into(),
+            })??;
+            out.push(info);
+        }
+        Ok(out)
+    }
+}
+
+type PreparedFrame = (u32, EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>);
+
 #[allow(clippy::too_many_arguments)]
 fn render_single_slice<F>(
     scene: &SceneDocument,
@@ -636,7 +969,7 @@ fn render_single_slice<F>(
     workers: usize,
     ffmpeg_threads: i32,
     faststart: bool,
-    audio: Option<&MixedAudio>,
+    audio_by_rate: &HashMap<u32, MixedAudio>,
     chunk_boundary_hints: bool,
     t0: Instant,
     on_progress: Option<&F>,
@@ -653,6 +986,8 @@ where
     let mut encoders: Vec<VideoStreamEncoder> = outputs
         .iter()
         .map(|spec| {
+            let sr = AudioStreamWriter::effective_sample_rate(spec.codec, spec.audio_sample_rate);
+            let has_audio = audio_by_rate.contains_key(&sr);
             VideoStreamEncoder::open(
                 spec,
                 pixel_w,
@@ -660,7 +995,7 @@ where
                 scene.fps,
                 ffmpeg_threads,
                 faststart,
-                audio.is_some(),
+                has_audio,
                 chunk_boundary_hints,
             )
         })
@@ -668,13 +1003,11 @@ where
 
     let render_offsets: Vec<u32> = (0..frame_count).filter(|&i| !is_dedup[i as usize]).collect();
 
-    // Determine whether we'll try GPU or CPU so we choose optimal thread topology without sending !Send SkSurface across threads.
+    // Cached process-wide GPU probe (zero repeated EGL/Vulkan create+destroy overhead)
     let will_try_gpu = backend_pref != BackendPreference::Cpu && probe_gpu().available;
-    // Always overlap render producer(s) with encoder consumer once there are >= 6 unique frames,
-    // even when workers == 1 (hides x264/NVENC/VideoToolbox latency behind Skia rendering).
     let use_overlapped = render_offsets.len() >= 6;
 
-    let (active_backend_str, fallback_reason) = if !use_overlapped {
+    if !use_overlapped {
         let mut session =
             RenderSession::new(scene.width, scene.height, scale, backend_pref, assets.clone())?;
         let active_backend_str = session.active_backend().as_str().to_string();
@@ -716,68 +1049,385 @@ where
                 }
             }
         }
-        (active_backend_str, fallback_reason)
+        let infos: Result<Vec<EncodedOutputInfo>, MediaError> = encoders
+            .into_iter()
+            .enumerate()
+            .map(|(idx, enc)| {
+                let sr = AudioStreamWriter::effective_sample_rate(
+                    outputs[idx].codec,
+                    outputs[idx].audio_sample_rate,
+                );
+                enc.finish(audio_by_rate.get(&sr))
+            })
+            .collect();
+        return Ok((infos?, dedup_hits, active_backend_str, fallback_reason));
+    }
+
+    // Overlapped Pipeline:
+    // - Optional Stage 1 (when nested videos exist): Dedicated sequential Video Prefetcher thread
+    //   so every video frame is decoded strictly ONCE (eliminates N× redundant decode on multi-worker CPU
+    //   and overlaps HW video decode + YUV->RGBA against GPU rendering!).
+    // - Stage 2 + 3:
+    //   - On GPU with direct YUV output: Decouple GPU Render+Readback (1 GPU thread) from Parallel
+    //     CPU SIMD RGBA->YUV conversion (2..=4 CPU threads), eliminating GPU thread stalls on SIMD!
+    //   - On CPU (or RGBA output): N parallel CPU worker threads render via zero-copy `peek_pixels()`
+    //     and SIMD-write directly into `DirectYuvFrame` ring pool.
+    // - Stage 4: Ordered Consumer + independent per-output encoder threads (for multi-output).
+    let direct_yuv_fmt: Option<DirectYuvFormat> = if !needs_unpremul && !encoders.is_empty() {
+        encoders[0]
+            .direct_yuv_format(pixel_w, pixel_h)
+            .filter(|&fmt0| {
+                encoders
+                    .iter()
+                    .skip(1)
+                    .all(|e| e.direct_yuv_format(pixel_w, pixel_h) == Some(fmt0))
+            })
     } else {
-        enum FrameSlot {
-            /// True zero-copy path: Worker writes SIMD NV12/YUV420P straight into aligned FFmpeg `AVFrame`
-            /// planes and consumer calls `avcodec_send_frame` with ZERO intermediate memcpy.
-            DirectFrame(DirectYuvFrame),
-            /// Compact packed YUV or RGBA byte buffer (used for multi-output, crop, scale, or alpha).
-            Bytes(Vec<u8>),
-        }
+        None
+    };
+    let use_zero_copy_avframe = encoders.len() == 1 && direct_yuv_fmt.is_some();
+    let decouple_gpu_simd = will_try_gpu && direct_yuv_fmt.is_some();
+    let has_videos = !scene.videos.is_empty();
 
-        // Overlapped Producer(s) -> Recycled Pool -> Ordered Encoder Consumer.
-        // Each producer constructs its own thread-affine RenderSession (Metal/Vulkan GPU or CPU).
-        let producer_count = if will_try_gpu {
-            1
+    let producer_count = if will_try_gpu {
+        1
+    } else {
+        workers.min(render_offsets.len()).max(1)
+    };
+    let simd_worker_count = if decouple_gpu_simd {
+        workers.clamp(2, 4)
+    } else {
+        0
+    };
+
+    let frame_bytes = if direct_yuv_fmt.is_some() {
+        packed_yuv_buffer_size(pixel_w, pixel_h)
+    } else {
+        (pixel_w as usize) * (pixel_h as usize) * 4
+    };
+    let effective_inflight = producer_count.max(simd_worker_count);
+    let pool_size = (effective_inflight * 2 + 4).min(12);
+
+    let (free_tx, free_rx) = bounded::<FrameSlot>(pool_size);
+    let (done_tx, done_rx) = bounded::<Result<(u32, FrameSlot), EngineError>>(pool_size);
+    for _ in 0..pool_size {
+        let slot = if use_zero_copy_avframe {
+            FrameSlot::DirectFrame(DirectYuvFrame::new(
+                pixel_w,
+                pixel_h,
+                direct_yuv_fmt.unwrap(),
+            )?)
         } else {
-            workers.min(render_offsets.len()).max(1)
+            FrameSlot::Bytes(vec![0u8; frame_bytes])
         };
+        let _ = free_tx.send(slot);
+    }
 
-        // Direct in-worker SIMD YUV fast path:
-        // - Single 1:1 non-alpha 4:2:0 output: TRUE ZERO-COPY `DirectYuvFrame` ring pool (0 memcpy!)
-        // - Multi-output sharing the same 4:2:0 format: packed YUV byte buffer (62.5% smaller than RGBA)
-        let direct_yuv_fmt: Option<DirectYuvFormat> = if !needs_unpremul && !encoders.is_empty() {
-            encoders[0]
-                .direct_yuv_format(pixel_w, pixel_h)
-                .filter(|&fmt0| {
-                    encoders
-                        .iter()
-                        .skip(1)
-                        .all(|e| e.direct_yuv_format(pixel_w, pixel_h) == Some(fmt0))
-                })
+    let next_idx = AtomicU32::new(0);
+    let aborted = AtomicBool::new(false);
+    let reported_backend: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
+
+    let infos: Vec<EncodedOutputInfo> = std::thread::scope(|scope| -> Result<Vec<EncodedOutputInfo>, EngineError> {
+        // Optional Stage 1: Dedicated Sequential Video Prefetcher (only when scene declares video assets)
+        let work_rx_opt = if has_videos {
+            let cap = (producer_count * 2 + 2).min(8);
+            let (work_tx, work_rx) = bounded::<PreparedFrame>(cap);
+            let done_tx_err = done_tx.clone();
+            let aborted_ref = &aborted;
+            let render_offsets_ref = &render_offsets;
+            scope.spawn(move || {
+                let mut vpool = VideoDecoderPool::new(&scene.videos);
+                for &offset in render_offsets_ref {
+                    if aborted_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let eval = evaluate_frame(scene, start_frame + offset);
+                    let vframes = match fetch_video_frames_for_eval(&eval, &mut vpool) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            aborted_ref.store(true, Ordering::Relaxed);
+                            let _ = done_tx_err.send(Err(e.into()));
+                            break;
+                        }
+                    };
+                    if work_tx.send((offset, eval, vframes)).is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(work_rx)
         } else {
             None
         };
-        let use_zero_copy_avframe = encoders.len() == 1 && direct_yuv_fmt.is_some();
 
-        let frame_bytes = if direct_yuv_fmt.is_some() {
-            packed_yuv_buffer_size(pixel_w, pixel_h)
+        if decouple_gpu_simd {
+            // GPU Fast Path (triple-buffered GPU async YUV420 shader readback — 62.5% less PCIe bandwidth
+            // and ZERO CPU RGBA->YUV conversion!), with automatic seamless fallback to decoupled
+            // sync RGBA readback -> parallel CPU SIMD workers if any driver rejects async YUV readback.
+            let yuv_fmt = direct_yuv_fmt.expect("direct_yuv_fmt checked");
+            let rgba_pool_size = (simd_worker_count + 3).min(8);
+            let rgba_bytes = (pixel_w as usize) * (pixel_h as usize) * 4;
+            let (rgba_free_tx, rgba_free_rx) = bounded::<Vec<u8>>(rgba_pool_size);
+            let (rgba_done_tx, rgba_done_rx) = bounded::<(u32, Vec<u8>)>(rgba_pool_size);
+
+            // Spawn GPU Render + Async YUV420 Readback thread
+            {
+                let assets = assets.clone();
+                let aborted_ref = &aborted;
+                let render_offsets_ref = &render_offsets;
+                let reported_backend_ref = &reported_backend;
+                let done_tx_gpu = done_tx.clone();
+                let free_rx_gpu = free_rx.clone();
+                let work_rx_gpu = work_rx_opt;
+                let rgba_free_tx_init = rgba_free_tx.clone();
+
+                scope.spawn(move || {
+                    let mut fallback_pool_inited = false;
+                    let mut session = match RenderSession::new(
+                        scene.width,
+                        scene.height,
+                        scale,
+                        backend_pref,
+                        assets,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            aborted_ref.store(true, Ordering::Relaxed);
+                            let _ = done_tx_gpu.send(Err(e.into()));
+                            return;
+                        }
+                    };
+                    *reported_backend_ref.lock().unwrap() = Some((
+                        session.active_backend().as_str().to_string(),
+                        session.fallback_reason().map(String::from),
+                    ));
+                    let empty_vframes: HashMap<VideoFrameKey, DecodedVideoFrame> = HashMap::new();
+
+                    let mut use_async_yuv = session.supports_async_gpu_yuv();
+                    let ring_depth = if use_async_yuv {
+                        session.enable_ring_buffers(3).max(1)
+                    } else {
+                        1
+                    };
+
+                    // Keep pending frame metadata only for fallback recovery if first async frame returns None
+                    let mut async_failed_offsets: Vec<u32> = Vec::new();
+
+                    let drain_ready = |session: &mut RenderSession,
+                                       sync_wait: bool,
+                                       use_async_yuv: &mut bool,
+                                       failed_offsets: &mut Vec<u32>|
+                     -> Result<usize, EngineError> {
+                        session.poll_async_yuv420(sync_wait, |tag, frame_opt| {
+                            let Some(yuv) = frame_opt else {
+                                *use_async_yuv = false;
+                                failed_offsets.push(tag);
+                                return Ok(());
+                            };
+                            let Ok(mut slot) = free_rx_gpu.recv() else {
+                                return Ok(());
+                            };
+                            let (y_data, y_stride) = yuv.y_plane();
+                            let (u_data, u_stride) = yuv.u_plane();
+                            let (v_data, v_stride) = yuv.v_plane();
+                            let pack_res = match &mut slot {
+                                FrameSlot::DirectFrame(frame) => frame.fill_from_yuv420_planes(
+                                    y_data, y_stride, u_data, u_stride, v_data, v_stride,
+                                ),
+                                FrameSlot::Bytes(buf) => pack_yuv420_planes(
+                                    y_data, y_stride, u_data, u_stride, v_data, v_stride, pixel_w,
+                                    pixel_h, yuv_fmt, buf,
+                                ),
+                            };
+                            pack_res?;
+                            let _ = done_tx_gpu.send(Ok((tag, slot)));
+                            Ok(())
+                        })
+                    };
+
+                    let mut ensure_fallback_pool = || {
+                        if !fallback_pool_inited {
+                            fallback_pool_inited = true;
+                            for _ in 0..rgba_pool_size {
+                                let _ = rgba_free_tx_init.send(vec![0u8; rgba_bytes]);
+                            }
+                        }
+                    };
+
+                    let mut process_one =
+                        |session: &mut RenderSession,
+                         offset: u32,
+                         eval: &EvaluatedFrame,
+                         vframes: &HashMap<VideoFrameKey, DecodedVideoFrame>|
+                         -> Result<bool, EngineError> {
+                            if use_async_yuv {
+                                // Drain any already-completed async readbacks before enqueuing
+                                drain_ready(session, false, &mut use_async_yuv, &mut async_failed_offsets)?;
+                                let mut empty_polls = 0u32;
+                                while use_async_yuv && session.async_in_flight() >= ring_depth {
+                                    if aborted_ref.load(Ordering::Relaxed) {
+                                        return Ok(false);
+                                    }
+                                    let got = drain_ready(
+                                        session,
+                                        false,
+                                        &mut use_async_yuv,
+                                        &mut async_failed_offsets,
+                                    )?;
+                                    if got == 0 {
+                                        empty_polls += 1;
+                                        if empty_polls <= 8 {
+                                            std::thread::yield_now();
+                                        } else {
+                                            std::thread::sleep(std::time::Duration::from_micros(100));
+                                        }
+                                    } else {
+                                        empty_polls = 0;
+                                    }
+                                }
+                                if use_async_yuv {
+                                    if session.enqueue_async_yuv420(offset, eval, vframes).is_ok() {
+                                        // Non-blocking poll in case driver completed immediately
+                                        drain_ready(
+                                            session,
+                                            false,
+                                            &mut use_async_yuv,
+                                            &mut async_failed_offsets,
+                                        )?;
+                                        return Ok(true);
+                                    }
+                                    use_async_yuv = false;
+                                }
+                            }
+
+                            // Sync RGBA -> parallel CPU SIMD fallback path
+                            ensure_fallback_pool();
+                            let Ok(mut rgba_buf) = rgba_free_rx.recv() else {
+                                return Ok(false);
+                            };
+                            session.render_into_rgba_buf(eval, vframes, needs_unpremul, &mut rgba_buf)?;
+                            Ok(rgba_done_tx.send((offset, rgba_buf)).is_ok())
+                        };
+
+                    let mut loop_res: Result<(), EngineError> = Ok(());
+                    if let Some(work_rx) = work_rx_gpu {
+                        while !aborted_ref.load(Ordering::Relaxed) {
+                            let Ok((offset, eval, vframes)) = work_rx.recv() else {
+                                break;
+                            };
+                            match process_one(&mut session, offset, &eval, &vframes) {
+                                Ok(true) => {}
+                                Ok(false) => break,
+                                Err(e) => {
+                                    loop_res = Err(e);
+                                    break;
+                                }
+                            }
+                            drop(vframes);
+                        }
+                    } else {
+                        for &offset in render_offsets_ref {
+                            if aborted_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let eval = evaluate_frame(scene, start_frame + offset);
+                            match process_one(&mut session, offset, &eval, &empty_vframes) {
+                                Ok(true) => {}
+                                Ok(false) => break,
+                                Err(e) => {
+                                    loop_res = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Flush all remaining in-flight GPU async YUV readbacks
+                    if loop_res.is_ok() && !aborted_ref.load(Ordering::Relaxed) && session.async_in_flight() > 0 {
+                        loop_res = drain_ready(&mut session, true, &mut use_async_yuv, &mut async_failed_offsets)
+                            .map(|_| ());
+                    }
+
+                    // Re-render any frame whose async callback returned None via fallback path
+                    if loop_res.is_ok() && !async_failed_offsets.is_empty() && !aborted_ref.load(Ordering::Relaxed) {
+                        ensure_fallback_pool();
+                        let mut fallback_vpool = VideoDecoderPool::new(&scene.videos);
+                        for off in async_failed_offsets {
+                            let eval = evaluate_frame(scene, start_frame + off);
+                            let vframes = match fetch_video_frames_for_eval(&eval, &mut fallback_vpool) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    loop_res = Err(e.into());
+                                    break;
+                                }
+                            };
+                            let Ok(mut rgba_buf) = rgba_free_rx.recv() else {
+                                break;
+                            };
+                            if let Err(e) =
+                                session.render_into_rgba_buf(&eval, &vframes, needs_unpremul, &mut rgba_buf)
+                            {
+                                loop_res = Err(e.into());
+                                break;
+                            }
+                            if rgba_done_tx.send((off, rgba_buf)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Err(e) = loop_res {
+                        aborted_ref.store(true, Ordering::Relaxed);
+                        let _ = done_tx_gpu.send(Err(e));
+                    }
+                });
+            }
+
+            // Spawn Parallel CPU SIMD conversion workers (idle/zero-cost when GPU async YUV succeeds!)
+            for _ in 0..simd_worker_count {
+                let rgba_done_rx = rgba_done_rx.clone();
+                let rgba_free_tx = rgba_free_tx.clone();
+                let free_rx = free_rx.clone();
+                let done_tx = done_tx.clone();
+                let aborted_ref = &aborted;
+
+                scope.spawn(move || {
+                    while !aborted_ref.load(Ordering::Relaxed) {
+                        let Ok((offset, rgba_buf)) = rgba_done_rx.recv() else {
+                            break;
+                        };
+                        let Ok(mut slot) = free_rx.recv() else {
+                            let _ = rgba_free_tx.send(rgba_buf);
+                            break;
+                        };
+                        let conv_res = match &mut slot {
+                            FrameSlot::DirectFrame(frame) => {
+                                frame.fill_from_rgba(&rgba_buf, pixel_w, pixel_h)
+                            }
+                            FrameSlot::Bytes(buf) => {
+                                convert_rgba_to_packed_yuv(&rgba_buf, pixel_w, pixel_h, yuv_fmt, buf)
+                            }
+                        };
+                        let _ = rgba_free_tx.send(rgba_buf);
+                        match conv_res {
+                            Ok(()) => {
+                                if done_tx.send(Ok((offset, slot))).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                aborted_ref.store(true, Ordering::Relaxed);
+                                let _ = done_tx.send(Err(e.into()));
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            drop(rgba_free_tx);
+            drop(rgba_done_rx);
         } else {
-            (pixel_w as usize) * (pixel_h as usize) * 4
-        };
-        let pool_size = (producer_count * 2 + 4).min(12);
-
-        let (free_tx, free_rx) = bounded::<FrameSlot>(pool_size);
-        let (done_tx, done_rx) = bounded::<Result<(u32, FrameSlot), EngineError>>(pool_size);
-        for _ in 0..pool_size {
-            let slot = if use_zero_copy_avframe {
-                FrameSlot::DirectFrame(DirectYuvFrame::new(
-                    pixel_w,
-                    pixel_h,
-                    direct_yuv_fmt.unwrap(),
-                )?)
-            } else {
-                FrameSlot::Bytes(vec![0u8; frame_bytes])
-            };
-            let _ = free_tx.send(slot);
-        }
-
-        let next_idx = AtomicU32::new(0);
-        let aborted = AtomicBool::new(false);
-        let reported_backend: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
-
-        let consumer_result: Result<(), EngineError> = std::thread::scope(|scope| {
+            // Standard CPU multi-worker (or GPU RGBA multi-output/alpha) producers
             for p_idx in 0..producer_count {
                 let free_rx = free_rx.clone();
                 let done_tx = done_tx.clone();
@@ -786,6 +1436,7 @@ where
                 let aborted = &aborted;
                 let render_offsets = &render_offsets;
                 let reported_backend = &reported_backend;
+                let work_rx_clone = work_rx_opt.clone();
 
                 scope.spawn(move || {
                     let pref = if p_idx == 0 {
@@ -813,28 +1464,29 @@ where
                             session.fallback_reason().map(String::from),
                         ));
                     }
-                    let mut vpool = VideoDecoderPool::new(&scene.videos);
+                    let empty_vframes: HashMap<VideoFrameKey, DecodedVideoFrame> = HashMap::new();
 
                     while !aborted.load(Ordering::Relaxed) {
-                        let k = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
-                        if k >= render_offsets.len() {
-                            break;
-                        }
-                        let offset = render_offsets[k];
+                        let (offset, eval, vframes_opt) = if let Some(wrx) = &work_rx_clone {
+                            let Ok((off, ev, vf)) = wrx.recv() else {
+                                break;
+                            };
+                            (off, ev, Some(vf))
+                        } else {
+                            let k = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
+                            if k >= render_offsets.len() {
+                                break;
+                            }
+                            let off = render_offsets[k];
+                            (off, evaluate_frame(scene, start_frame + off), None)
+                        };
+
                         let Ok(mut slot) = free_rx.recv() else {
                             break;
                         };
-                        let eval = evaluate_frame(scene, start_frame + offset);
-                        let vframes = match fetch_video_frames_for_eval(&eval, &mut vpool) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                aborted.store(true, Ordering::Relaxed);
-                                let _ = done_tx.send(Err(e.into()));
-                                break;
-                            }
-                        };
+                        let vframes_ref = vframes_opt.as_ref().unwrap_or(&empty_vframes);
                         let render_res: Result<Result<(), MediaError>, RenderError> =
-                            session.render_and_consume(&eval, &vframes, needs_unpremul, |px, w, h| {
+                            session.render_and_consume(&eval, vframes_ref, needs_unpremul, |px, w, h| {
                                 match &mut slot {
                                     FrameSlot::DirectFrame(frame) => frame.fill_from_rgba(px, w, h),
                                     FrameSlot::Bytes(buf) => {
@@ -847,6 +1499,7 @@ where
                                     }
                                 }
                             });
+                        drop(vframes_opt);
                         match render_res {
                             Ok(Ok(())) => {
                                 if done_tx.send(Ok((offset, slot))).is_err() {
@@ -867,106 +1520,102 @@ where
                     }
                 });
             }
-            drop(done_tx);
+        }
+        drop(done_tx);
 
-            let mut pending: BTreeMap<u32, FrameSlot> = BTreeMap::new();
-            let mut next_write: u32 = 0;
+        // Stage 4: Ordered Encoder Consumer (single in-thread or independent multi-output encoder threads)
+        let mut sink = MultiEncoderSink::new(
+            scope,
+            encoders,
+            outputs,
+            audio_by_rate,
+            pixel_w,
+            pixel_h,
+            direct_yuv_fmt.is_some(),
+        );
 
-            while next_write < frame_count {
-                match done_rx.recv() {
-                    Ok(Ok((offset, slot))) => {
-                        pending.insert(offset, slot);
-                        while let Some(mut slot) = pending.remove(&next_write) {
-                            let enc_res: Result<(), MediaError> = match &mut slot {
-                                FrameSlot::DirectFrame(frame) => {
-                                    encoders[0].encode_direct_frame(next_write as i64, frame)
-                                }
-                                FrameSlot::Bytes(buf) => {
-                                    if direct_yuv_fmt.is_some() {
-                                        if encoders.len() == 1 {
-                                            encoders[0].encode_prebuilt_yuv(next_write as i64, buf)
-                                        } else {
-                                            encoders
-                                                .par_iter_mut()
-                                                .try_for_each(|enc| enc.encode_prebuilt_yuv(next_write as i64, buf))
-                                        }
-                                    } else if encoders.len() == 1 {
-                                        encoders[0].encode_rgba(next_write as i64, buf, pixel_w, pixel_h)
-                                    } else {
-                                        encoders
-                                            .par_iter_mut()
-                                            .try_for_each(|enc| enc.encode_rgba(next_write as i64, buf, pixel_w, pixel_h))
-                                    }
-                                }
-                            };
-                            let _ = free_tx.send(slot);
-                            if let Err(e) = enc_res {
+        let mut pending: BTreeMap<u32, FrameSlot> = BTreeMap::new();
+        let mut next_write: u32 = 0;
+
+        while next_write < frame_count {
+            match done_rx.recv() {
+                Ok(Ok((offset, slot))) => {
+                    pending.insert(offset, slot);
+                    while let Some(slot) = pending.remove(&next_write) {
+                        let recycled = match sink.submit_slot(
+                            next_write as i64,
+                            slot,
+                            pixel_w,
+                            pixel_h,
+                            direct_yuv_fmt.is_some(),
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
                                 aborted.store(true, Ordering::Relaxed);
+                                drop(done_rx);
+                                drop(free_tx);
+                                return Err(e.into());
+                            }
+                        };
+                        let _ = free_tx.send(recycled);
+                        next_write += 1;
+
+                        while next_write < frame_count && is_dedup[next_write as usize] {
+                            if let Err(e) = sink.repeat_last_frame(next_write as i64) {
+                                aborted.store(true, Ordering::Relaxed);
+                                drop(done_rx);
+                                drop(free_tx);
                                 return Err(e.into());
                             }
                             next_write += 1;
+                        }
 
-                            while next_write < frame_count && is_dedup[next_write as usize] {
-                                let rep_res: Result<(), MediaError> = if encoders.len() == 1 {
-                                    encoders[0].repeat_last_frame(next_write as i64)
-                                } else {
-                                    encoders
-                                        .par_iter_mut()
-                                        .try_for_each(|enc| enc.repeat_last_frame(next_write as i64))
-                                };
-                                if let Err(e) = rep_res {
-                                    aborted.store(true, Ordering::Relaxed);
-                                    return Err(e.into());
-                                }
-                                next_write += 1;
-                            }
-
-                            if let Some(cb) = on_progress {
-                                if next_write % 15 == 0 || next_write == frame_count {
-                                    let b = reported_backend
-                                        .lock()
-                                        .unwrap()
-                                        .as_ref()
-                                        .map(|x| x.0.clone())
-                                        .unwrap_or_else(|| "cpu".to_string());
-                                    let dt = t0.elapsed().as_secs_f64().max(0.001);
-                                    cb(ProgressEvent {
-                                        done: next_write,
-                                        total: frame_count,
-                                        fps: (next_write as f64) / dt,
-                                        backend: b,
-                                    });
-                                }
+                        if let Some(cb) = on_progress {
+                            if next_write % 15 == 0 || next_write == frame_count {
+                                let b = reported_backend
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                    .map(|x| x.0.clone())
+                                    .unwrap_or_else(|| "cpu".to_string());
+                                let dt = t0.elapsed().as_secs_f64().max(0.001);
+                                cb(ProgressEvent {
+                                    done: next_write,
+                                    total: frame_count,
+                                    fps: (next_write as f64) / dt,
+                                    backend: b,
+                                });
                             }
                         }
                     }
-                    Ok(Err(e)) => {
-                        aborted.store(true, Ordering::Relaxed);
-                        return Err(e);
-                    }
-                    Err(_) => {
-                        return Err(EngineError::Other(
-                            "render producer channel closed before all frames completed".into(),
-                        ));
-                    }
+                }
+                Ok(Err(e)) => {
+                    aborted.store(true, Ordering::Relaxed);
+                    drop(done_rx);
+                    drop(free_tx);
+                    return Err(e);
+                }
+                Err(_) => {
+                    aborted.store(true, Ordering::Relaxed);
+                    drop(free_tx);
+                    return Err(EngineError::Other(
+                        "render producer channel closed before all frames completed".into(),
+                    ));
                 }
             }
-            Ok(())
-        });
+        }
+        drop(free_tx);
+        drop(done_rx);
 
-        consumer_result?;
-        reported_backend
-            .into_inner()
-            .unwrap()
-            .unwrap_or_else(|| ("cpu".to_string(), None))
-    };
+        Ok(sink.finish()?)
+    })?;
 
-    let infos: Result<Vec<EncodedOutputInfo>, MediaError> = encoders
-        .into_iter()
-        .map(|enc| enc.finish(audio))
-        .collect();
+    let (active_backend_str, fallback_reason) = reported_backend
+        .into_inner()
+        .unwrap()
+        .unwrap_or_else(|| ("cpu".to_string(), None));
 
-    Ok((infos?, dedup_hits, active_backend_str, fallback_reason))
+    Ok((infos, dedup_hits, active_backend_str, fallback_reason))
 }
 
 #[cfg(test)]
@@ -1210,6 +1859,191 @@ mod tests {
             .unwrap();
         let s = String::from_utf8_lossy(&probe_sq.stdout);
         assert!(s.contains("width=160|height=160"), "square probe={s}");
+    }
+
+    #[test]
+    fn same_video_asset_at_different_timestamps_renders_distinct_frames() {
+        let dir = tempdir().unwrap();
+        // Create a 20-frame clip: frames 0..10 are bright red, frames 10..20 are bright blue
+        let src_scene = SceneDocument {
+            id: "two-color-clip".into(),
+            width: 320,
+            height: 180,
+            fps: 30.0,
+            total_frames: 20,
+            background: Some(ColorRgba::BLACK),
+            fonts: vec![],
+            images: vec![],
+            videos: vec![],
+            audio_tracks: vec![],
+            frame_keys: None,
+            layers: vec![
+                LayerNode {
+                    id: "red-half".into(),
+                    from: 0,
+                    duration: 10,
+                    visible: true,
+                    cache_key: None,
+                    transform: TransformSpec::default(),
+                    blend_mode: BlendMode::SrcOver,
+                    filter: None,
+                    clip: None,
+                    kind: LayerKind::Rect {
+                        width: AnimatedNumber::constant(320.0),
+                        height: AnimatedNumber::constant(180.0),
+                        radius: AnimatedNumber::constant(0.0),
+                        fill: Some(PaintFill::Solid {
+                            color: AnimatedColor::solid(ColorRgba::new(235, 30, 30, 255)),
+                        }),
+                        stroke: None,
+                    },
+                },
+                LayerNode {
+                    id: "blue-half".into(),
+                    from: 10,
+                    duration: 10,
+                    visible: true,
+                    cache_key: None,
+                    transform: TransformSpec::default(),
+                    blend_mode: BlendMode::SrcOver,
+                    filter: None,
+                    clip: None,
+                    kind: LayerKind::Rect {
+                        width: AnimatedNumber::constant(320.0),
+                        height: AnimatedNumber::constant(180.0),
+                        radius: AnimatedNumber::constant(0.0),
+                        fill: Some(PaintFill::Solid {
+                            color: AnimatedColor::solid(ColorRgba::new(30, 60, 235, 255)),
+                        }),
+                        stroke: None,
+                    },
+                },
+            ],
+        };
+        let clip_mp4 = dir.path().join("two_color.mp4");
+        render_video::<fn(ProgressEvent)>(
+            &src_scene,
+            &RenderOptions {
+                scale: 1.0,
+                start_frame: None,
+                end_frame: None,
+                backend: BackendPreference::Cpu,
+                workers: Some(2),
+                chunks: Some(1),
+                muted: true,
+                cache_budget_mb: Some(32),
+                outputs: vec![OutputSpec {
+                    output_path: clip_mp4.to_string_lossy().into(),
+                    codec: VideoCodec::H264,
+                    encoder: EncoderPreference::Software,
+                    alpha: false,
+                    width: None,
+                    height: None,
+                    crop: None,
+                    bitrate: None,
+                    crf: Some(18),
+                    gop: Some(5),
+                    preset: Some("ultrafast".into()),
+                    audio_bitrate: None,
+                    audio_sample_rate: None,
+                }],
+            },
+            None,
+        )
+        .unwrap();
+
+        // Now place the SAME video asset twice side-by-side: left at t=0.05s (red), right at t=0.50s (blue)
+        let dual_scene = SceneDocument {
+            id: "dual-instance".into(),
+            width: 320,
+            height: 180,
+            fps: 30.0,
+            total_frames: 5,
+            background: Some(ColorRgba::BLACK),
+            fonts: vec![],
+            images: vec![],
+            videos: vec![VideoAsset {
+                id: "shared".into(),
+                path: clip_mp4.to_string_lossy().into(),
+            }],
+            audio_tracks: vec![],
+            frame_keys: None,
+            layers: vec![
+                LayerNode {
+                    id: "left-vid".into(),
+                    from: 0,
+                    duration: 5,
+                    visible: true,
+                    cache_key: None,
+                    transform: TransformSpec::default(),
+                    blend_mode: BlendMode::SrcOver,
+                    filter: None,
+                    clip: None,
+                    kind: LayerKind::Video {
+                        asset_id: "shared".into(),
+                        width: AnimatedNumber::constant(160.0),
+                        height: AnimatedNumber::constant(180.0),
+                        fit: FitMode::Fill,
+                        radius: AnimatedNumber::constant(0.0),
+                        trim_start_sec: 0.05,
+                        playback_rate: 1.0,
+                        overflow: VideoOverflow::Hold,
+                        include_audio: false,
+                        audio_volume: 1.0,
+                    },
+                },
+                LayerNode {
+                    id: "right-vid".into(),
+                    from: 0,
+                    duration: 5,
+                    visible: true,
+                    cache_key: None,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(160.0),
+                        ..Default::default()
+                    },
+                    blend_mode: BlendMode::SrcOver,
+                    filter: None,
+                    clip: None,
+                    kind: LayerKind::Video {
+                        asset_id: "shared".into(),
+                        width: AnimatedNumber::constant(160.0),
+                        height: AnimatedNumber::constant(180.0),
+                        fit: FitMode::Fill,
+                        radius: AnimatedNumber::constant(0.0),
+                        trim_start_sec: 0.50,
+                        playback_rate: 1.0,
+                        overflow: VideoOverflow::Hold,
+                        include_audio: false,
+                        audio_volume: 1.0,
+                    },
+                },
+            ],
+        };
+
+        let assets = AssetPool::load(&dual_scene, 32).unwrap();
+        let mut session = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, assets).unwrap();
+        let mut vpool = VideoDecoderPool::new(&dual_scene.videos);
+        let eval = evaluate_frame(&dual_scene, 0);
+        let vframes = fetch_video_frames_for_eval(&eval, &mut vpool).unwrap();
+        let rgba = session.render_to_rgba(&eval, &vframes, false).unwrap();
+
+        let left_px = (90 * 320 + 80) * 4;
+        let right_px = (90 * 320 + 240) * 4;
+        assert!(
+            rgba[left_px] > 180 && rgba[left_px + 2] < 80,
+            "left instance should be red, got ({},{},{})",
+            rgba[left_px],
+            rgba[left_px + 1],
+            rgba[left_px + 2]
+        );
+        assert!(
+            rgba[right_px + 2] > 180 && rgba[right_px] < 80,
+            "right instance should be blue, got ({},{},{})",
+            rgba[right_px],
+            rgba[right_px + 1],
+            rgba[right_px + 2]
+        );
     }
 
     #[test]

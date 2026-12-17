@@ -6,7 +6,17 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from .runtime import invoke_runtime
+from .runtime import FramexSession, invoke_runtime
+from .types import (
+    BackendPreference,
+    GridResult,
+    HostProbeReport,
+    OutputInput,
+    ProgressEvent,
+    RenderResult,
+    StillResult,
+    ValidateResult,
+)
 
 ColorInput = str | dict[str, int]
 NumberOrAnim = int | float | dict[str, Any] | Callable[[int], float]
@@ -93,6 +103,10 @@ class anim:
             "colors": [parse_color(c) for c in colors],
             "easing": easing or Easing.linear,
         }
+
+    @staticmethod
+    def string_samples(values: Sequence[str]) -> dict[str, Any]:
+        return {"kind": "samples", "values": [str(v) for v in values]}
 
 
 _RGBA_RE = re.compile(r"^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$", re.I)
@@ -313,6 +327,32 @@ class SequenceBuilder:
         self._layers.append(node)
         return self
 
+    def polygon(
+        self,
+        *,
+        points: Sequence[dict[str, float] | tuple[float, float] | Sequence[float]],
+        closed: bool = False,
+        fill: Any = None,
+        stroke: dict[str, Any] | None = None,
+        **common: Any,
+    ) -> SequenceBuilder:
+        norm_pts = []
+        for pt in points:
+            if isinstance(pt, dict):
+                norm_pts.append({"x": float(pt["x"]), "y": float(pt["y"])})
+            else:
+                norm_pts.append({"x": float(pt[0]), "y": float(pt[1])})
+        node = self._common(**common)
+        node["kind"] = {
+            "type": "polygon",
+            "points": norm_pts,
+            "closed": bool(closed),
+            "fill": _to_paint_fill(fill),
+            "stroke": _to_stroke(stroke, self._duration),
+        }
+        self._layers.append(node)
+        return self
+
     def path(
         self,
         *,
@@ -435,6 +475,22 @@ class SequenceBuilder:
         self._layers.append(node)
         return self
 
+    def group(
+        self,
+        build_children: Callable[[SequenceBuilder], None] | None = None,
+        **common: Any,
+    ) -> SequenceBuilder:
+        """Creates a nested Group layer. Usable either as `with s.group(x=...) as g:` or `s.group(fn, x=...)`."""
+        children: list[dict[str, Any]] = []
+        node = self._common(**common)
+        node["kind"] = {"type": "group", "children": children}
+        self._layers.append(node)
+        child_seq = SequenceBuilder(children, self._from, self._duration, self._next_id)
+        if build_children is not None:
+            build_children(child_seq)
+            return self
+        return child_seq
+
 
 class Composition:
     def __init__(
@@ -447,8 +503,10 @@ class Composition:
         *,
         background: ColorInput | None = None,
         runtime_path: str | Path | None = None,
+        session: FramexSession | None = None,
     ) -> None:
         self._runtime_path = runtime_path
+        self._session = session
         self._layer_seq = 0
         self._doc: dict[str, Any] = {
             "id": id,
@@ -491,6 +549,8 @@ class Composition:
         duration_sec: float | None = None,
         fade_in_sec: float = 0.0,
         fade_out_sec: float = 0.0,
+        playback_rate: float = 1.0,
+        loop_audio: bool = False,
     ) -> Composition:
         self._doc["audio_tracks"].append(
             {
@@ -501,6 +561,8 @@ class Composition:
                 "duration_sec": float(duration_sec) if duration_sec is not None else None,
                 "fade_in_sec": float(fade_in_sec),
                 "fade_out_sec": float(fade_out_sec),
+                "playback_rate": float(playback_rate),
+                "loop_audio": bool(loop_audio),
             }
         )
         return self
@@ -522,8 +584,12 @@ class Composition:
     def to_scene_document(self) -> dict[str, Any]:
         return self._doc
 
-    def validate(self) -> dict[str, Any]:
-        return invoke_runtime({"op": "validate", "scene": self._doc}, runtime_path=self._runtime_path)
+    def validate(self, *, session: FramexSession | None = None) -> ValidateResult:
+        return invoke_runtime(  # type: ignore[return-value]
+            {"op": "validate", "scene": self._doc},
+            runtime_path=self._runtime_path,
+            session=session or self._session,
+        )
 
     def still(
         self,
@@ -531,9 +597,10 @@ class Composition:
         *,
         frame: int = 0,
         scale: float = 1.0,
-        backend: str = "auto",
-    ) -> dict[str, Any]:
-        return invoke_runtime(
+        backend: BackendPreference = "auto",
+        session: FramexSession | None = None,
+    ) -> StillResult:
+        return invoke_runtime(  # type: ignore[return-value]
             {
                 "op": "still",
                 "scene": self._doc,
@@ -543,6 +610,7 @@ class Composition:
                 "output_path": str(Path(output_path).resolve()),
             },
             runtime_path=self._runtime_path,
+            session=session or self._session,
         )
 
     def grid(
@@ -555,9 +623,10 @@ class Composition:
         tile_height: int | None = None,
         padding: int = 16,
         background: ColorInput = "#1A1A1A",
-        backend: str = "auto",
-    ) -> dict[str, Any]:
-        return invoke_runtime(
+        backend: BackendPreference = "auto",
+        session: FramexSession | None = None,
+    ) -> GridResult:
+        return invoke_runtime(  # type: ignore[return-value]
             {
                 "op": "grid",
                 "scene": self._doc,
@@ -571,22 +640,24 @@ class Composition:
                 "output_path": str(Path(output_path).resolve()),
             },
             runtime_path=self._runtime_path,
+            session=session or self._session,
         )
 
     def render(
         self,
-        outputs: Sequence[dict[str, Any]],
+        outputs: Sequence[OutputInput | dict[str, Any]],
         *,
         scale: float = 1.0,
         start_frame: int | None = None,
         end_frame: int | None = None,
-        backend: str = "auto",
+        backend: BackendPreference = "auto",
         workers: int | None = None,
         chunks: int | None = None,
         muted: bool = False,
         cache_budget_mb: int | None = None,
-        on_progress: Callable[[dict[str, Any]], None] | None = None,
-    ) -> dict[str, Any]:
+        on_progress: Callable[[ProgressEvent], None] | None = None,
+        session: FramexSession | None = None,
+    ) -> RenderResult:
         norm_outputs = []
         for o in outputs:
             enc = o.get("encoder", {"mode": "auto"})
@@ -620,12 +691,21 @@ class Composition:
             "cache_budget_mb": cache_budget_mb,
             "outputs": norm_outputs,
         }
-        return invoke_runtime(
+        return invoke_runtime(  # type: ignore[return-value]
             {"op": "render", "scene": self._doc, "options": options},
             runtime_path=self._runtime_path,
-            on_progress=on_progress,
+            session=session or self._session,
+            on_progress=on_progress,  # type: ignore[arg-type]
         )
 
 
-def probe(runtime_path: str | Path | None = None) -> dict[str, Any]:
-    return invoke_runtime({"op": "probe"}, runtime_path=runtime_path)
+def probe(
+    runtime_path: str | Path | None = None,
+    *,
+    session: FramexSession | None = None,
+) -> HostProbeReport:
+    return invoke_runtime(  # type: ignore[return-value]
+        {"op": "probe"},
+        runtime_path=runtime_path,
+        session=session,
+    )

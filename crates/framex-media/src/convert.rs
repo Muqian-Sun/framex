@@ -131,6 +131,176 @@ impl DirectYuvFrame {
             DirectYuvFormat::Yuv420p => convert_simd_yuv420p(&rgba[..rgba_needed], src_w, src_h, &mut self.inner),
         }
     }
+
+    /// Populates this `AVFrame` directly from GPU-converted planar Y, U, V planes (e.g. Skia
+    /// `async_rescale_and_read_pixels_yuv420`), skipping CPU RGBA->YUV conversion completely.
+    pub fn fill_from_yuv420_planes(
+        &mut self,
+        y_data: &[u8],
+        y_stride: usize,
+        u_data: &[u8],
+        u_stride: usize,
+        v_data: &[u8],
+        v_stride: usize,
+    ) -> Result<(), MediaError> {
+        if !self.inner.is_writable().unwrap_or(false) {
+            unsafe {
+                ffi::av_frame_unref(self.inner.as_mut_ptr());
+            }
+            configure_bt709_frame(&mut self.inner, self.width, self.height, self.fmt.to_pix_fmt());
+            self.inner.alloc_buffer().map_err(|e| MediaError::Ffmpeg {
+                context: "DirectYuvFrame::realloc_buffer (yuv420)",
+                detail: e.to_string(),
+            })?;
+        }
+        let wu = self.width as usize;
+        let hu = self.height as usize;
+        let cw = wu / 2;
+        let ch = hu / 2;
+        if y_stride < wu
+            || u_stride < cw
+            || v_stride < cw
+            || y_data.len() < y_stride * (hu - 1) + wu
+            || u_data.len() < u_stride * (ch - 1) + cw
+            || v_data.len() < v_stride * (ch - 1) + cw
+        {
+            return Err(MediaError::Convert("GPU YUV420 plane slice too small".into()));
+        }
+        unsafe {
+            let f = self.inner.as_mut_ptr();
+            copy_strided_plane(y_data, y_stride, (*f).data[0], (*f).linesize[0] as usize, wu, hu);
+            match self.fmt {
+                DirectYuvFormat::Yuv420p => {
+                    copy_strided_plane(u_data, u_stride, (*f).data[1], (*f).linesize[1] as usize, cw, ch);
+                    copy_strided_plane(v_data, v_stride, (*f).data[2], (*f).linesize[2] as usize, cw, ch);
+                }
+                DirectYuvFormat::Nv12 => {
+                    interleave_uv_to_nv12(
+                        u_data,
+                        u_stride,
+                        v_data,
+                        v_stride,
+                        (*f).data[1],
+                        (*f).linesize[1] as usize,
+                        cw,
+                        ch,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe fn copy_strided_plane(
+    src: &[u8],
+    src_stride: usize,
+    dst_ptr: *mut u8,
+    dst_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+) {
+    if src_stride == row_bytes && dst_stride == row_bytes {
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, row_bytes * rows) };
+        dst.copy_from_slice(&src[..row_bytes * rows]);
+    } else {
+        for r in 0..rows {
+            let dst_row = unsafe { std::slice::from_raw_parts_mut(dst_ptr.add(r * dst_stride), row_bytes) };
+            let s_off = r * src_stride;
+            dst_row.copy_from_slice(&src[s_off..s_off + row_bytes]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn interleave_uv_to_nv12(
+    u_data: &[u8],
+    u_stride: usize,
+    v_data: &[u8],
+    v_stride: usize,
+    dst_uv_ptr: *mut u8,
+    dst_uv_stride: usize,
+    cw: usize,
+    ch: usize,
+) {
+    for r in 0..ch {
+        let u_row = &u_data[r * u_stride..r * u_stride + cw];
+        let v_row = &v_data[r * v_stride..r * v_stride + cw];
+        let dst_row = unsafe { std::slice::from_raw_parts_mut(dst_uv_ptr.add(r * dst_uv_stride), cw * 2) };
+        let mut uc = u_row.chunks_exact(16);
+        let mut vc = v_row.chunks_exact(16);
+        let mut dc = dst_row.chunks_exact_mut(32);
+        for ((u16, v16), d32) in (&mut uc).zip(&mut vc).zip(&mut dc) {
+            for i in 0..16 {
+                d32[i * 2] = u16[i];
+                d32[i * 2 + 1] = v16[i];
+            }
+        }
+        for ((&u, &v), d2) in uc
+            .remainder()
+            .iter()
+            .zip(vc.remainder().iter())
+            .zip(dc.into_remainder().chunks_exact_mut(2))
+        {
+            d2[0] = u;
+            d2[1] = v;
+        }
+    }
+}
+
+/// Packs GPU-converted planar Y, U, V slices directly into a tightly packed NV12 or YUV420P buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_yuv420_planes(
+    y_data: &[u8],
+    y_stride: usize,
+    u_data: &[u8],
+    u_stride: usize,
+    v_data: &[u8],
+    v_stride: usize,
+    w: u32,
+    h: u32,
+    fmt: DirectYuvFormat,
+    dst_buf: &mut [u8],
+) -> Result<(), MediaError> {
+    let wu = w as usize;
+    let hu = h as usize;
+    let cw = wu / 2;
+    let ch = hu / 2;
+    let y_len = wu * hu;
+    let needed = packed_yuv_buffer_size(w, h);
+    if dst_buf.len() < needed {
+        return Err(MediaError::Convert("packed YUV output too small".into()));
+    }
+    unsafe {
+        copy_strided_plane(y_data, y_stride, dst_buf.as_mut_ptr(), wu, wu, hu);
+        match fmt {
+            DirectYuvFormat::Yuv420p => {
+                let c_len = cw * ch;
+                copy_strided_plane(u_data, u_stride, dst_buf[y_len..].as_mut_ptr(), cw, cw, ch);
+                copy_strided_plane(
+                    v_data,
+                    v_stride,
+                    dst_buf[y_len + c_len..].as_mut_ptr(),
+                    cw,
+                    cw,
+                    ch,
+                );
+            }
+            DirectYuvFormat::Nv12 => {
+                interleave_uv_to_nv12(
+                    u_data,
+                    u_stride,
+                    v_data,
+                    v_stride,
+                    dst_buf[y_len..].as_mut_ptr(),
+                    wu,
+                    cw,
+                    ch,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Exact packed byte length for a 4:2:0 frame (`w * h * 3 / 2`).
@@ -599,8 +769,19 @@ fn copy_alpha_plane(rgba: &[u8], w: u32, h: u32, dst: &mut AVFrame) {
         for row in 0..hu {
             let dst_row = std::slice::from_raw_parts_mut(a_ptr.add(row * a_stride), wu);
             let src_row = &rgba[row * wu * 4..(row + 1) * wu * 4];
-            for col in 0..wu {
-                dst_row[col] = src_row[col * 4 + 3];
+            let mut dst_chunks = dst_row.chunks_exact_mut(16);
+            let mut src_chunks = src_row.chunks_exact(64);
+            for (d, s) in (&mut dst_chunks).zip(&mut src_chunks) {
+                for i in 0..16 {
+                    d[i] = s[i * 4 + 3];
+                }
+            }
+            for (d, s) in dst_chunks
+                .into_remainder()
+                .iter_mut()
+                .zip(src_chunks.remainder().chunks_exact(4))
+            {
+                *d = s[3];
             }
         }
     }

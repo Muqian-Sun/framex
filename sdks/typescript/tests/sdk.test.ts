@@ -9,6 +9,7 @@ import {
   Composition,
   Easing,
   FramexError,
+  FramexSession,
   probe,
   resolveRuntimeBinary,
   type ProgressEvent,
@@ -209,6 +210,66 @@ test('TypeScript SDK full closed loop: probe -> validate -> still/grid -> render
     );
     assert.ok(probeSq.includes('width=240|height=240'));
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('TypeScript FramexSession reuses warm runtime across validate error, still, grid, and CRF render', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-session-'));
+  const session = new FramexSession();
+  try {
+    const host = await probe({ session });
+    assert.equal(host.protocol_version, 1);
+
+    // Validation error must not kill the persistent session
+    const bad = new Composition({ id: 'bad-s', width: 320, height: 180, fps: 30, totalFrames: 10, session }).sequence(
+      0,
+      10,
+      (s) => {
+        s.polygon({ points: [{ x: 0, y: 0 }], closed: true, fill: '#FFFFFF' });
+      },
+    );
+    await assert.rejects(
+      () => bad.validate(),
+      (err: unknown) => err instanceof FramexError && err.code === 'VALIDATION_FAILED',
+    );
+
+    const comp = new Composition({
+      id: 'TsSessionDemo',
+      width: 640,
+      height: 360,
+      fps: 30,
+      totalFrames: 20,
+      background: '#0B1120',
+      session,
+    }).sequence(0, 20, (s) => {
+      s.group({ x: anim.interpolate([0, 19], [20, 180], { easing: Easing.expoOut }), y: 40 }, (g) => {
+        g.rect({ cacheKey: 'ts-grp-card', width: 220, height: 120, radius: 16, fill: '#1E293B' });
+        g.polygon({
+          points: [
+            { x: 20, y: 90 },
+            { x: 60, y: 25 },
+            { x: 100, y: 90 },
+          ],
+          closed: true,
+          fill: '#38BDF8',
+        });
+      });
+    });
+
+    await comp.validate();
+    const st = await comp.still(path.join(tmp, 'still.png'), { frame: 10 });
+    assert.equal(st.width, 640);
+    const gr = await comp.grid(path.join(tmp, 'grid.png'), [0, 6, 12, 19], { cols: 2 });
+    assert.equal(gr.frames, 4);
+    const outCrf = path.join(tmp, 'crf.mp4');
+    const res = await comp.render({
+      outputs: [{ path: outCrf, codec: 'h264', encoder: { mode: 'auto' }, crf: 23 }],
+    });
+    assert.equal(res.frames_rendered, 20);
+    assert.ok(fs.existsSync(outCrf) && fs.statSync(outCrf).size > 1500);
+  } finally {
+    await session.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

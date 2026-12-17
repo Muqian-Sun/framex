@@ -1,14 +1,17 @@
-//! Full Skia 2D vector, text layout, image/SVG, video-frame, filter, clip, and cacheLayer renderer.
+//! Full Skia 2D vector, text layout, image/SVG, video-frame, filter, clip, and tight-bounds cacheLayer renderer.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use framex_ir::*;
+use lru::LruCache;
 use skia_safe::canvas::SaveLayerRec;
 use skia_safe::font_style::{Slant, Weight, Width};
+use skia_safe::gpu::{Budgeted, DirectContext, Mipmapped};
 use skia_safe::textlayout::{
-    FontCollection, ParagraphBuilder, ParagraphStyle, TextAlign as SkTextAlign, TextShadow,
-    TextStyle,
+    FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextAlign as SkTextAlign,
+    TextShadow, TextStyle,
 };
 use skia_safe::{
     dash_path_effect, gradient, image_filters, paint, surfaces, svg, utils, AlphaType,
@@ -17,7 +20,90 @@ use skia_safe::{
     Size, TileMode,
 };
 
-use crate::assets::{ArcBytes, AssetPool, DecodedVideoFrame, SharedRgbaImage, StoredImageAsset};
+use crate::assets::{
+    ArcBytes, AssetPool, CachedLayerEntry, DecodedVideoFrame, SharedRgbaImage, StoredImageAsset,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StrokeCacheKey {
+    color: ColorRgba,
+    width_bits: u32,
+    cap: u8,
+    join: u8,
+    dash_bits: Vec<u32>,
+}
+
+impl StrokeCacheKey {
+    fn from_eval(s: &EvaluatedStroke) -> Self {
+        Self {
+            color: s.color,
+            width_bits: s.width.to_bits(),
+            cap: match s.cap {
+                StrokeCap::Butt => 0,
+                StrokeCap::Round => 1,
+                StrokeCap::Square => 2,
+            },
+            join: match s.join {
+                StrokeJoin::Miter => 0,
+                StrokeJoin::Round => 1,
+                StrokeJoin::Bevel => 2,
+            },
+            dash_bits: s.dash.iter().map(|d| d.to_bits()).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShadowCacheKey {
+    offset_x_bits: u32,
+    offset_y_bits: u32,
+    blur_bits: u32,
+    color: ColorRgba,
+}
+
+impl ShadowCacheKey {
+    fn from_spec(sh: &DropShadowSpec) -> Self {
+        Self {
+            offset_x_bits: sh.offset_x.to_bits(),
+            offset_y_bits: sh.offset_y.to_bits(),
+            blur_bits: sh.blur.to_bits(),
+            color: sh.color,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextRunCacheKey {
+    text: String,
+    font_family: String,
+    font_size_bits: u32,
+    font_weight: i32,
+    color: ColorRgba,
+    letter_spacing_bits: u32,
+    stroke: Option<StrokeCacheKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ParagraphCacheKey {
+    text: String,
+    runs: Vec<TextRunCacheKey>,
+    max_width_bits: Option<u32>,
+    line_height_bits: Option<u32>,
+    font_family: String,
+    font_size_bits: u32,
+    font_weight: i32,
+    color: ColorRgba,
+    align: u8,
+    letter_spacing_bits: u32,
+    stroke: Option<StrokeCacheKey>,
+    shadow: Option<ShadowCacheKey>,
+    max_lines: Option<usize>,
+}
+
+struct CachedParagraph {
+    stroke: Option<Paragraph>,
+    fill: Paragraph,
+}
 
 /// Per-thread Skia resource cache (non-Send Skia handles derived from the Arc-shared AssetPool).
 pub struct ThreadDrawState {
@@ -25,7 +111,9 @@ pub struct ThreadDrawState {
     pub font_mgr: FontMgr,
     raster_images: HashMap<String, Image>,
     svg_doms: HashMap<String, svg::Dom>,
-    cached_layers: HashMap<String, Image>,
+    cached_layers: HashMap<String, (Arc<CachedLayerEntry>, Image)>,
+    parsed_paths: LruCache<String, Path>,
+    paragraphs: LruCache<ParagraphCacheKey, CachedParagraph>,
 }
 
 impl ThreadDrawState {
@@ -44,6 +132,22 @@ impl ThreadDrawState {
             raster_images,
             svg_doms: HashMap::new(),
             cached_layers: HashMap::new(),
+            parsed_paths: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
+            paragraphs: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
+        }
+    }
+
+    /// Uploads static raster image assets once into resident GPU textures for Ganesh rendering.
+    pub fn promote_assets_to_gpu(&mut self, gpu_ctx: &mut DirectContext) {
+        for img in self.raster_images.values_mut() {
+            if let Some(tex) = skia_safe::gpu::ganesh::images::texture_from_image(
+                gpu_ctx,
+                img,
+                Mipmapped::No,
+                Budgeted::Yes,
+            ) {
+                *img = tex;
+            }
         }
     }
 
@@ -56,6 +160,29 @@ impl ThreadDrawState {
             }
         }
         self.svg_doms.get_mut(id)
+    }
+
+    fn get_or_parse_svg_path(&mut self, d: &str) -> Option<Path> {
+        if let Some(p) = self.parsed_paths.get(d) {
+            return Some(p.clone());
+        }
+        let parsed = utils::parse_path::from_svg(d)?;
+        self.parsed_paths.put(d.to_string(), parsed.clone());
+        Some(parsed)
+    }
+}
+
+fn maybe_promote_to_gpu(img: Image, gpu_ctx: Option<&mut DirectContext>) -> Image {
+    if let Some(ctx) = gpu_ctx {
+        skia_safe::gpu::ganesh::images::texture_from_image(
+            ctx,
+            &img,
+            Mipmapped::No,
+            Budgeted::Yes,
+        )
+        .unwrap_or(img)
+    } else {
+        img
     }
 }
 
@@ -173,13 +300,29 @@ fn make_stroke_paint(stroke: &EvaluatedStroke) -> Option<Paint> {
     Some(paint)
 }
 
+#[inline]
+fn apply_transform(canvas: &Canvas, t: &EvaluatedTransform) {
+    canvas.translate((t.x, t.y));
+    if t.rotation_deg.abs() > 1e-4 || (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4 {
+        canvas.translate((t.anchor_x, t.anchor_y));
+        if t.rotation_deg.abs() > 1e-4 {
+            canvas.rotate(t.rotation_deg, None);
+        }
+        if (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4 {
+            canvas.scale((t.scale_x, t.scale_y));
+        }
+        canvas.translate((-t.anchor_x, -t.anchor_y));
+    }
+}
+
 pub fn draw_evaluated_frame(
     canvas: &Canvas,
     eval: &EvaluatedFrame,
     scale: f32,
     assets: &AssetPool,
     state: &mut ThreadDrawState,
-    video_frames: &HashMap<String, DecodedVideoFrame>,
+    video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
+    mut gpu_ctx: Option<&mut DirectContext>,
 ) {
     canvas.save();
     canvas.reset_matrix();
@@ -199,6 +342,7 @@ pub fn draw_evaluated_frame(
             assets,
             state,
             video_frames,
+            gpu_ctx.as_deref_mut(),
         );
     }
 
@@ -214,20 +358,45 @@ fn draw_layer(
     scale: f32,
     assets: &AssetPool,
     state: &mut ThreadDrawState,
-    video_frames: &HashMap<String, DecodedVideoFrame>,
+    video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
+    mut gpu_ctx: Option<&mut DirectContext>,
 ) {
-    // Check cross-thread shared LRU cacheLayer first
+    canvas.save();
+    apply_transform(canvas, &layer.transform);
+
+    // Check cross-thread shared LRU cacheLayer first (baked in local space at tight bounds,
+    // preserving both this layer's animated transform and any parent Group transform!)
     if let Some(cache_key) = &layer.cache_key {
         let scaled_key = format!("{cache_key}@{scale:.3}");
         if !state.cached_layers.contains_key(&scaled_key) {
-            if let Some(shared_img) = assets.layer_cache.get(&scaled_key) {
-                if let Some(sk_img) = shared_img.to_skia_image() {
-                    state.cached_layers.insert(scaled_key.clone(), sk_img);
+            if let Some(entry) = assets.layer_cache.get(&scaled_key) {
+                if let Some(sk_img) = entry.image.to_skia_image() {
+                    let img = maybe_promote_to_gpu(sk_img, gpu_ctx.as_deref_mut());
+                    state.cached_layers.insert(scaled_key.clone(), (entry, img));
                 }
             } else {
-                // Bake layer once at output pixel resolution into shared LRU cache
-                let pw = ((scene_w as f32) * scale).round().max(1.0) as u32;
-                let ph = ((scene_h as f32) * scale).round().max(1.0) as u32;
+                // Compute tight local bounds so small cached cards/badges allocate tiny bitmaps
+                // instead of full 31.6 MB 4K canvases.
+                let bounds = compute_layer_local_bounds(layer, state).filter(|b| {
+                    let bw = b.width();
+                    let bh = b.height();
+                    bw > 0.0
+                        && bh > 0.0
+                        && bw <= (scene_w as f32) * 2.0
+                        && bh <= (scene_h as f32) * 2.0
+                });
+                let (origin_x, origin_y, pw, ph) = if let Some(b) = bounds {
+                    let ox = b.left.floor();
+                    let oy = b.top.floor();
+                    let w = ((b.right.ceil() - ox) * scale).ceil().max(1.0) as u32;
+                    let h = ((b.bottom.ceil() - oy) * scale).ceil().max(1.0) as u32;
+                    (ox, oy, w, h)
+                } else {
+                    let w = ((scene_w as f32) * scale).round().max(1.0) as u32;
+                    let h = ((scene_h as f32) * scale).round().max(1.0) as u32;
+                    (0.0, 0.0, w, h)
+                };
+
                 let info = ImageInfo::new(
                     (pw as i32, ph as i32),
                     ColorType::RGBA8888,
@@ -238,15 +407,19 @@ fn draw_layer(
                     let off_canvas = off.canvas();
                     off_canvas.clear(Color::TRANSPARENT);
                     off_canvas.scale((scale, scale));
-                    draw_layer_uncached(
+                    off_canvas.translate((-origin_x, -origin_y));
+                    draw_layer_local_content(
                         off_canvas,
                         layer,
                         scene_w,
                         scene_h,
                         scale,
+                        1.0,
+                        BlendMode::SrcOver,
                         assets,
                         state,
                         video_frames,
+                        None,
                     );
                     if let Some(pixmap) = off.peek_pixels() {
                         if let Some(bytes) = pixmap.bytes() {
@@ -255,31 +428,55 @@ fn draw_layer(
                                 height: ph,
                                 pixels: bytes.to_vec(),
                             });
-                            if let Some(sk_img) = shared.to_skia_image() {
-                                state.cached_layers.insert(scaled_key.clone(), sk_img);
+                            let entry = Arc::new(CachedLayerEntry {
+                                origin_x,
+                                origin_y,
+                                scale,
+                                image: shared,
+                            });
+                            if let Some(sk_img) = entry.image.to_skia_image() {
+                                let img = maybe_promote_to_gpu(sk_img, gpu_ctx.as_deref_mut());
+                                state
+                                    .cached_layers
+                                    .insert(scaled_key.clone(), (Arc::clone(&entry), img));
                             }
-                            assets.layer_cache.insert(scaled_key.clone(), shared);
+                            assets.layer_cache.insert(scaled_key.clone(), entry);
                         }
                     }
                 }
             }
         }
-        if let Some(sk_img) = state.cached_layers.get(&scaled_key) {
+        if let Some((entry, sk_img)) = state.cached_layers.get(&scaled_key) {
             let mut p = Paint::default();
             p.set_blend_mode(to_sk_blend(layer.blend_mode));
-            // Pixel-aligned 1:1 blit at native output resolution (avoids resampling overhead)
+            p.set_alpha_f(layer.transform.opacity.clamp(0.0, 1.0));
             canvas.save();
-            canvas.reset_matrix();
+            canvas.translate((entry.origin_x, entry.origin_y));
+            canvas.scale((1.0 / entry.scale, 1.0 / entry.scale));
             canvas.draw_image(sk_img, (0.0, 0.0), Some(&p));
+            canvas.restore();
             canvas.restore();
             return;
         }
     }
 
-    draw_layer_uncached(canvas, layer, scene_w, scene_h, scale, assets, state, video_frames);
+    draw_layer_local_content(
+        canvas,
+        layer,
+        scene_w,
+        scene_h,
+        scale,
+        layer.transform.opacity,
+        layer.blend_mode,
+        assets,
+        state,
+        video_frames,
+        gpu_ctx,
+    );
+    canvas.restore();
 }
 
-fn compute_layer_local_bounds(layer: &EvaluatedLayer) -> Option<Rect> {
+fn compute_layer_local_bounds(layer: &EvaluatedLayer, state: &mut ThreadDrawState) -> Option<Rect> {
     let stroke_pad = |s: &Option<EvaluatedStroke>| s.as_ref().map_or(0.0, |st| st.width * 0.5 + 2.0);
     let mut base = match &layer.kind {
         EvaluatedLayerKind::Rect { width, height, stroke, .. } => {
@@ -310,13 +507,55 @@ fn compute_layer_local_bounds(layer: &EvaluatedLayer) -> Option<Rect> {
             Rect::from_ltrb(min_x - p, min_y - p, max_x + p, max_y + p)
         }
         EvaluatedLayerKind::Path { d, stroke, .. } => {
-            let path = utils::parse_path::from_svg(d)?;
+            let path = state.get_or_parse_svg_path(d)?;
             let b = path.compute_tight_bounds();
             let p = stroke_pad(stroke);
             Rect::from_ltrb(b.left - p, b.top - p, b.right + p, b.bottom + p)
         }
-        // Text & Group can have arbitrary layout extents; fall back to clip or full bounds
-        EvaluatedLayerKind::Text { .. } | EvaluatedLayerKind::Group { .. } => return None,
+        EvaluatedLayerKind::Text {
+            text,
+            runs,
+            max_width,
+            line_height,
+            font_family,
+            font_size,
+            font_weight,
+            color,
+            align,
+            letter_spacing,
+            stroke,
+            shadow,
+            max_lines,
+        } => {
+            let cached = get_or_build_paragraph(
+                state,
+                text,
+                runs,
+                *max_width,
+                *line_height,
+                font_family,
+                *font_size,
+                *font_weight,
+                *color,
+                *align,
+                *letter_spacing,
+                stroke.as_ref(),
+                shadow.as_ref(),
+                *max_lines,
+            );
+            let w = max_width
+                .unwrap_or_else(|| cached.fill.max_intrinsic_width())
+                .max(cached.fill.longest_line())
+                .ceil()
+                + 4.0;
+            let h = cached.fill.height().ceil() + 4.0;
+            let mut p = stroke_pad(stroke);
+            if let Some(sh) = shadow {
+                p = p.max(sh.blur * 3.5 + sh.offset_x.abs().max(sh.offset_y.abs()) + 4.0);
+            }
+            Rect::from_ltrb(-p, -p, w + p, h + p)
+        }
+        EvaluatedLayerKind::Group { .. } => return None,
     };
 
     // Expand generously for blur sigma and drop shadow so filter halos are never clipped
@@ -341,32 +580,19 @@ fn compute_layer_local_bounds(layer: &EvaluatedLayer) -> Option<Rect> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_layer_uncached(
+fn draw_layer_local_content(
     canvas: &Canvas,
     layer: &EvaluatedLayer,
     scene_w: u32,
     scene_h: u32,
     scale: f32,
+    effective_opacity: f32,
+    effective_blend: BlendMode,
     assets: &AssetPool,
     state: &mut ThreadDrawState,
-    video_frames: &HashMap<String, DecodedVideoFrame>,
+    video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
+    mut gpu_ctx: Option<&mut DirectContext>,
 ) {
-    canvas.save();
-
-    // Transform: translate(x, y) -> anchor -> rotate -> scale -> -anchor
-    let t = &layer.transform;
-    canvas.translate((t.x, t.y));
-    if t.rotation_deg.abs() > 1e-4 || (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4 {
-        canvas.translate((t.anchor_x, t.anchor_y));
-        if t.rotation_deg.abs() > 1e-4 {
-            canvas.rotate(t.rotation_deg, None);
-        }
-        if (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4 {
-            canvas.scale((t.scale_x, t.scale_y));
-        }
-        canvas.translate((-t.anchor_x, -t.anchor_y));
-    }
-
     // Clip mask
     if let Some(clip) = &layer.clip {
         match clip {
@@ -390,7 +616,7 @@ fn draw_layer_uncached(
                 canvas.clip_path(&path, ClipOp::Intersect, true);
             }
             ClipSpec::SvgPath { d } => {
-                if let Some(path) = utils::parse_path::from_svg(d) {
+                if let Some(path) = state.get_or_parse_svg_path(d) {
                     canvas.clip_path(&path, ClipOp::Intersect, true);
                 }
             }
@@ -401,8 +627,8 @@ fn draw_layer_uncached(
     // avoiding full offscreen save_layer allocation + 2D convolution on CPU!).
     let fast_shape_shadow = layer.shadow.is_some()
         && layer.blur_sigma <= 0.01
-        && t.opacity >= 0.999
-        && layer.blend_mode == BlendMode::SrcOver
+        && effective_opacity >= 0.999
+        && effective_blend == BlendMode::SrcOver
         && matches!(
             layer.kind,
             EvaluatedLayerKind::Rect { fill: Some(_), .. }
@@ -410,8 +636,8 @@ fn draw_layer_uncached(
         );
 
     // Composite layer when opacity < 1, non-default blend mode, blur, or general drop shadow is active
-    let needs_save_layer = t.opacity < 0.999
-        || layer.blend_mode != BlendMode::SrcOver
+    let needs_save_layer = effective_opacity < 0.999
+        || effective_blend != BlendMode::SrcOver
         || layer.blur_sigma > 0.01
         || (layer.shadow.is_some() && !fast_shape_shadow);
 
@@ -444,8 +670,8 @@ fn draw_layer_uncached(
 
     if needs_save_layer {
         let mut layer_paint = Paint::default();
-        layer_paint.set_alpha_f(t.opacity.clamp(0.0, 1.0));
-        layer_paint.set_blend_mode(to_sk_blend(layer.blend_mode));
+        layer_paint.set_alpha_f(effective_opacity.clamp(0.0, 1.0));
+        layer_paint.set_blend_mode(to_sk_blend(effective_blend));
 
         let mut img_filter = None;
         if layer.blur_sigma > 0.01 {
@@ -464,7 +690,7 @@ fn draw_layer_uncached(
         if let Some(f) = img_filter {
             layer_paint.set_image_filter(f);
         }
-        let tight_bounds = compute_layer_local_bounds(layer);
+        let tight_bounds = compute_layer_local_bounds(layer, state);
         let rec = match &tight_bounds {
             Some(b) => SaveLayerRec::default().bounds(b).paint(&layer_paint),
             None => SaveLayerRec::default().paint(&layer_paint),
@@ -475,7 +701,17 @@ fn draw_layer_uncached(
     match &layer.kind {
         EvaluatedLayerKind::Group { children } => {
             for ch in children {
-                draw_layer(canvas, ch, scene_w, scene_h, scale, assets, state, video_frames);
+                draw_layer(
+                    canvas,
+                    ch,
+                    scene_w,
+                    scene_h,
+                    scale,
+                    assets,
+                    state,
+                    video_frames,
+                    gpu_ctx.as_deref_mut(),
+                );
             }
         }
         EvaluatedLayerKind::Rect {
@@ -533,7 +769,7 @@ fn draw_layer_uncached(
             }
         }
         EvaluatedLayerKind::Path { d, fill, stroke } => {
-            if let Some(path) = utils::parse_path::from_svg(d) {
+            if let Some(path) = state.get_or_parse_svg_path(d) {
                 if let Some(f) = fill {
                     canvas.draw_path(&path, &make_fill_paint(f));
                 }
@@ -557,9 +793,8 @@ fn draw_layer_uncached(
             shadow,
             max_lines,
         } => {
-            draw_text(
-                canvas,
-                &state.font_collection,
+            let cached = get_or_build_paragraph(
+                state,
                 text,
                 runs,
                 *max_width,
@@ -574,6 +809,10 @@ fn draw_layer_uncached(
                 shadow.as_ref(),
                 *max_lines,
             );
+            if let Some(stroke_para) = &cached.stroke {
+                stroke_para.paint(canvas, (0.0, 0.0));
+            }
+            cached.fill.paint(canvas, (0.0, 0.0));
         }
         EvaluatedLayerKind::Image {
             asset_id,
@@ -603,9 +842,11 @@ fn draw_layer_uncached(
             height,
             fit,
             radius,
-            ..
+            source_time_sec,
+            overflow,
         } => {
-            if let Some(vf) = video_frames.get(asset_id) {
+            let key = VideoFrameKey::new(asset_id.clone(), *source_time_sec, *overflow);
+            if let Some(vf) = video_frames.get(&key) {
                 let info = ImageInfo::new(
                     (vf.width as i32, vf.height as i32),
                     ColorType::RGBA8888,
@@ -635,7 +876,6 @@ fn draw_layer_uncached(
     if needs_save_layer {
         canvas.restore();
     }
-    canvas.restore();
 }
 
 fn draw_fitted_image(canvas: &Canvas, img: &Image, dst_w: f32, dst_h: f32, fit: FitMode) {
@@ -664,8 +904,77 @@ fn draw_fitted_image(canvas: &Canvas, img: &Image, dst_w: f32, dst_h: f32, fit: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text(
-    canvas: &Canvas,
+fn get_or_build_paragraph<'a>(
+    state: &'a mut ThreadDrawState,
+    text: &str,
+    runs: &[EvaluatedTextRun],
+    max_width: Option<f32>,
+    line_height: Option<f32>,
+    font_family: &str,
+    font_size: f32,
+    font_weight: i32,
+    color: ColorRgba,
+    align: TextAlign,
+    letter_spacing: f32,
+    stroke: Option<&EvaluatedStroke>,
+    shadow: Option<&DropShadowSpec>,
+    max_lines: Option<usize>,
+) -> &'a CachedParagraph {
+    let key = ParagraphCacheKey {
+        text: text.to_string(),
+        runs: runs
+            .iter()
+            .map(|r| TextRunCacheKey {
+                text: r.text.clone(),
+                font_family: r.font_family.clone(),
+                font_size_bits: r.font_size.to_bits(),
+                font_weight: r.font_weight,
+                color: r.color,
+                letter_spacing_bits: r.letter_spacing.to_bits(),
+                stroke: r.stroke.as_ref().map(StrokeCacheKey::from_eval),
+            })
+            .collect(),
+        max_width_bits: max_width.map(f32::to_bits),
+        line_height_bits: line_height.map(f32::to_bits),
+        font_family: font_family.to_string(),
+        font_size_bits: font_size.to_bits(),
+        font_weight,
+        color,
+        align: match align {
+            TextAlign::Left => 0,
+            TextAlign::Center => 1,
+            TextAlign::Right => 2,
+        },
+        letter_spacing_bits: letter_spacing.to_bits(),
+        stroke: stroke.map(StrokeCacheKey::from_eval),
+        shadow: shadow.map(ShadowCacheKey::from_spec),
+        max_lines,
+    };
+
+    if !state.paragraphs.contains(&key) {
+        let built = build_cached_paragraph(
+            &state.font_collection,
+            text,
+            runs,
+            max_width,
+            line_height,
+            font_family,
+            font_size,
+            font_weight,
+            color,
+            align,
+            letter_spacing,
+            stroke,
+            shadow,
+            max_lines,
+        );
+        state.paragraphs.put(key.clone(), built);
+    }
+    state.paragraphs.get(&key).expect("paragraph inserted")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cached_paragraph(
     fc: &FontCollection,
     text: &str,
     runs: &[EvaluatedTextRun],
@@ -680,7 +989,7 @@ fn draw_text(
     stroke: Option<&EvaluatedStroke>,
     shadow: Option<&DropShadowSpec>,
     max_lines: Option<usize>,
-) {
+) -> CachedParagraph {
     let layout_width = max_width.unwrap_or(10_000.0);
 
     let build_paragraph = |stroke_pass: bool| {
@@ -773,10 +1082,8 @@ fn draw_text(
     };
 
     let has_stroke = stroke.is_some() || runs.iter().any(|r| r.stroke.is_some());
-    if has_stroke {
-        let stroke_para = build_paragraph(true);
-        stroke_para.paint(canvas, (0.0, 0.0));
+    CachedParagraph {
+        stroke: if has_stroke { Some(build_paragraph(true)) } else { None },
+        fill: build_paragraph(false),
     }
-    let fill_para = build_paragraph(false);
-    fill_para.paint(canvas, (0.0, 0.0));
 }

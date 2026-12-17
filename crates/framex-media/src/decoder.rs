@@ -253,7 +253,7 @@ impl VideoStreamDecoder {
             if Arc::strong_count(&self.in_flight_rgba[i]) == 1 {
                 let arc = self.in_flight_rgba.swap_remove(i);
                 if let Ok(buf) = Arc::try_unwrap(arc) {
-                    if buf.len() == needed && self.idle_rgba_bufs.len() < 4 {
+                    if buf.len() == needed && self.idle_rgba_bufs.len() < 10 {
                         self.idle_rgba_bufs.push(buf);
                     }
                 }
@@ -438,7 +438,7 @@ impl VideoStreamDecoder {
 
                     let rgba = self.frame_to_rgba(cpu_frame, eff_cs, eff_range)?;
                     let rgba_arc = Arc::new(rgba);
-                    if self.in_flight_rgba.len() < 8 {
+                    if self.in_flight_rgba.len() < 16 {
                         self.in_flight_rgba.push(Arc::clone(&rgba_arc));
                     }
                     let decoded = DecodedRgbaFrame {
@@ -513,11 +513,11 @@ impl VideoStreamDecoder {
             }
         }
 
-        // Fast path: already at or just past target (within half a frame tolerance)
+        // Fast path: already at or just past target (within 4 ms tolerance — accurate up to 120fps)
         if let Some(last) = &self.last_frame {
             if target < last.pts_sec - 0.005 || target > last.pts_sec + 1.5 {
                 self.seek_to(target)?;
-            } else if (target - last.pts_sec).abs() <= 0.012 {
+            } else if (target - last.pts_sec).abs() <= 0.004 {
                 return Ok(Some(last.clone()));
             }
         } else if target > 0.5 {
@@ -588,16 +588,28 @@ impl VideoDecoderPool {
         source_time_sec: f64,
         overflow: VideoOverflow,
     ) -> Result<Option<DecodedRgbaFrame>, MediaError> {
-        if !self.decoders.contains_key(asset_id) {
+        self.fetch_frame_for_stream(asset_id, asset_id, source_time_sec, overflow)
+    }
+
+    /// Fetches a frame using a dedicated per-stream decoder cursor (`stream_key`), so multiple
+    /// layers referencing the same `asset_id` at different timestamps never seek-thrash each other.
+    pub fn fetch_frame_for_stream(
+        &mut self,
+        stream_key: &str,
+        asset_id: &str,
+        source_time_sec: f64,
+        overflow: VideoOverflow,
+    ) -> Result<Option<DecodedRgbaFrame>, MediaError> {
+        if !self.decoders.contains_key(stream_key) {
             let path = self.paths.get(asset_id).ok_or_else(|| MediaError::Decode {
                 path: asset_id.into(),
                 detail: "unknown video asset id".into(),
             })?;
             let dec = VideoStreamDecoder::open(path, self.allow_hw_decode)?;
-            self.decoders.insert(asset_id.to_string(), dec);
+            self.decoders.insert(stream_key.to_string(), dec);
         }
         self.decoders
-            .get_mut(asset_id)
+            .get_mut(stream_key)
             .expect("decoder inserted")
             .fetch(source_time_sec, overflow)
     }

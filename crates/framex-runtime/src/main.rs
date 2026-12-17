@@ -1,16 +1,23 @@
 //! framex-runtime: Private SDK-only runtime binary.
-//! Rejects raw CLI invocation; reads framed MessagePack (`FRMX` + protocol_version) from stdin
-//! and emits structured NDJSON events & final response to stdout.
+//! Rejects raw CLI invocation; supports:
+//! - `--sdk-ipc`: single framed MessagePack (`FRMX` + protocol_version) request on stdin -> NDJSON on stdout.
+//! - `--sdk-session`: persistent multi-request daemon reading `[u32 be len][FRMX payload]` frames on stdin
+//!   and reusing warmed `SessionAssetCache` + GPU probe state across Agent `validate -> still -> grid -> render` calls.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::process::ExitCode;
 
-use framex_engine::{probe_host, render_grid, render_still, render_video, validate_document, EngineError};
-use framex_ir::{decode_request, Diagnostic, RuntimeCommand};
+use framex_engine::{
+    probe_host, render_grid_with_cache, render_still_with_cache, render_video_with_cache,
+    validate_document, EngineError, SessionAssetCache,
+};
+use framex_ir::{decode_request, Diagnostic, ProtocolRequest, RuntimeCommand};
 use serde::Serialize;
 
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+const MAX_SESSION_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -50,36 +57,14 @@ fn emit_error(code: &str, message: String, diagnostics: Vec<Diagnostic>) {
     });
 }
 
-fn main() -> ExitCode {
-    // Reject interactive / direct human CLI arguments (SDK-only invocation contract!)
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.as_slice() != ["--sdk-ipc"] {
-        emit_error(
-            "SDK_ONLY_RUNTIME",
-            "framex-runtime is a private engine binary managed by official framex SDKs (TypeScript / Python). Direct CLI execution is not supported.".to_string(),
-            vec![],
-        );
-        return ExitCode::from(2);
-    }
-
-    let mut payload = Vec::new();
-    if let Err(e) = io::stdin().read_to_end(&mut payload) {
-        emit_error("STDIN_READ_ERROR", format!("failed to read stdin: {e}"), vec![]);
-        return ExitCode::from(1);
-    }
-
-    let req = match decode_request(&payload) {
-        Ok(r) => r,
-        Err(msg) => {
-            emit_error("INVALID_PROTOCOL", msg, vec![]);
-            return ExitCode::from(2);
-        }
-    };
-
+fn dispatch_request(req: ProtocolRequest, asset_cache: Option<&mut SessionAssetCache>) -> ExitCode {
     match req.command {
         RuntimeCommand::Probe => {
             let report = probe_host();
-            emit_json_line(&RuntimeEvent::Result { ok: true, data: report });
+            emit_json_line(&RuntimeEvent::Result {
+                ok: true,
+                data: report,
+            });
             ExitCode::SUCCESS
         }
         RuntimeCommand::Validate { scene } => {
@@ -101,9 +86,13 @@ fn main() -> ExitCode {
             scale,
             backend,
             output_path,
-        } => match render_still(&scene, frame, scale, backend, &output_path) {
+        } => match render_still_with_cache(&scene, frame, scale, backend, &output_path, asset_cache)
+        {
             Ok(res) => {
-                emit_json_line(&RuntimeEvent::Result { ok: true, data: res });
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: res,
+                });
                 ExitCode::SUCCESS
             }
             Err(e) => handle_engine_error(e),
@@ -118,7 +107,7 @@ fn main() -> ExitCode {
             background,
             backend,
             output_path,
-        } => match render_grid(
+        } => match render_grid_with_cache(
             &scene,
             &frames,
             cols,
@@ -128,9 +117,13 @@ fn main() -> ExitCode {
             background,
             backend,
             &output_path,
+            asset_cache,
         ) {
             Ok(res) => {
-                emit_json_line(&RuntimeEvent::Result { ok: true, data: res });
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: res,
+                });
                 ExitCode::SUCCESS
             }
             Err(e) => handle_engine_error(e),
@@ -144,9 +137,12 @@ fn main() -> ExitCode {
                     backend: ev.backend,
                 });
             };
-            match render_video(&scene, &options, Some(cb)) {
+            match render_video_with_cache(&scene, &options, Some(cb), asset_cache) {
                 Ok(res) => {
-                    emit_json_line(&RuntimeEvent::Result { ok: true, data: res });
+                    emit_json_line(&RuntimeEvent::Result {
+                        ok: true,
+                        data: res,
+                    });
                     ExitCode::SUCCESS
                 }
                 Err(e) => handle_engine_error(e),
@@ -155,10 +151,102 @@ fn main() -> ExitCode {
     }
 }
 
+fn run_session_loop() -> ExitCode {
+    let mut reader = BufReader::new(io::stdin().lock());
+    let mut asset_cache = SessionAssetCache::new();
+    let mut len_buf = [0u8; 4];
+
+    loop {
+        match reader.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                emit_error(
+                    "STDIN_READ_ERROR",
+                    format!("failed to read session frame header: {e}"),
+                    vec![],
+                );
+                return ExitCode::from(1);
+            }
+        }
+
+        let payload_len = u32::from_be_bytes(len_buf) as usize;
+        if payload_len == 0 || payload_len > MAX_SESSION_FRAME_BYTES {
+            emit_error(
+                "INVALID_PROTOCOL",
+                format!("invalid session frame length: {payload_len}"),
+                vec![],
+            );
+            return ExitCode::from(2);
+        }
+
+        let mut payload = vec![0u8; payload_len];
+        if let Err(e) = reader.read_exact(&mut payload) {
+            emit_error(
+                "STDIN_READ_ERROR",
+                format!("failed to read session frame body: {e}"),
+                vec![],
+            );
+            return ExitCode::from(1);
+        }
+
+        match decode_request(&payload) {
+            Ok(req) => {
+                let _ = dispatch_request(req, Some(&mut asset_cache));
+            }
+            Err(msg) => {
+                emit_error("INVALID_PROTOCOL", msg, vec![]);
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    // Reject interactive / direct human CLI arguments (SDK-only invocation contract!)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["--sdk-session"] {
+        return run_session_loop();
+    }
+    if args.as_slice() != ["--sdk-ipc"] {
+        emit_error(
+            "SDK_ONLY_RUNTIME",
+            "framex-runtime is a private engine binary managed by official framex SDKs (TypeScript / Python). Direct CLI execution is not supported.".to_string(),
+            vec![],
+        );
+        return ExitCode::from(2);
+    }
+
+    let mut payload = Vec::new();
+    if let Err(e) = io::stdin().read_to_end(&mut payload) {
+        emit_error(
+            "STDIN_READ_ERROR",
+            format!("failed to read stdin: {e}"),
+            vec![],
+        );
+        return ExitCode::from(1);
+    }
+
+    let req = match decode_request(&payload) {
+        Ok(r) => r,
+        Err(msg) => {
+            emit_error("INVALID_PROTOCOL", msg, vec![]);
+            return ExitCode::from(2);
+        }
+    };
+
+    dispatch_request(req, None)
+}
+
 fn handle_engine_error(err: EngineError) -> ExitCode {
     match err {
         EngineError::Validation(diags) => {
-            emit_error("VALIDATION_FAILED", format!("validation failed with {} error(s)", diags.len()), diags);
+            emit_error(
+                "VALIDATION_FAILED",
+                format!("validation failed with {} error(s)", diags.len()),
+                diags,
+            );
             ExitCode::from(1)
         }
         other => {

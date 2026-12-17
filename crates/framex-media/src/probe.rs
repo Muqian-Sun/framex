@@ -261,7 +261,7 @@ pub fn resolve_encoder(
     match codec {
         VideoCodec::H264 => {
             if allow_hw {
-                for hw in ["h264_videotoolbox", "h264_nvenc", "h264_qsv", "h264_mf", "h264_vaapi"] {
+                for hw in ["h264_videotoolbox", "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"] {
                     if probe_hw_encoder_usable(hw) {
                         let pix_fmt = if prefers_nv12_input(hw) {
                             ffi::AV_PIX_FMT_NV12
@@ -295,7 +295,7 @@ pub fn resolve_encoder(
         }
         VideoCodec::H265 => {
             if allow_hw {
-                for hw in ["hevc_videotoolbox", "hevc_nvenc", "hevc_qsv", "hevc_mf", "hevc_vaapi"] {
+                for hw in ["hevc_videotoolbox", "hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_mf"] {
                     if probe_hw_encoder_usable(hw) {
                         let pix_fmt = if prefers_nv12_input(hw) {
                             ffi::AV_PIX_FMT_NV12
@@ -347,5 +347,6 @@ fn prefers_nv12_input(encoder_name: &str) -> bool {
     encoder_name.ends_with("_videotoolbox")
         || encoder_name.ends_with("_nvenc")
         || encoder_name.ends_with("_qsv")
+        || encoder_name.ends_with("_amf")
         || encoder_name.ends_with("_mf")
 }

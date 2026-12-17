@@ -91,6 +91,15 @@ pub struct DecodedVideoFrame {
     pub rgba: Arc<Vec<u8>>,
 }
 
+/// Cached baked bitmap for a `cache_key` layer along with its local-space logical origin & bake scale.
+#[derive(Debug)]
+pub struct CachedLayerEntry {
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub scale: f32,
+    pub image: Arc<SharedRgbaImage>,
+}
+
 /// Byte-budgeted LRU cache for baked `cache_key` static layers, shared across all render threads.
 pub struct SharedLayerCache {
     budget_bytes: usize,
@@ -101,7 +110,7 @@ struct LayerCacheInner {
     used_bytes: usize,
     hits: u64,
     misses: u64,
-    lru: LruCache<String, Arc<SharedRgbaImage>>,
+    lru: LruCache<String, Arc<CachedLayerEntry>>,
 }
 
 impl SharedLayerCache {
@@ -118,7 +127,7 @@ impl SharedLayerCache {
         }
     }
 
-    pub fn get(&self, key: &str) -> Option<Arc<SharedRgbaImage>> {
+    pub fn get(&self, key: &str) -> Option<Arc<CachedLayerEntry>> {
         let mut guard = self.inner.lock().expect("layer cache poisoned");
         if let Some(val) = guard.lru.get(key).cloned() {
             guard.hits += 1;
@@ -129,19 +138,19 @@ impl SharedLayerCache {
         }
     }
 
-    pub fn insert(&self, key: String, img: Arc<SharedRgbaImage>) {
-        let bytes = img.byte_len();
+    pub fn insert(&self, key: String, entry: Arc<CachedLayerEntry>) {
+        let bytes = entry.image.byte_len();
         if bytes > self.budget_bytes {
             return;
         }
         let mut guard = self.inner.lock().expect("layer cache poisoned");
-        if let Some(old) = guard.lru.put(key, img) {
-            guard.used_bytes = guard.used_bytes.saturating_sub(old.byte_len());
+        if let Some(old) = guard.lru.put(key, entry) {
+            guard.used_bytes = guard.used_bytes.saturating_sub(old.image.byte_len());
         }
         guard.used_bytes += bytes;
         while guard.used_bytes > self.budget_bytes {
             if let Some((_, evicted)) = guard.lru.pop_lru() {
-                guard.used_bytes = guard.used_bytes.saturating_sub(evicted.byte_len());
+                guard.used_bytes = guard.used_bytes.saturating_sub(evicted.image.byte_len());
             } else {
                 break;
             }

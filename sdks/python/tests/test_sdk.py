@@ -10,7 +10,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from framex import Composition, Easing, FramexError, anim, probe, resolve_runtime_binary
+from framex import (
+    Composition,
+    Easing,
+    FramexError,
+    FramexSession,
+    anim,
+    probe,
+    resolve_runtime_binary,
+)
 
 
 def write_sine_wav(path: Path, duration_sec: float = 1.0, sr: int = 44100) -> None:
@@ -153,6 +161,56 @@ class TestFramexPythonSdk(unittest.TestCase):
             self.assertTrue(len(events) >= 1)
             self.assertTrue(out_mp4.is_file() and out_mp4.stat().st_size > 2000)
             self.assertTrue(out_webm.is_file() and out_webm.stat().st_size > 1000)
+
+    def test_persistent_session_group_polygon_and_crf(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="framex-py-session-") as td:
+            tmp = Path(td)
+            with FramexSession() as session:
+                host = probe(session=session)
+                self.assertEqual(host["protocol_version"], 1)
+
+                # Validation error inside session must NOT kill the warm session
+                bad = Composition("bad-s", 320, 180, 30, 10, session=session)
+                with bad.sequence(0, 10) as s:
+                    s.polygon(points=[(0, 0)], closed=True, fill="#FFFFFF")
+                with self.assertRaises(FramexError) as ctx:
+                    bad.validate()
+                self.assertEqual(ctx.exception.code, "VALIDATION_FAILED")
+                self.assertTrue(any(d.code == "TOO_FEW_POINTS" for d in ctx.exception.diagnostics))
+
+                # Session stays alive for subsequent polygon + group + cached layer + CRF render
+                comp = Composition("SessionScene", 640, 360, 30, 20, background="#0B1120", session=session)
+                with comp.sequence(0, 20) as s:
+                    with s.group(
+                        x=anim.interpolate([0, 19], [20, 200], easing=Easing.expo_out),
+                        y=40,
+                    ) as g:
+                        g.rect(cache_key="grp-card", width=220, height=120, radius=16, fill="#1E293B")
+                        g.polygon(
+                            points=[(20, 90), (60, 25), (100, 90)],
+                            closed=True,
+                            fill="#38BDF8",
+                        )
+                        g.text(
+                            text=anim.string_samples([f"Step {i}" for i in range(20)]),
+                            x=115,
+                            y=42,
+                            font_size=24,
+                            color="#F8FAFC",
+                        )
+
+                comp.validate()
+                st = comp.still(tmp / "s_still.png", frame=10)
+                self.assertEqual(st["width"], 640)
+                gr = comp.grid(tmp / "s_grid.png", [0, 6, 12, 19], cols=2)
+                self.assertEqual(gr["frames"], 4)
+                out_crf = tmp / "crf_out.mp4"
+                res = comp.render(
+                    [{"path": out_crf, "codec": "h264", "encoder": "auto", "crf": 23}],
+                    backend="auto",
+                )
+                self.assertEqual(res["frames_rendered"], 20)
+                self.assertTrue(out_crf.is_file() and out_crf.stat().st_size > 1500)
 
 
 if __name__ == "__main__":

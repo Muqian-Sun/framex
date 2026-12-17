@@ -1,10 +1,12 @@
 //! Dual-track RenderSession: CPU raster (zero-copy peek_pixels) + GPU offscreen (macOS Metal / Linux & Windows Vulkan) with graceful fallback.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use framex_ir::{BackendPreference, EvaluatedFrame};
-use skia_safe::{surfaces, AlphaType, ColorType, ImageInfo, Surface};
+use framex_ir::{BackendPreference, EvaluatedFrame, VideoFrameKey};
+use skia_safe::gpu::{SubmitInfo, SyncCpu};
+use skia_safe::image::{AsyncReadResult, RescaleGamma, RescaleMode};
+use skia_safe::{surfaces, AlphaType, ColorType, IRect, ISize, ImageInfo, Surface, YUVColorSpace};
 
 use crate::assets::{AssetPool, DecodedVideoFrame, RenderError};
 use crate::draw::{draw_evaluated_frame, ThreadDrawState};
@@ -36,8 +38,16 @@ pub struct GpuProbeInfo {
     pub detail: String,
 }
 
+static GPU_PROBE_CACHE: OnceLock<GpuProbeInfo> = OnceLock::new();
+
 /// Probes whether a headless GPU rendering backend is available on this host.
+/// Cached once per process so multi-chunk renders and persistent sessions never recreate/destroy
+/// Vulkan/EGL probe contexts repeatedly.
 pub fn probe_gpu() -> GpuProbeInfo {
+    GPU_PROBE_CACHE.get_or_init(probe_gpu_uncached).clone()
+}
+
+fn probe_gpu_uncached() -> GpuProbeInfo {
     #[cfg(target_os = "macos")]
     {
         match metal::Device::system_default() {
@@ -325,7 +335,38 @@ impl VulkanGpuContext {
     }
 }
 
-/// Reusable per-thread render session supporting CPU zero-copy readback and GPU offscreen rendering.
+/// Borrowed planar BT.709-Limited YUV420 frame produced directly on the GPU via Skia async readback.
+pub struct AsyncYuvFrame<'a> {
+    res: &'a AsyncReadResult,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl<'a> AsyncYuvFrame<'a> {
+    pub fn y_plane(&self) -> (&'a [u8], usize) {
+        let stride = self.res.row_bytes(0);
+        let len = stride * (self.height as usize);
+        let slice = unsafe { std::slice::from_raw_parts(self.res.data(0) as *const u8, len) };
+        (slice, stride)
+    }
+
+    pub fn u_plane(&self) -> (&'a [u8], usize) {
+        let stride = self.res.row_bytes(1);
+        let len = stride * ((self.height as usize) / 2);
+        let slice = unsafe { std::slice::from_raw_parts(self.res.data(1) as *const u8, len) };
+        (slice, stride)
+    }
+
+    pub fn v_plane(&self) -> (&'a [u8], usize) {
+        let stride = self.res.row_bytes(2);
+        let len = stride * ((self.height as usize) / 2);
+        let slice = unsafe { std::slice::from_raw_parts(self.res.data(2) as *const u8, len) };
+        (slice, stride)
+    }
+}
+
+/// Reusable per-thread render session supporting CPU zero-copy readback and GPU offscreen rendering
+/// (including double-buffered GPU async YUV420 shader readback across Metal / Vulkan / EGL).
 pub struct RenderSession {
     width: u32,
     height: u32,
@@ -334,8 +375,11 @@ pub struct RenderSession {
     fallback_reason: Option<String>,
     assets: Arc<AssetPool>,
     state: ThreadDrawState,
-    // Declared BEFORE gpu contexts so `surface` drops before the GPU context drops!
-    surface: Surface,
+    // Declared BEFORE gpu contexts so async results & surfaces drop before the GPU context drops!
+    async_completed: Arc<Mutex<VecDeque<(u32, Option<AsyncReadResult>)>>>,
+    async_in_flight: usize,
+    ring_cursor: usize,
+    surfaces: Vec<Surface>,
     #[cfg(target_os = "macos")]
     metal_ctx: Option<MetalGpuContext>,
     #[cfg(not(target_os = "macos"))]
@@ -343,6 +387,24 @@ pub struct RenderSession {
     #[cfg(target_os = "linux")]
     egl_ctx: Option<crate::egl_headless::EglGpuContext>,
     readback_buf: Vec<u8>,
+}
+
+impl Drop for RenderSession {
+    fn drop(&mut self) {
+        if self.async_in_flight > 0 {
+            if let Some(ctx) = self.direct_context_mut() {
+                ctx.submit(SubmitInfo {
+                    sync: SyncCpu::Yes,
+                    ..Default::default()
+                });
+                ctx.check_async_work_completion();
+            }
+        }
+        if let Ok(mut q) = self.async_completed.lock() {
+            q.clear();
+        }
+        self.surfaces.clear();
+    }
 }
 
 impl RenderSession {
@@ -355,13 +417,14 @@ impl RenderSession {
     ) -> Result<Self, RenderError> {
         let pw = ((logical_width as f64) * scale).round().max(1.0) as u32;
         let ph = ((logical_height as f64) * scale).round().max(1.0) as u32;
-        let state = ThreadDrawState::new(&assets);
+        let mut state = ThreadDrawState::new(&assets);
 
         #[cfg(target_os = "macos")]
         if preference != BackendPreference::Cpu {
             match MetalGpuContext::new() {
                 Ok(mut mctx) => match mctx.create_surface(pw, ph) {
                     Ok(surface) => {
+                        state.promote_assets_to_gpu(&mut mctx.direct_context);
                         return Ok(Self {
                             width: pw,
                             height: ph,
@@ -370,7 +433,10 @@ impl RenderSession {
                             fallback_reason: None,
                             assets,
                             state,
-                            surface,
+                            async_completed: Arc::new(Mutex::new(VecDeque::new())),
+                            async_in_flight: 0,
+                            ring_cursor: 0,
+                            surfaces: vec![surface],
                             metal_ctx: Some(mctx),
                             readback_buf: vec![0u8; (pw as usize) * (ph as usize) * 4],
                         });
@@ -392,6 +458,7 @@ impl RenderSession {
             let vk_err = match VulkanGpuContext::new() {
                 Ok(mut vctx) => match vctx.create_surface(pw, ph) {
                     Ok(surface) => {
+                        state.promote_assets_to_gpu(&mut vctx.direct_context);
                         return Ok(Self {
                             width: pw,
                             height: ph,
@@ -400,7 +467,10 @@ impl RenderSession {
                             fallback_reason: None,
                             assets,
                             state,
-                            surface,
+                            async_completed: Arc::new(Mutex::new(VecDeque::new())),
+                            async_in_flight: 0,
+                            ring_cursor: 0,
+                            surfaces: vec![surface],
                             vulkan_ctx: Some(vctx),
                             #[cfg(target_os = "linux")]
                             egl_ctx: None,
@@ -417,6 +487,7 @@ impl RenderSession {
                 match crate::egl_headless::EglGpuContext::new() {
                     Ok(mut ectx) => match ectx.create_surface(pw, ph) {
                         Ok(surface) => {
+                            state.promote_assets_to_gpu(&mut ectx.direct_context);
                             return Ok(Self {
                                 width: pw,
                                 height: ph,
@@ -425,7 +496,10 @@ impl RenderSession {
                                 fallback_reason: None,
                                 assets,
                                 state,
-                                surface,
+                                async_completed: Arc::new(Mutex::new(VecDeque::new())),
+                                async_in_flight: 0,
+                                ring_cursor: 0,
+                                surfaces: vec![surface],
                                 vulkan_ctx: None,
                                 egl_ctx: Some(ectx),
                                 readback_buf: vec![0u8; (pw as usize) * (ph as usize) * 4],
@@ -486,7 +560,10 @@ impl RenderSession {
             fallback_reason,
             assets,
             state,
-            surface,
+            async_completed: Arc::new(Mutex::new(VecDeque::new())),
+            async_in_flight: 0,
+            ring_cursor: 0,
+            surfaces: vec![surface],
             #[cfg(target_os = "macos")]
             metal_ctx: None,
             #[cfg(not(target_os = "macos"))]
@@ -513,20 +590,89 @@ impl RenderSession {
         self.height
     }
 
-    /// Renders a frame and passes a borrowed RGBA8888 slice directly to `consumer`.
-    /// On CPU backend with `unpremul == false`, this is **ZERO-COPY** straight from Skia's pixel store via `peek_pixels()`.
-    pub fn render_and_consume<R, F>(
-        &mut self,
-        eval: &EvaluatedFrame,
-        video_frames: &HashMap<String, DecodedVideoFrame>,
-        unpremul: bool,
-        consumer: F,
-    ) -> Result<R, RenderError>
-    where
-        F: FnOnce(&[u8], u32, u32) -> R,
-    {
+    pub fn supports_async_gpu_yuv(&self) -> bool {
+        self.backend != ActiveBackend::Cpu && self.width % 2 == 0 && self.height % 2 == 0
+    }
+
+    pub fn async_in_flight(&self) -> usize {
+        self.async_in_flight
+    }
+
+    /// Allocates additional GPU offscreen render targets (ping-pong / triple buffering) so the GPU
+    /// can rasterize frame N+1..N+2 concurrently with async YUV420 shader conversion & PCIe readback of frame N.
+    pub fn enable_ring_buffers(&mut self, target_count: usize) -> usize {
+        if self.backend == ActiveBackend::Cpu {
+            return self.surfaces.len();
+        }
+        let target = target_count.clamp(1, 4);
+        let w = self.width;
+        let h = self.height;
+        while self.surfaces.len() < target {
+            #[cfg(target_os = "macos")]
+            let extra = self.metal_ctx.as_mut().and_then(|c| c.create_surface(w, h).ok());
+            #[cfg(target_os = "linux")]
+            let extra = self
+                .vulkan_ctx
+                .as_mut()
+                .and_then(|c| c.create_surface(w, h).ok())
+                .or_else(|| self.egl_ctx.as_mut().and_then(|c| c.create_surface(w, h).ok()));
+            #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+            let extra = self.vulkan_ctx.as_mut().and_then(|c| c.create_surface(w, h).ok());
+
+            if let Some(s) = extra {
+                self.surfaces.push(s);
+            } else {
+                break;
+            }
+        }
+        self.surfaces.len()
+    }
+
+    fn direct_context_mut(&mut self) -> Option<&mut skia_safe::gpu::DirectContext> {
+        #[cfg(target_os = "macos")]
         {
-            let canvas = self.surface.canvas();
+            self.metal_ctx.as_mut().map(|m| &mut m.direct_context)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.vulkan_ctx
+                .as_mut()
+                .map(|v| &mut v.direct_context)
+                .or_else(|| self.egl_ctx.as_mut().map(|e| &mut e.direct_context))
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+        {
+            self.vulkan_ctx.as_mut().map(|v| &mut v.direct_context)
+        }
+    }
+
+    /// Draws `eval` onto the next GPU ring surface, schedules GPU-shader RGBA -> BT.709 YUV420
+    /// async readback (62.5% less PCIe bandwidth than RGBA!), and submits non-blockingly.
+    pub fn enqueue_async_yuv420(
+        &mut self,
+        frame_tag: u32,
+        eval: &EvaluatedFrame,
+        video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
+    ) -> Result<(), RenderError> {
+        if !self.supports_async_gpu_yuv() {
+            return Err(RenderError::ReadPixels);
+        }
+        let idx = self.ring_cursor % self.surfaces.len();
+        self.ring_cursor = self.ring_cursor.wrapping_add(1);
+
+        {
+            #[cfg(target_os = "macos")]
+            let mut gpu_ctx = self.metal_ctx.as_mut().map(|m| &mut m.direct_context);
+            #[cfg(target_os = "linux")]
+            let mut gpu_ctx = self
+                .vulkan_ctx
+                .as_mut()
+                .map(|v| &mut v.direct_context)
+                .or_else(|| self.egl_ctx.as_mut().map(|e| &mut e.direct_context));
+            #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+            let mut gpu_ctx = self.vulkan_ctx.as_mut().map(|v| &mut v.direct_context);
+
+            let canvas = self.surfaces[idx].canvas();
             draw_evaluated_frame(
                 canvas,
                 eval,
@@ -534,25 +680,120 @@ impl RenderSession {
                 &self.assets,
                 &mut self.state,
                 video_frames,
+                gpu_ctx.as_deref_mut(),
             );
         }
 
-        #[cfg(target_os = "macos")]
-        if let Some(mctx) = &mut self.metal_ctx {
-            let _ = mctx.direct_context.flush_and_submit();
+        let completed = Arc::clone(&self.async_completed);
+        let src_rect = IRect::from_wh(self.width as i32, self.height as i32);
+        let dst_size = ISize::new(self.width as i32, self.height as i32);
+        self.surfaces[idx].async_rescale_and_read_pixels_yuv420(
+            YUVColorSpace::Rec709_Limited,
+            None,
+            src_rect,
+            dst_size,
+            RescaleGamma::Src,
+            RescaleMode::Nearest,
+            move |res| {
+                if let Ok(mut q) = completed.lock() {
+                    q.push_back((frame_tag, res));
+                }
+            },
+        );
+
+        if let Some(ctx) = self.direct_context_mut() {
+            ctx.submit(SubmitInfo {
+                sync: SyncCpu::No,
+                ..Default::default()
+            });
         }
-        #[cfg(not(target_os = "macos"))]
-        if let Some(vctx) = &mut self.vulkan_ctx {
-            let _ = vctx.direct_context.flush_and_submit();
+        self.async_in_flight += 1;
+        Ok(())
+    }
+
+    /// Polls (or waits when `sync_wait == true`) for completed GPU async YUV420 readbacks and
+    /// hands each completed planar Y/U/V frame to `on_frame` while its GPU staging memory is live.
+    pub fn poll_async_yuv420<E, F>(
+        &mut self,
+        sync_wait: bool,
+        mut on_frame: F,
+    ) -> Result<usize, E>
+    where
+        F: FnMut(u32, Option<AsyncYuvFrame<'_>>) -> Result<(), E>,
+    {
+        if let Some(ctx) = self.direct_context_mut() {
+            if sync_wait {
+                ctx.submit(SubmitInfo {
+                    sync: SyncCpu::Yes,
+                    ..Default::default()
+                });
+            }
+            ctx.check_async_work_completion();
         }
-        #[cfg(target_os = "linux")]
-        if let Some(ectx) = &mut self.egl_ctx {
-            let _ = ectx.direct_context.flush_and_submit();
+
+        let ready: Vec<(u32, Option<AsyncReadResult>)> = {
+            let mut q = self.async_completed.lock().unwrap();
+            q.drain(..).collect()
+        };
+        let count = ready.len();
+        self.async_in_flight = self.async_in_flight.saturating_sub(count);
+        for (tag, res_opt) in ready {
+            let frame_opt = res_opt.as_ref().and_then(|r| {
+                if r.count() >= 3 {
+                    Some(AsyncYuvFrame {
+                        res: r,
+                        width: self.width,
+                        height: self.height,
+                    })
+                } else {
+                    None
+                }
+            });
+            on_frame(tag, frame_opt)?;
+            drop(res_opt);
+        }
+        Ok(count)
+    }
+
+    /// Renders a frame and passes a borrowed RGBA8888 slice directly to `consumer`.
+    /// On CPU backend with `unpremul == false`, this is **ZERO-COPY** straight from Skia's pixel store via `peek_pixels()`.
+    pub fn render_and_consume<R, F>(
+        &mut self,
+        eval: &EvaluatedFrame,
+        video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
+        unpremul: bool,
+        consumer: F,
+    ) -> Result<R, RenderError>
+    where
+        F: FnOnce(&[u8], u32, u32) -> R,
+    {
+        {
+            #[cfg(target_os = "macos")]
+            let mut gpu_ctx = self.metal_ctx.as_mut().map(|m| &mut m.direct_context);
+            #[cfg(target_os = "linux")]
+            let mut gpu_ctx = self
+                .vulkan_ctx
+                .as_mut()
+                .map(|v| &mut v.direct_context)
+                .or_else(|| self.egl_ctx.as_mut().map(|e| &mut e.direct_context));
+            #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+            let mut gpu_ctx = self.vulkan_ctx.as_mut().map(|v| &mut v.direct_context);
+
+            let canvas = self.surfaces[0].canvas();
+            draw_evaluated_frame(
+                canvas,
+                eval,
+                self.scale,
+                &self.assets,
+                &mut self.state,
+                video_frames,
+                gpu_ctx.as_deref_mut(),
+            );
         }
 
         // Fast zero-copy path on CPU raster surface when premultiplied RGBA8888 is acceptable
         if self.backend == ActiveBackend::Cpu && !unpremul {
-            if let Some(pixmap) = self.surface.peek_pixels() {
+            if let Some(pixmap) = self.surfaces[0].peek_pixels() {
                 if let Some(bytes) = pixmap.bytes() {
                     if pixmap.row_bytes() == (self.width as usize) * 4 {
                         return Ok(consumer(bytes, self.width, self.height));
@@ -577,22 +818,92 @@ impl RenderSession {
             alpha_type,
             None,
         );
-        if !self
-            .surface
-            .read_pixels(&info, &mut self.readback_buf, (self.width as usize) * 4, (0, 0))
-        {
+        if !self.surfaces[0].read_pixels(
+            &info,
+            &mut self.readback_buf,
+            (self.width as usize) * 4,
+            (0, 0),
+        ) {
             return Err(RenderError::ReadPixels);
         }
         Ok(consumer(&self.readback_buf, self.width, self.height))
+    }
+
+    /// Renders a frame directly into a caller-provided RGBA8888 buffer (avoids an extra memcpy
+    /// when passing GPU-readback buffers to an async SIMD worker pool).
+    pub fn render_into_rgba_buf(
+        &mut self,
+        eval: &EvaluatedFrame,
+        video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
+        unpremul: bool,
+        dst_buf: &mut Vec<u8>,
+    ) -> Result<(u32, u32), RenderError> {
+        {
+            #[cfg(target_os = "macos")]
+            let mut gpu_ctx = self.metal_ctx.as_mut().map(|m| &mut m.direct_context);
+            #[cfg(target_os = "linux")]
+            let mut gpu_ctx = self
+                .vulkan_ctx
+                .as_mut()
+                .map(|v| &mut v.direct_context)
+                .or_else(|| self.egl_ctx.as_mut().map(|e| &mut e.direct_context));
+            #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+            let mut gpu_ctx = self.vulkan_ctx.as_mut().map(|v| &mut v.direct_context);
+
+            let canvas = self.surfaces[0].canvas();
+            draw_evaluated_frame(
+                canvas,
+                eval,
+                self.scale,
+                &self.assets,
+                &mut self.state,
+                video_frames,
+                gpu_ctx.as_deref_mut(),
+            );
+        }
+
+        let needed = (self.width as usize) * (self.height as usize) * 4;
+        if dst_buf.len() != needed {
+            dst_buf.resize(needed, 0);
+        }
+
+        if self.backend == ActiveBackend::Cpu && !unpremul {
+            if let Some(pixmap) = self.surfaces[0].peek_pixels() {
+                if let Some(bytes) = pixmap.bytes() {
+                    if pixmap.row_bytes() == (self.width as usize) * 4 {
+                        dst_buf.copy_from_slice(bytes);
+                        return Ok((self.width, self.height));
+                    }
+                }
+            }
+        }
+
+        let alpha_type = if unpremul {
+            AlphaType::Unpremul
+        } else {
+            AlphaType::Premul
+        };
+        let info = ImageInfo::new(
+            (self.width as i32, self.height as i32),
+            ColorType::RGBA8888,
+            alpha_type,
+            None,
+        );
+        if !self.surfaces[0].read_pixels(&info, dst_buf, (self.width as usize) * 4, (0, 0)) {
+            return Err(RenderError::ReadPixels);
+        }
+        Ok((self.width, self.height))
     }
 
     /// Convenience helper returning owned RGBA bytes (used by still/grid).
     pub fn render_to_rgba(
         &mut self,
         eval: &EvaluatedFrame,
-        video_frames: &HashMap<String, DecodedVideoFrame>,
+        video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
         unpremul: bool,
     ) -> Result<Vec<u8>, RenderError> {
-        self.render_and_consume(eval, video_frames, unpremul, |px, _, _| px.to_vec())
+        let mut out = Vec::new();
+        self.render_into_rgba_buf(eval, video_frames, unpremul, &mut out)?;
+        Ok(out)
     }
 }

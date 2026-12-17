@@ -433,9 +433,35 @@ pub fn evaluate_frame(scene: &SceneDocument, frame: u32) -> EvaluatedFrame {
     }
 }
 
-/// Collects all video layer demands `(asset_id, source_time_sec, overflow)` required to draw a frame.
-pub fn collect_video_requests(eval: &EvaluatedFrame) -> Vec<(String, f64, VideoOverflow)> {
-    fn walk(layers: &[EvaluatedLayer], out: &mut Vec<(String, f64, VideoOverflow)>) {
+/// Unique lookup key for a decoded video frame, distinguishing multiple instances of the
+/// same `asset_id` when they are positioned at different timestamps or overflow policies.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VideoFrameKey {
+    pub asset_id: String,
+    pub time_us: i64,
+    pub overflow: VideoOverflow,
+}
+
+impl VideoFrameKey {
+    pub fn new(asset_id: impl Into<String>, source_time_sec: f64, overflow: VideoOverflow) -> Self {
+        Self {
+            asset_id: asset_id.into(),
+            time_us: (source_time_sec.max(0.0) * 1_000_000.0).round() as i64,
+            overflow,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoFrameRequest {
+    pub stream_key: String,
+    pub key: VideoFrameKey,
+    pub source_time_sec: f64,
+}
+
+/// Collects all video layer demands required to draw a frame, preserving per-layer stream cursors.
+pub fn collect_video_requests(eval: &EvaluatedFrame) -> Vec<VideoFrameRequest> {
+    fn walk(layers: &[EvaluatedLayer], out: &mut Vec<VideoFrameRequest>) {
         for l in layers {
             match &l.kind {
                 EvaluatedLayerKind::Video {
@@ -443,7 +469,11 @@ pub fn collect_video_requests(eval: &EvaluatedFrame) -> Vec<(String, f64, VideoO
                     source_time_sec,
                     overflow,
                     ..
-                } => out.push((asset_id.clone(), *source_time_sec, *overflow)),
+                } => out.push(VideoFrameRequest {
+                    stream_key: l.id.clone(),
+                    key: VideoFrameKey::new(asset_id.clone(), *source_time_sec, *overflow),
+                    source_time_sec: *source_time_sec,
+                }),
                 EvaluatedLayerKind::Group { children } => walk(children, out),
                 _ => {}
             }
@@ -477,6 +507,8 @@ pub fn collect_effective_audio_tracks(scene: &SceneDocument) -> Vec<AudioTrack> 
                 LayerKind::Video {
                     asset_id,
                     trim_start_sec,
+                    playback_rate,
+                    overflow,
                     include_audio,
                     audio_volume,
                     ..
@@ -490,6 +522,8 @@ pub fn collect_effective_audio_tracks(scene: &SceneDocument) -> Vec<AudioTrack> 
                             duration_sec: Some((l.duration as f64) / fps),
                             fade_in_sec: 0.0,
                             fade_out_sec: 0.0,
+                            playback_rate: *playback_rate,
+                            loop_audio: *overflow == VideoOverflow::Loop,
                         });
                     }
                 }

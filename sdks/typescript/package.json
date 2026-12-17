@@ -1,14 +1,32 @@
 {
   "name": "@framex/sdk",
   "version": "0.1.0",
-  "description": "Official TypeScript SDK for the framex cross-platform GPU/CPU Rust video rendering engine.",
-  "type": "module",
-  "exports": {
-    ".": "./src/index.ts"
+  "description": "Official TypeScript SDK for the framex cross-platform GPU/CPU Rust video rendering engine for AI Agents.",
+  "license": "GPL-3.0-or-later",
+  "keywords": ["video", "rendering", "remotion", "skia", "ffmpeg", "rust", "ai-agent"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Muqian-Sun/framex.git",
+    "directory": "sdks/typescript"
   },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "bin"
+  ],
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "prepublishOnly": "npm run typecheck && npm run build"
   },
   "dependencies": {
     "@msgpack/msgpack": "^3.1.2"

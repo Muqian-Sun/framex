@@ -405,6 +405,71 @@ fn open_video_codec_with_fallback(
     }
 }
 
+/// Express fps accurately as integer rational (including exact NTSC 23.976 / 29.97 / 59.94).
+pub(crate) fn fps_to_time_base(fps: f64) -> AVRational {
+    if (fps - 24000.0 / 1001.0).abs() < 1e-3 {
+        AVRational { num: 1001, den: 24000 }
+    } else if (fps - 30000.0 / 1001.0).abs() < 1e-3 {
+        AVRational { num: 1001, den: 30000 }
+    } else if (fps - 60000.0 / 1001.0).abs() < 1e-3 {
+        AVRational { num: 1001, den: 60000 }
+    } else if (fps - fps.round()).abs() < 1e-4 {
+        AVRational {
+            num: 1,
+            den: fps.round().max(1.0) as i32,
+        }
+    } else {
+        AVRational {
+            num: 1000,
+            den: (fps * 1000.0).round().max(1.0) as i32,
+        }
+    }
+}
+
+/// Safely calls `avcodec_open2` taking raw ownership of `AVDictionary` BEFORE FFI.
+/// Works around an `rsmpeg 0.18` double-free bug where `AVCodecContext::open(Some(dict))` drops the
+/// pre-call dictionary pointer if `avcodec_open2` modifies/frees it and then returns an error
+/// (e.g. VideoToolbox `-12903` on small resolutions before falling back to libx264).
+fn open_codec_safely(ctx: &mut AVCodecContext, opts: Option<AVDictionary>) -> Result<(), i32> {
+    let mut dict_ptr: *mut ffi::AVDictionary = opts
+        .map(|d| d.into_raw().as_ptr())
+        .unwrap_or(std::ptr::null_mut());
+    let ret = unsafe { ffi::avcodec_open2(ctx.as_mut_ptr(), std::ptr::null(), &mut dict_ptr) };
+    if !dict_ptr.is_null() {
+        unsafe {
+            ffi::av_dict_free(&mut dict_ptr);
+        }
+    }
+    if ret < 0 {
+        Err(ret)
+    } else {
+        Ok(())
+    }
+}
+
+fn default_target_bitrate(width: u32, height: u32) -> u64 {
+    let pixels = (width as u64) * (height as u64);
+    if pixels >= 3840 * 2160 {
+        18_000_000
+    } else if pixels >= 2560 * 1440 {
+        12_000_000
+    } else if pixels >= 1920 * 1080 {
+        8_000_000
+    } else if pixels >= 1280 * 720 {
+        5_000_000
+    } else {
+        3_000_000
+    }
+}
+
+/// Maps standard x264 CRF (0..=51, default ~23) to a calibrated bitrate when a hardware encoder
+/// (e.g. Intel macOS VideoToolbox) does not support constant-quality QSCALE mode.
+fn crf_to_calibrated_bitrate(crf: u32, base_bitrate: u64) -> u64 {
+    let delta = 23.0 - (crf.min(51) as f64);
+    let factor = 2.0_f64.powf(delta / 6.0);
+    ((base_bitrate as f64) * factor).round().clamp(300_000.0, 120_000_000.0) as u64
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_open_video_codec(
     name: &str,
@@ -417,6 +482,50 @@ fn try_open_video_codec(
     global_hdr: bool,
     chunk_boundary_hints: bool,
 ) -> Result<AVCodecContext, MediaError> {
+    let res = try_open_video_codec_inner(
+        name,
+        pix_fmt,
+        spec,
+        width,
+        height,
+        fps,
+        threads,
+        global_hdr,
+        chunk_boundary_hints,
+        true,
+    );
+    // On Intel macOS, VideoToolbox rejects constant-quality QSCALE (-22) while hardware ABR works;
+    // retry VideoToolbox with CRF-calibrated bitrate before falling back to software.
+    if res.is_err() && spec.crf.is_some() && name.ends_with("_videotoolbox") {
+        return try_open_video_codec_inner(
+            name,
+            pix_fmt,
+            spec,
+            width,
+            height,
+            fps,
+            threads,
+            global_hdr,
+            chunk_boundary_hints,
+            false,
+        );
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_open_video_codec_inner(
+    name: &str,
+    pix_fmt: ffi::AVPixelFormat,
+    spec: &OutputSpec,
+    width: u32,
+    height: u32,
+    fps: f64,
+    threads: i32,
+    global_hdr: bool,
+    chunk_boundary_hints: bool,
+    allow_vt_qscale: bool,
+) -> Result<AVCodecContext, MediaError> {
     let cname = CString::new(name).unwrap();
     let codec = AVCodec::find_encoder_by_name(&cname)
         .ok_or_else(|| MediaError::CodecUnavailable(name.to_string()))?;
@@ -426,14 +535,9 @@ fn try_open_video_codec(
     ctx.set_height(height as i32);
     ctx.set_pix_fmt(pix_fmt);
 
-    // Express fps accurately as integer rational (e.g. 30 -> 1/30, 29.97 -> 1001/30000)
-    let (tb_num, tb_den) = if (fps - fps.round()).abs() < 1e-4 {
-        (1, fps.round() as i32)
-    } else {
-        (1000, (fps * 1000.0).round() as i32)
-    };
-    ctx.set_time_base(AVRational { num: tb_num, den: tb_den });
-    ctx.set_framerate(AVRational { num: tb_den, den: tb_num });
+    let tb = fps_to_time_base(fps);
+    ctx.set_time_base(tb);
+    ctx.set_framerate(AVRational { num: tb.den, den: tb.num });
     ctx.set_gop_size(spec.gop.unwrap_or(30) as i32);
 
     unsafe {
@@ -459,16 +563,22 @@ fn try_open_video_codec(
         });
     };
 
-    let default_bitrate: u64 = if width >= 2160 || height >= 2160 {
-        18_000_000
-    } else if width >= 1280 || height >= 1280 {
-        8_000_000
-    } else {
-        4_000_000
-    };
+    let default_bitrate = default_target_bitrate(width, height);
 
     if name == "h264_videotoolbox" {
-        ctx.set_bit_rate(spec.bitrate.unwrap_or(default_bitrate) as i64);
+        if let Some(crf) = spec.crf {
+            if allow_vt_qscale {
+                let q = ((51 - crf.min(51)) * 100 / 51).clamp(1, 100) as i32;
+                ctx.set_flags(ctx.flags | ffi::AV_CODEC_FLAG_QSCALE as i32);
+                unsafe {
+                    (*ctx.as_mut_ptr()).global_quality = q * ffi::FF_QP2LAMBDA as i32;
+                }
+            } else {
+                ctx.set_bit_rate(crf_to_calibrated_bitrate(crf, default_bitrate) as i64);
+            }
+        } else {
+            ctx.set_bit_rate(spec.bitrate.unwrap_or(default_bitrate) as i64);
+        }
         set_opt("profile", "high");
         set_opt("prio_speed", "1");
         if chunk_boundary_hints {
@@ -476,7 +586,19 @@ fn try_open_video_codec(
             set_opt("frames_after", "1");
         }
     } else if name == "hevc_videotoolbox" {
-        ctx.set_bit_rate(spec.bitrate.unwrap_or(default_bitrate * 3 / 4) as i64);
+        if let Some(crf) = spec.crf {
+            if allow_vt_qscale {
+                let q = ((51 - crf.min(51)) * 100 / 51).clamp(1, 100) as i32;
+                ctx.set_flags(ctx.flags | ffi::AV_CODEC_FLAG_QSCALE as i32);
+                unsafe {
+                    (*ctx.as_mut_ptr()).global_quality = q * ffi::FF_QP2LAMBDA as i32;
+                }
+            } else {
+                ctx.set_bit_rate(crf_to_calibrated_bitrate(crf, default_bitrate * 3 / 4) as i64);
+            }
+        } else {
+            ctx.set_bit_rate(spec.bitrate.unwrap_or(default_bitrate * 3 / 4) as i64);
+        }
         set_opt("prio_speed", "1");
         if chunk_boundary_hints {
             set_opt("frames_before", "1");
@@ -500,7 +622,12 @@ fn try_open_video_codec(
             ctx.set_bit_rate(spec.bitrate.unwrap_or(default_bitrate * 3 / 4) as i64);
         }
     } else if name == "libvpx-vp9" {
-        ctx.set_bit_rate(spec.bitrate.unwrap_or(if spec.alpha { 6_000_000 } else { default_bitrate }) as i64);
+        if let Some(crf) = spec.crf {
+            ctx.set_bit_rate(0);
+            set_opt("crf", &crf.min(63).to_string());
+        } else {
+            ctx.set_bit_rate(spec.bitrate.unwrap_or(if spec.alpha { 6_000_000 } else { default_bitrate }) as i64);
+        }
         set_opt("deadline", "realtime");
         set_opt("cpu-used", "6");
         set_opt("row-mt", "1");
@@ -515,15 +642,39 @@ fn try_open_video_codec(
         }
         set_opt("qscale", "4");
     } else if name.ends_with("_nvenc") {
-        ctx.set_bit_rate(spec.bitrate.unwrap_or(default_bitrate) as i64);
         set_opt("preset", spec.preset.as_deref().unwrap_or("p4"));
+        if let Some(crf) = spec.crf {
+            ctx.set_bit_rate(0);
+            set_opt("rc", "vbr");
+            set_opt("cq", &crf.min(51).to_string());
+        } else {
+            ctx.set_bit_rate(spec.bitrate.unwrap_or(default_bitrate) as i64);
+        }
+    } else if name.ends_with("_qsv") {
+        if let Some(crf) = spec.crf {
+            set_opt("global_quality", &crf.min(51).to_string());
+        } else {
+            ctx.set_bit_rate(spec.bitrate.unwrap_or(default_bitrate) as i64);
+        }
+    } else if name.ends_with("_amf") {
+        if let Some(crf) = spec.crf {
+            let qp = crf.min(51).to_string();
+            set_opt("rc", "cqp");
+            set_opt("qp_i", &qp);
+            set_opt("qp_p", &qp);
+            set_opt("qp_b", &qp);
+        } else {
+            ctx.set_bit_rate(spec.bitrate.unwrap_or(default_bitrate) as i64);
+        }
+    } else if let Some(crf) = spec.crf {
+        ctx.set_bit_rate(crf_to_calibrated_bitrate(crf, default_bitrate) as i64);
     } else {
         ctx.set_bit_rate(spec.bitrate.unwrap_or(default_bitrate) as i64);
     }
 
-    ctx.open(opts).map_err(|e| MediaError::Ffmpeg {
+    open_codec_safely(&mut ctx, opts).map_err(|rc| MediaError::Ffmpeg {
         context: "codec_ctx.open",
-        detail: format!("encoder '{name}': {e}"),
+        detail: format!("encoder '{name}': avcodec_open2 failed with error code {rc}"),
     })?;
     Ok(ctx)
 }

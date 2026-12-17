@@ -92,11 +92,12 @@ jobs:
         with:
           node-version: 22
 
-      - name: Run TypeScript SDK tests
+      - name: Run TypeScript SDK tests & build
         working-directory: sdks/typescript
         run: |
           npm ci
           npm run typecheck
+          npm run build
           npm test
 
       - name: Setup Python & test Python SDK

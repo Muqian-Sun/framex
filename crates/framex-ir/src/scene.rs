@@ -7,7 +7,7 @@ use crate::motion::{Easing, Extrapolation, SpringConfig};
 pub const PROTOCOL_MAGIC: &[u8; 4] = b"FRMX";
 pub const PROTOCOL_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ColorRgba {
     pub r: u8,
     pub g: u8,
@@ -153,6 +153,10 @@ pub struct AudioTrack {
     pub fade_in_sec: f64,
     #[serde(default)]
     pub fade_out_sec: f64,
+    #[serde(default = "default_one")]
+    pub playback_rate: f64,
+    #[serde(default)]
+    pub loop_audio: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,7 +351,7 @@ pub enum FitMode {
     Fill,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoOverflow {
     #[default]

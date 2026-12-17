@@ -126,8 +126,16 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
         if audio.volume < 0.0 || !audio.volume.is_finite() {
             diags.push(Diagnostic::new(&p, "INVALID_VOLUME", "audio volume must be >= 0"));
         }
-        if audio.trim_start_sec < 0.0 {
+        if audio.trim_start_sec < 0.0 || !audio.trim_start_sec.is_finite() {
             diags.push(Diagnostic::new(&p, "INVALID_TRIM", "trim_start_sec must be >= 0"));
+        }
+        if audio.fade_in_sec < 0.0 || !audio.fade_in_sec.is_finite()
+            || audio.fade_out_sec < 0.0 || !audio.fade_out_sec.is_finite()
+        {
+            diags.push(Diagnostic::new(&p, "INVALID_FADE", "fade_in_sec and fade_out_sec must be >= 0"));
+        }
+        if audio.playback_rate <= 0.0 || !audio.playback_rate.is_finite() {
+            diags.push(Diagnostic::new(&p, "INVALID_PLAYBACK_RATE", "audio playback_rate must be > 0"));
         }
         if check_files && !Path::new(&audio.path).exists() {
             diags.push(Diagnostic::new(
@@ -230,6 +238,42 @@ fn validate_anim_color(val: &AnimatedColor, path: &str, diags: &mut Vec<Diagnost
     }
 }
 
+fn validate_paint_fill(fill: &Option<PaintFill>, path: &str, diags: &mut Vec<Diagnostic>) {
+    let Some(fill) = fill else {
+        return;
+    };
+    match fill {
+        PaintFill::Solid { color } => validate_anim_color(color, path, diags),
+        PaintFill::LinearGradient { stops, .. }
+        | PaintFill::RadialGradient { stops, .. }
+        | PaintFill::SweepGradient { stops, .. } => {
+            if stops.len() < 2 {
+                diags.push(Diagnostic::new(
+                    path,
+                    "INVALID_GRADIENT_STOPS",
+                    "gradient requires at least 2 stops",
+                ));
+            }
+            for (i, s) in stops.iter().enumerate() {
+                if !s.offset.is_finite() || s.offset < 0.0 || s.offset > 1.0 {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.stops[{i}].offset"),
+                        "INVALID_GRADIENT_OFFSET",
+                        "gradient stop offset must be within [0.0, 1.0]",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn validate_stroke(stroke: &Option<StrokeSpec>, path: &str, diags: &mut Vec<Diagnostic>) {
+    if let Some(s) = stroke {
+        validate_anim_color(&s.color, &format!("{path}.color"), diags);
+        validate_anim_num(&s.width, &format!("{path}.width"), diags);
+    }
+}
+
 fn validate_layer(
     layer: &LayerNode,
     path: &str,
@@ -256,10 +300,43 @@ fn validate_layer(
         &format!("{path}.transform.rotation_deg"),
         diags,
     );
+    validate_anim_num(&layer.transform.anchor_x, &format!("{path}.transform.anchor_x"), diags);
+    validate_anim_num(&layer.transform.anchor_y, &format!("{path}.transform.anchor_y"), diags);
     validate_anim_num(&layer.transform.opacity, &format!("{path}.transform.opacity"), diags);
 
     if let Some(f) = &layer.filter {
         validate_anim_num(&f.blur_sigma, &format!("{path}.filter.blur_sigma"), diags);
+    }
+    if let Some(clip) = &layer.clip {
+        match clip {
+            ClipSpec::Rect { width, height, .. } => {
+                if !width.is_finite() || !height.is_finite() || *width <= 0.0 || *height <= 0.0 {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.clip"),
+                        "INVALID_CLIP",
+                        "rect clip width and height must be > 0",
+                    ));
+                }
+            }
+            ClipSpec::Circle { radius, .. } => {
+                if !radius.is_finite() || *radius <= 0.0 {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.clip"),
+                        "INVALID_CLIP",
+                        "circle clip radius must be > 0",
+                    ));
+                }
+            }
+            ClipSpec::SvgPath { d } => {
+                if d.trim().is_empty() {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.clip"),
+                        "EMPTY_SVG_PATH",
+                        "svg_path clip d cannot be empty",
+                    ));
+                }
+            }
+        }
     }
 
     match &layer.kind {
@@ -272,25 +349,15 @@ fn validate_layer(
             validate_anim_num(width, &format!("{path}.width"), diags);
             validate_anim_num(height, &format!("{path}.height"), diags);
             validate_anim_num(radius, &format!("{path}.radius"), diags);
-            if let Some(PaintFill::Solid { color }) = fill {
-                validate_anim_color(color, &format!("{path}.fill"), diags);
-            }
-            if let Some(s) = stroke {
-                validate_anim_color(&s.color, &format!("{path}.stroke.color"), diags);
-                validate_anim_num(&s.width, &format!("{path}.stroke.width"), diags);
-            }
+            validate_paint_fill(fill, &format!("{path}.fill"), diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), diags);
         }
         LayerKind::Circle { radius, fill, stroke } => {
             validate_anim_num(radius, &format!("{path}.radius"), diags);
-            if let Some(PaintFill::Solid { color }) = fill {
-                validate_anim_color(color, &format!("{path}.fill"), diags);
-            }
-            if let Some(s) = stroke {
-                validate_anim_color(&s.color, &format!("{path}.stroke.color"), diags);
-                validate_anim_num(&s.width, &format!("{path}.stroke.width"), diags);
-            }
+            validate_paint_fill(fill, &format!("{path}.fill"), diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), diags);
         }
-        LayerKind::Polygon { points, .. } => {
+        LayerKind::Polygon { points, fill, stroke, .. } => {
             if points.len() < 2 {
                 diags.push(Diagnostic::new(
                     format!("{path}.points"),
@@ -298,8 +365,10 @@ fn validate_layer(
                     "polygon/polyline requires at least 2 points",
                 ));
             }
+            validate_paint_fill(fill, &format!("{path}.fill"), diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), diags);
         }
-        LayerKind::Path { d, .. } => {
+        LayerKind::Path { d, fill, stroke } => {
             if d.trim().is_empty() {
                 diags.push(Diagnostic::new(
                     format!("{path}.d"),
@@ -307,8 +376,10 @@ fn validate_layer(
                     "path d cannot be empty",
                 ));
             }
+            validate_paint_fill(fill, &format!("{path}.fill"), diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), diags);
         }
-        LayerKind::Text { font_size, color, runs, .. } => {
+        LayerKind::Text { font_size, color, runs, stroke, .. } => {
             if *font_size <= 0.0 {
                 diags.push(Diagnostic::new(
                     format!("{path}.font_size"),
@@ -317,6 +388,7 @@ fn validate_layer(
                 ));
             }
             validate_anim_color(color, &format!("{path}.color"), diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), diags);
             for (i, r) in runs.iter().enumerate() {
                 if r.font_size <= 0.0 {
                     diags.push(Diagnostic::new(
@@ -326,6 +398,7 @@ fn validate_layer(
                     ));
                 }
                 validate_anim_color(&r.color, &format!("{path}.runs[{i}].color"), diags);
+                validate_stroke(&r.stroke, &format!("{path}.runs[{i}].stroke"), diags);
             }
         }
         LayerKind::Image { asset_id, width, height, radius, .. } => {
