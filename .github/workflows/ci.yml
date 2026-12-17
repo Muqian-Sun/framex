@@ -40,7 +40,7 @@ jobs:
           FF8_PREFIX="$(brew --prefix ffmpeg@8)"
           echo "$FF8_PREFIX/bin" >> $GITHUB_PATH
           echo "PKG_CONFIG_PATH=$FF8_PREFIX/lib/pkgconfig" >> $GITHUB_ENV
-          echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,$FF8_PREFIX/lib" >> $GITHUB_ENV
+          echo "RUSTFLAGS=-L native=$FF8_PREFIX/lib -C link-arg=-Wl,-rpath,$FF8_PREFIX/lib" >> $GITHUB_ENV
 
       - name: Install FFmpeg 8.1 shared dev & system deps (Linux headless)
         if: runner.os == 'Linux'
