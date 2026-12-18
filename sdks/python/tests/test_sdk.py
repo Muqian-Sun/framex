@@ -456,87 +456,141 @@ class TestFramexPythonSdk(unittest.TestCase):
                 self.assertEqual(res["frames_rendered"], 12)
                 self.assertTrue(out_mp4.is_file() and out_mp4.stat().st_size > 2000)
 
-    def test_phase_ab_25d_multiplane_scene3d_obj_and_project3d(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="framex-py-3d-") as td:
+    def test_multiplane_25d_preserve3d_dof_and_light25d(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="framex-py-25d-") as td:
             tmp = Path(td)
-            obj_path = tmp / "pyramid.obj"
-            obj_path.write_text(
-                "\n".join(
-                    [
-                        "v 0.0 1.0 0.0",
-                        "v -0.9 -0.6 0.9",
-                        "v 0.9 -0.6 0.9",
-                        "v 0.0 -0.6 -0.9",
-                        "f 1 2 3",
-                        "f 1 3 4",
-                        "f 1 4 2",
-                        "f 2 4 3",
-                    ]
-                ),
-                encoding="utf-8",
-            )
-            bad_glb = tmp / "corrupt.glb"
-            bad_glb.write_bytes(b"glTF\x02\x00\x00\x00\x10\x00\x00\x00bad!")
-
-            center_2d = framex.project_3d(
-                (0.0, 0.0, 0.0),
-                camera={"position": (0.0, 0.0, 5.0), "target": (0.0, 0.0, 0.0), "fov": 45.0},
-                viewport={"width": 640.0, "height": 360.0},
-            )
-            self.assertTrue(center_2d["visible"])
-            self.assertAlmostEqual(center_2d["x"], 320.0, places=3)
-            self.assertAlmostEqual(center_2d["y"], 180.0, places=3)
-
             with FramexSession() as session:
-                bad_comp = Composition("bad3d", 320, 180, 30, 5, session=session).model_3d("bad", bad_glb)
-                with self.assertRaises(FramexError) as ctx:
-                    bad_comp.validate()
-                self.assertTrue(any(d.code == "INVALID_MODEL3D_ASSET" for d in ctx.exception.diagnostics))
-
                 comp = (
-                    Composition("PyPhaseAB3d", 640, 360, 30, 10, background="#090F1D", session=session)
-                    .model_3d("pyr", obj_path)
+                    Composition("PyMultiplane25d", 640, 360, 30, 10, background="#090F1D", session=session)
                     .preserve_3d(True)
                     .light_25d(direction=(-0.4, -0.6, 1.0), ambient=0.65, diffuse=0.45)
                     .camera(x=anim.interpolate([0, 9], [-20, 20]), perspective=800, focus_z=0, aperture=0.01)
                 )
                 with comp.sequence(0, 10) as s:
                     s.rect(
-                        x=40,
+                        x=250,
                         y=80,
                         z=-80,
-                        width=130,
+                        width=140,
                         height=180,
-                        anchor_x=65,
+                        anchor_x=70,
                         anchor_y=90,
                         rotate_y=anim.interpolate([0, 9], [0, 180]),
                         backface_culling=True,
                         fill="#22C55E",
                     )
-                    s.scene_3d(
-                        x=160,
-                        y=0,
-                        width=480,
-                        height=360,
-                        camera={"position": (0.0, 0.5, 4.8), "target": (0.0, 0.0, 0.0), "fov": 42.0},
-                        contact_shadow=True,
-                        nodes=[
-                            {
-                                "id": "pyr_node",
-                                "kind": "model",
-                                "asset_id": "pyr",
-                                "rotation": (0.0, anim.interpolate([0, 9], [0.0, 90.0]), 0.0),
-                                "material_override": {"base_color": "#38BDF8", "metallic": 0.7, "roughness": 0.25},
-                            }
-                        ],
+                    s.rect(
+                        x=250,
+                        y=80,
+                        z=-80,
+                        width=140,
+                        height=180,
+                        anchor_x=70,
+                        anchor_y=90,
+                        rotate_y=anim.interpolate([0, 9], [180, 360]),
+                        backface_culling=True,
+                        fill="#EC4899",
                     )
                 comp.validate()
-                out_mp4 = tmp / "py_3d.mp4"
+                out_mp4 = tmp / "py_25d.mp4"
                 res = comp.render(
                     [{"path": out_mp4, "codec": "h264", "encoder": "software", "preset": "ultrafast"}]
                 )
                 self.assertEqual(res["frames_rendered"], 10)
-                self.assertTrue(out_mp4.is_file() and out_mp4.stat().st_size > 2000)
+                self.assertTrue(out_mp4.is_file() and out_mp4.stat().st_size > 1000)
+
+    def test_m1_taffy_layout_text_extras_measure_fit_and_inspect(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="framex-py-m1-") as td:
+            tmp = Path(td)
+            with FramexSession() as session:
+                m = framex.measure_text(
+                    "Framex Native Taffy Layout Engine Headline",
+                    font_size=28,
+                    font_weight=700,
+                    max_width=160,
+                    session=session,
+                )
+                self.assertGreaterEqual(m["line_count"], 2)
+                self.assertGreater(m["height"], 40.0)
+
+                fitted = framex.fit_text(
+                    "Auto-Fit Hero Headline",
+                    target_width=220.0,
+                    min_font_size=10.0,
+                    max_font_size=96.0,
+                    font_weight=700,
+                    session=session,
+                )
+                self.assertTrue(fitted["fits"])
+                self.assertLessEqual(fitted["metrics"]["max_intrinsic_width"], 220.5)
+
+                comp = Composition("PyM1Layout", 640, 360, 30, 8, background="#0F172A", session=session)
+                with comp.sequence(0, 8) as s:
+                    with s.flex(
+                        id="root_flex",
+                        x=24,
+                        y=24,
+                        width=592,
+                        height=312,
+                        direction="column",
+                        padding=(16, 20),
+                        gap=14,
+                        radius=16,
+                        fill="#1E293B",
+                    ) as f:
+                        f.text(
+                            id="hero_title",
+                            text="Auto-Fit Hero Headline",
+                            font_size=fitted["font_size"],
+                            font_weight=700,
+                            italic=True,
+                            decoration="underline",
+                            color="#0F172A",
+                            background_color="#FACC15",
+                        )
+                        with f.grid(
+                            id="kpi_grid",
+                            width="100%",
+                            columns="repeat(2, 1fr)",
+                            rows="1fr 1fr",
+                            gap=12,
+                            layout={"flex_grow": 1},
+                        ) as g:
+                            g.rect(id="card_span", fill="#38BDF8", radius=10, layout={"grid_column": "1 / span 2"})
+                            g.rect(id="card_l", fill="#22C55E", radius=10)
+                            g.rect(id="card_r", fill="#EC4899", radius=10)
+
+                comp.validate()
+                report = comp.inspect_layout([0])
+                nodes = {n["id"]: n for n in report["frames"][0]["nodes"]}
+                self.assertGreater(nodes["card_span"]["width"], nodes["card_l"]["width"] * 1.8)
+                self.assertGreater(nodes["card_r"]["x"], nodes["card_l"]["x"] + nodes["card_l"]["width"] + 10.0)
+                self.assertEqual(len(report["frames"][0]["warnings"]), 0)
+
+                still_out = tmp / "py_m1_layout.png"
+                st = comp.still(still_out, frame=0)
+                self.assertTrue(still_out.is_file() and st["bytes"] > 1500)
+
+                bad_comp = Composition("PyM1Diag", 320, 180, 30, 4, background="#000000", session=session)
+                with bad_comp.sequence(0, 4) as s:
+                    s.text(
+                        id="trunc_lbl",
+                        x=10,
+                        y=10,
+                        text="Very Long Headline That Exceeds Single Line Max Lines",
+                        max_width=120,
+                        font_size=24,
+                        max_lines=1,
+                        ellipsis="...",
+                    )
+                    with s.flex(id="tiny_box", x=10, y=60, width=80, height=40) as f:
+                        f.rect(id="big_child", width=120, height=60, fill="#FFF", layout={"flex_shrink": 0})
+                    s.rect(id="off_rect", x=300, y=10, width=60, height=30, fill="#F00")
+                diag_rep = bad_comp.inspect_layout([0])
+                codes = {w["code"] for w in diag_rep["frames"][0]["warnings"]}
+                self.assertIn("TEXT_TRUNCATED", codes)
+                self.assertIn("CONTENT_OVERFLOW", codes)
+                self.assertIn("OUT_OF_CANVAS", codes)
 
 
 if __name__ == "__main__":

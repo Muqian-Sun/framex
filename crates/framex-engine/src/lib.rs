@@ -18,8 +18,9 @@ use framex_media::{
     MediaError, MixedAudio, VideoDecoderPool, VideoStreamEncoder,
 };
 use framex_render::{
-    compose_grid_png, encode_rgba_png, probe_gpu, validate_scene_lotties, validate_scene_models_3d,
-    validate_scene_sksl, ActiveBackend, AssetPool, DecodedVideoFrame, RenderError, RenderSession,
+    compose_grid_png, encode_rgba_png, fit_text_size, inspect_scene_layout, measure_text_metrics,
+    probe_gpu, validate_scene_lotties, validate_scene_sksl, ActiveBackend, AssetPool,
+    DecodedVideoFrame, RenderError, RenderSession,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -163,15 +164,6 @@ fn asset_fingerprint(scene: &SceneDocument, cache_budget_mb: usize) -> String {
             .unwrap_or(0);
         parts.push(format!("lot:{}={}@{}", lot.id, lot.path, mtime));
     }
-    for m3 in &scene.models_3d {
-        let mtime = fs::metadata(&m3.path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        parts.push(format!("m3d:{}={}@{}", m3.id, m3.path, mtime));
-    }
     for font in &scene.fonts {
         let mtime = fs::metadata(&font.path)
             .and_then(|m| m.modified())
@@ -208,9 +200,174 @@ pub fn validate_document(scene: &SceneDocument, check_files: bool) -> Vec<Diagno
     diags.extend(validate_scene_sksl(scene));
     if check_files {
         diags.extend(validate_scene_lotties(scene));
-        diags.extend(validate_scene_models_3d(scene));
     }
     diags
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn measure_text(
+    fonts: &[FontAsset],
+    text: &str,
+    runs: &[TextRunSpec],
+    max_width: Option<f32>,
+    line_height: Option<f32>,
+    font_family: &str,
+    font_size: f32,
+    font_weight: i32,
+    italic: bool,
+    letter_spacing: f32,
+    max_lines: Option<usize>,
+    ellipsis: Option<&str>,
+) -> Result<TextMetrics, EngineError> {
+    let mut diags = Vec::new();
+    if !font_size.is_finite() || font_size <= 0.0 {
+        diags.push(Diagnostic::new(
+            "measure_text.font_size",
+            "INVALID_FONT_SIZE",
+            "font_size must be finite and > 0",
+        ));
+    }
+    if let Some(mw) = max_width {
+        if !mw.is_finite() || mw <= 0.0 {
+            diags.push(Diagnostic::new(
+                "measure_text.max_width",
+                "INVALID_MAX_WIDTH",
+                "max_width must be finite and > 0",
+            ));
+        }
+    }
+    if let Some(lh) = line_height {
+        if !lh.is_finite() || lh <= 0.0 {
+            diags.push(Diagnostic::new(
+                "measure_text.line_height",
+                "INVALID_LINE_HEIGHT",
+                "line_height must be finite and > 0",
+            ));
+        }
+    }
+    for (i, font) in fonts.iter().enumerate() {
+        if !Path::new(&font.path).exists() {
+            diags.push(Diagnostic::new(
+                format!("measure_text.fonts[{i}]"),
+                "MISSING_ASSET_FILE",
+                format!("font file does not exist: {}", font.path),
+            ));
+        }
+    }
+    if !diags.is_empty() {
+        return Err(EngineError::Validation(diags));
+    }
+    Ok(measure_text_metrics(
+        fonts,
+        text,
+        runs,
+        max_width,
+        line_height,
+        font_family,
+        font_size,
+        font_weight,
+        italic,
+        letter_spacing,
+        max_lines,
+        ellipsis,
+    )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fit_text(
+    fonts: &[FontAsset],
+    text: &str,
+    target_width: f32,
+    target_height: Option<f32>,
+    min_font_size: f32,
+    max_font_size: f32,
+    font_family: &str,
+    font_weight: i32,
+    italic: bool,
+    letter_spacing: f32,
+    line_height_ratio: Option<f32>,
+    max_lines: Option<usize>,
+    ellipsis: Option<&str>,
+) -> Result<FitTextResult, EngineError> {
+    let mut diags = Vec::new();
+    if !target_width.is_finite() || target_width <= 0.0 {
+        diags.push(Diagnostic::new(
+            "fit_text.target_width",
+            "INVALID_TARGET_SIZE",
+            "target_width must be finite and > 0",
+        ));
+    }
+    if let Some(th) = target_height {
+        if !th.is_finite() || th <= 0.0 {
+            diags.push(Diagnostic::new(
+                "fit_text.target_height",
+                "INVALID_TARGET_SIZE",
+                "target_height must be finite and > 0",
+            ));
+        }
+    }
+    if !min_font_size.is_finite()
+        || !max_font_size.is_finite()
+        || min_font_size <= 0.0
+        || max_font_size < min_font_size
+    {
+        diags.push(Diagnostic::new(
+            "fit_text.font_size_range",
+            "INVALID_FONT_SIZE",
+            "require 0 < min_font_size <= max_font_size",
+        ));
+    }
+    for (i, font) in fonts.iter().enumerate() {
+        if !Path::new(&font.path).exists() {
+            diags.push(Diagnostic::new(
+                format!("fit_text.fonts[{i}]"),
+                "MISSING_ASSET_FILE",
+                format!("font file does not exist: {}", font.path),
+            ));
+        }
+    }
+    if !diags.is_empty() {
+        return Err(EngineError::Validation(diags));
+    }
+    Ok(fit_text_size(
+        fonts,
+        text,
+        target_width,
+        target_height,
+        min_font_size,
+        max_font_size,
+        font_family,
+        font_weight,
+        italic,
+        letter_spacing,
+        line_height_ratio,
+        max_lines,
+        ellipsis,
+    )?)
+}
+
+pub fn inspect_layout_with_cache(
+    scene: &SceneDocument,
+    frames: &[u32],
+    asset_cache: Option<&mut SessionAssetCache>,
+) -> Result<LayoutInspectResult, EngineError> {
+    let diags = validate_document(scene, true);
+    if !diags.is_empty() {
+        return Err(EngineError::Validation(diags));
+    }
+    for &f in frames {
+        if f >= scene.total_frames {
+            return Err(EngineError::Other(format!(
+                "frame {f} out of bounds [0, {})",
+                scene.total_frames
+            )));
+        }
+    }
+    let assets = match asset_cache {
+        Some(cache) => cache.get_or_load(scene, 64)?,
+        None => AssetPool::load(scene, 64)?,
+    };
+    Ok(inspect_scene_layout(scene, frames, &assets))
 }
 
 type FrameSamples = Vec<(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)>;
@@ -1789,6 +1946,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(90.0),
@@ -1822,6 +1980,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Video {
                         asset_id: va.id,
                         width: AnimatedNumber::constant(160.0),
@@ -2032,6 +2191,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
@@ -2055,6 +2215,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
@@ -2126,6 +2287,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Video {
                         asset_id: "shared".into(),
                         width: AnimatedNumber::constant(160.0),
@@ -2155,6 +2317,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Video {
                         asset_id: "shared".into(),
                         width: AnimatedNumber::constant(160.0),
@@ -2282,6 +2445,7 @@ mod tests {
                 matte: None,
                 motion_blur: None,
                 receive_light: true,
+            layout: None,
                 kind: LayerKind::Rect {
                     width: AnimatedNumber::constant(80.0),
                     height: AnimatedNumber::constant(80.0),
@@ -2478,6 +2642,7 @@ mod tests {
             matte: None,
             motion_blur: mb,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(20.0),
                 height: AnimatedNumber::constant(30.0),
@@ -2588,167 +2753,5 @@ mod tests {
         .unwrap();
         assert_eq!(res.frames_rendered, 10);
         assert!(res.outputs[0].bytes > 1000);
-    }
-
-    #[test]
-    fn p2_6_scene3d_live_video_texture_on_3d_device_screen() {
-        let dir = tempdir().unwrap();
-        // 10-frame clip: f0..5 red, f5..10 green
-        let src_clip = SceneDocument {
-            id: "screen-clip".into(),
-            width: 320,
-            height: 180,
-            fps: 30.0,
-            total_frames: 10,
-            background: Some(ColorRgba::BLACK),
-            layers: vec![
-                LayerNode {
-                    id: "red".into(),
-                    from: 0,
-                    duration: 5,
-                    kind: LayerKind::Rect {
-                        width: AnimatedNumber::constant(320.0),
-                        height: AnimatedNumber::constant(180.0),
-                        radius: AnimatedNumber::constant(0.0),
-                        fill: Some(PaintFill::Solid {
-                            color: AnimatedColor::solid(ColorRgba::new(235, 25, 25, 255)),
-                        }),
-                        stroke: None,
-                    },
-                    ..Default::default()
-                },
-                LayerNode {
-                    id: "green".into(),
-                    from: 5,
-                    duration: 5,
-                    kind: LayerKind::Rect {
-                        width: AnimatedNumber::constant(320.0),
-                        height: AnimatedNumber::constant(180.0),
-                        radius: AnimatedNumber::constant(0.0),
-                        fill: Some(PaintFill::Solid {
-                            color: AnimatedColor::solid(ColorRgba::new(25, 235, 35, 255)),
-                        }),
-                        stroke: None,
-                    },
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        let clip_mp4 = dir.path().join("screen_src.mp4");
-        render_video::<fn(ProgressEvent)>(
-            &src_clip,
-            &RenderOptions {
-                scale: 1.0,
-                start_frame: None,
-                end_frame: None,
-                backend: BackendPreference::Cpu,
-                workers: Some(2),
-                chunks: Some(1),
-                muted: true,
-                cache_budget_mb: Some(32),
-                outputs: vec![OutputSpec {
-                    output_path: clip_mp4.to_string_lossy().into(),
-                    codec: VideoCodec::H264,
-                    encoder: EncoderPreference::Software,
-                    alpha: false,
-                    width: None,
-                    height: None,
-                    crop: None,
-                    bitrate: None,
-                    crf: Some(16),
-                    gop: Some(2),
-                    preset: Some("ultrafast".into()),
-                    audio_bitrate: None,
-                    audio_sample_rate: None,
-                }],
-            },
-            None,
-        )
-        .unwrap();
-
-        let scene3d_video = SceneDocument {
-            id: "device3d-video".into(),
-            width: 320,
-            height: 180,
-            fps: 30.0,
-            total_frames: 10,
-            background: Some(ColorRgba::new(10, 12, 18, 255)),
-            videos: vec![VideoAsset {
-                id: "screen_vid".into(),
-                path: clip_mp4.to_string_lossy().into(),
-            }],
-            layers: vec![LayerNode {
-                id: "device_3d".into(),
-                from: 0,
-                duration: 10,
-                kind: LayerKind::Scene3d {
-                    width: AnimatedNumber::constant(320.0),
-                    height: AnimatedNumber::constant(180.0),
-                    camera: Camera3dSpec {
-                        position: AnimatedPoint3::constant(0.0, 0.0, 3.8),
-                        target: AnimatedPoint3::constant(0.0, 0.0, 0.0),
-                        ..Default::default()
-                    },
-                    ambient_color: AnimatedColor::solid(ColorRgba::WHITE),
-                    ambient_intensity: AnimatedNumber::constant(0.9),
-                    environment_intensity: AnimatedNumber::constant(0.2),
-                    lights: vec![],
-                    contact_shadow: None,
-                    msaa: 4,
-                    nodes: vec![Node3dSpec {
-                        id: "slab".into(),
-                        visible: true,
-                        transform: Transform3dSpec {
-                            rotation_deg: AnimatedPoint3::constant(0.0, 18.0, 0.0),
-                            ..Default::default()
-                        },
-                        kind: Node3dKind::Mesh {
-                            geometry: Geometry3dSpec::Box {
-                                width: AnimatedNumber::constant(2.0),
-                                height: AnimatedNumber::constant(2.0),
-                                depth: AnimatedNumber::constant(0.2),
-                                radius: AnimatedNumber::constant(0.08),
-                            },
-                            material: Material3dSpec {
-                                base_color: AnimatedColor::solid(ColorRgba::new(40, 45, 55, 255)),
-                                metallic: AnimatedNumber::constant(0.8),
-                                roughness: AnimatedNumber::constant(0.3),
-                                ..Default::default()
-                            },
-                            front_material: Some(Material3dSpec {
-                                base_color: AnimatedColor::solid(ColorRgba::WHITE),
-                                metallic: AnimatedNumber::constant(0.0),
-                                roughness: AnimatedNumber::constant(0.6),
-                                texture_asset_id: Some("screen_vid".into()),
-                                ..Default::default()
-                            }),
-                        },
-                        children: vec![],
-                    }],
-                },
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-
-        assert!(validate_document(&scene3d_video, true).is_empty());
-        let assets = AssetPool::load(&scene3d_video, 32).unwrap();
-        let mut session = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, assets).unwrap();
-        let mut vpool = VideoDecoderPool::new(&scene3d_video.videos);
-
-        let e1 = evaluate_frame(&scene3d_video, 1);
-        let vf1 = fetch_video_frames_for_eval(&e1, &mut vpool).unwrap();
-        assert_eq!(vf1.len(), 1, "collect_video_requests must prefetch 3D screen video texture");
-        let px1 = session.render_to_rgba(&e1, &vf1, false).unwrap();
-
-        let e8 = evaluate_frame(&scene3d_video, 8);
-        let vf8 = fetch_video_frames_for_eval(&e8, &mut vpool).unwrap();
-        let px8 = session.render_to_rgba(&e8, &vf8, false).unwrap();
-
-        let c1 = &px1[(90 * 320 + 160) * 4..(90 * 320 + 160) * 4 + 4];
-        let c8 = &px8[(90 * 320 + 160) * 4..(90 * 320 + 160) * 4 + 4];
-        assert!(c1[0] > c1[1] + 50, "frame 1 3D device screen must play red video: {c1:?}");
-        assert!(c8[1] > c8[0] + 50, "frame 8 3D device screen must advance to green video: {c8:?}");
     }
 }

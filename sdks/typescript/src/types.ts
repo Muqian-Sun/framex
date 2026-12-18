@@ -77,11 +77,6 @@ export interface AnimatedPoint3 {
   z: AnimatedNumber;
 }
 
-export interface Model3dAsset {
-  id: string;
-  path: string;
-}
-
 export interface CornerPinSpec {
   src?: [Point2, Point2, Point2, Point2] | null;
   dst: [AnimatedPoint2, AnimatedPoint2, AnimatedPoint2, AnimatedPoint2];
@@ -257,15 +252,110 @@ export interface StrokeSpec {
 }
 
 export type TextAlign = 'left' | 'center' | 'right';
+export type TextDecoration = 'none' | 'underline' | 'line_through' | 'overline';
 export type FitMode = 'contain' | 'cover' | 'fill';
 export type VideoOverflow = 'hold' | 'loop' | 'transparent';
+
+export type LayoutDisplay = 'flex' | 'grid';
+export type FlexDirection = 'row' | 'column' | 'row_reverse' | 'column_reverse';
+export type FlexWrap = 'no_wrap' | 'wrap' | 'wrap_reverse';
+export type LayoutAlignItems =
+  | 'normal'
+  | 'start'
+  | 'end'
+  | 'flex_start'
+  | 'flex_end'
+  | 'center'
+  | 'baseline'
+  | 'stretch';
+export type LayoutAlignContent =
+  | 'normal'
+  | 'start'
+  | 'end'
+  | 'flex_start'
+  | 'flex_end'
+  | 'center'
+  | 'stretch'
+  | 'space_between'
+  | 'space_evenly'
+  | 'space_around';
+export type LayoutPosition = 'relative' | 'absolute';
+
+export type LayoutLength =
+  | { unit: 'auto' }
+  | { unit: 'px'; value: AnimatedNumber }
+  | { unit: 'percent'; value: AnimatedNumber };
+
+export interface LayoutEdges {
+  top?: LayoutLength;
+  right?: LayoutLength;
+  bottom?: LayoutLength;
+  left?: LayoutLength;
+}
+
+export type LayoutTrackMin =
+  | { unit: 'auto' }
+  | { unit: 'min_content' }
+  | { unit: 'max_content' }
+  | { unit: 'px'; value: number }
+  | { unit: 'percent'; value: number };
+
+export type LayoutTrackMax =
+  | { unit: 'auto' }
+  | { unit: 'min_content' }
+  | { unit: 'max_content' }
+  | { unit: 'px'; value: number }
+  | { unit: 'percent'; value: number }
+  | { unit: 'fr'; value: number };
+
+export type LayoutTrack =
+  | { unit: 'auto' }
+  | { unit: 'px'; value: number }
+  | { unit: 'percent'; value: number }
+  | { unit: 'fr'; value: number }
+  | { unit: 'min_content' }
+  | { unit: 'max_content' }
+  | { unit: 'min_max'; min: LayoutTrackMin; max: LayoutTrackMax };
+
+export type GridPlacementSpec =
+  | { kind: 'auto' }
+  | { kind: 'line'; index: number }
+  | { kind: 'span'; count: number };
+
+export interface GridLineSpec {
+  start?: GridPlacementSpec;
+  end?: GridPlacementSpec;
+}
+
+export interface LayoutItemSpec {
+  width?: LayoutLength;
+  height?: LayoutLength;
+  min_width?: LayoutLength;
+  max_width?: LayoutLength;
+  min_height?: LayoutLength;
+  max_height?: LayoutLength;
+  margin?: LayoutEdges;
+  flex_grow?: number;
+  flex_shrink?: number;
+  flex_basis?: LayoutLength;
+  align_self?: LayoutAlignItems | null;
+  justify_self?: LayoutAlignItems | null;
+  position?: LayoutPosition;
+  inset?: LayoutEdges;
+  aspect_ratio?: number | null;
+  grid_column?: GridLineSpec;
+  grid_row?: GridLineSpec;
+}
 
 export interface TextRunSpec {
   text: AnimatedString;
   font_family: string;
   font_size: number;
   font_weight?: number;
+  italic?: boolean;
   color: AnimatedColor;
+  background_color?: AnimatedColor | null;
+  decoration?: TextDecoration;
   letter_spacing?: number;
   stroke?: StrokeSpec | null;
 }
@@ -326,127 +416,6 @@ export interface Light25dSpec {
   specular?: AnimatedNumber;
   shininess?: AnimatedNumber;
   color?: AnimatedColor;
-}
-
-export interface Camera3dSpec {
-  position?: AnimatedPoint3;
-  target?: AnimatedPoint3;
-  up?: Point3;
-  fov_deg?: AnimatedNumber;
-  near?: number;
-  far?: number;
-}
-
-export type Light3dSpec =
-  | {
-      kind: 'directional';
-      direction: AnimatedPoint3;
-      color?: AnimatedColor;
-      intensity?: AnimatedNumber;
-    }
-  | {
-      kind: 'point';
-      position: AnimatedPoint3;
-      color?: AnimatedColor;
-      intensity?: AnimatedNumber;
-      range?: AnimatedNumber;
-    };
-
-export interface ContactShadowSpec {
-  y?: number;
-  opacity?: number;
-  scale?: number;
-  blur?: number;
-  max_height?: number;
-  color?: ColorRgba;
-}
-
-export interface Transform3dSpec {
-  position?: AnimatedPoint3;
-  rotation_deg?: AnimatedPoint3;
-  scale?: AnimatedPoint3;
-  pivot?: AnimatedPoint3;
-}
-
-export interface Material3dSpec {
-  base_color?: AnimatedColor;
-  metallic?: AnimatedNumber;
-  roughness?: AnimatedNumber;
-  emissive?: AnimatedColor;
-  emissive_intensity?: AnimatedNumber;
-  opacity?: AnimatedNumber;
-  double_sided?: boolean;
-  texture_asset_id?: string | null;
-  video_trim_start_sec?: number;
-  video_playback_rate?: number;
-  video_overflow?: VideoOverflow;
-  uv_scale?: [number, number];
-}
-
-export type Geometry3dSpec =
-  | {
-      shape: 'box';
-      width: AnimatedNumber;
-      height: AnimatedNumber;
-      depth: AnimatedNumber;
-      radius?: AnimatedNumber;
-    }
-  | { shape: 'sphere'; radius: AnimatedNumber; sectors?: number; stacks?: number }
-  | {
-      shape: 'cylinder';
-      radius_top: AnimatedNumber;
-      radius_bottom: AnimatedNumber;
-      height: AnimatedNumber;
-      sectors?: number;
-    }
-  | {
-      shape: 'torus';
-      radius: AnimatedNumber;
-      tube_radius: AnimatedNumber;
-      radial_segments?: number;
-      tubular_segments?: number;
-    }
-  | { shape: 'plane'; width: AnimatedNumber; height: AnimatedNumber }
-  | {
-      shape: 'extrude';
-      d: AnimatedString;
-      depth: AnimatedNumber;
-      bevel?: AnimatedNumber;
-      center?: boolean;
-      curve_scale?: number;
-    };
-
-export type Node3dKind =
-  | { kind: 'group' }
-  | {
-      kind: 'mesh';
-      geometry: Geometry3dSpec;
-      material?: Material3dSpec;
-      front_material?: Material3dSpec | null;
-    }
-  | {
-      kind: 'model';
-      asset_id: string;
-      animation_index?: number | null;
-      animation_time_sec?: AnimatedNumber | null;
-      playback_rate?: number;
-      loop_animation?: boolean;
-      material_override?: Material3dSpec | null;
-    };
-
-export interface Node3dSpec {
-  id: string;
-  visible?: boolean;
-  transform?: Transform3dSpec;
-  kind: Node3dKind;
-  children?: Node3dSpec[];
-}
-
-export interface ProjectedPoint2d {
-  x: number;
-  y: number;
-  depth: number;
-  visible: boolean;
 }
 
 export interface MotionBlurSpec {
@@ -522,12 +491,16 @@ export type LayerKind =
       font_family?: string;
       font_size?: number;
       font_weight?: number;
+      italic?: boolean;
       color?: AnimatedColor;
+      background_color?: AnimatedColor | null;
+      decoration?: TextDecoration;
       align?: TextAlign;
       letter_spacing?: number;
       stroke?: StrokeSpec | null;
       shadow?: DropShadowSpec | null;
       max_lines?: number | null;
+      ellipsis?: string | null;
     }
   | {
       type: 'image';
@@ -585,17 +558,26 @@ export type LayerKind =
       overflow?: VideoOverflow;
     }
   | {
-      type: 'scene3d';
-      width: AnimatedNumber;
-      height: AnimatedNumber;
-      camera?: Camera3dSpec;
-      ambient_color?: AnimatedColor;
-      ambient_intensity?: AnimatedNumber;
-      environment_intensity?: AnimatedNumber;
-      lights?: Light3dSpec[];
-      contact_shadow?: ContactShadowSpec | null;
-      msaa?: number;
-      nodes?: Node3dSpec[];
+      type: 'layout';
+      display?: LayoutDisplay;
+      width?: LayoutLength;
+      height?: LayoutLength;
+      padding?: LayoutEdges;
+      row_gap?: AnimatedNumber;
+      column_gap?: AnimatedNumber;
+      flex_direction?: FlexDirection;
+      flex_wrap?: FlexWrap;
+      justify_content?: LayoutAlignContent;
+      align_items?: LayoutAlignItems;
+      justify_items?: LayoutAlignItems;
+      align_content?: LayoutAlignContent;
+      grid_template_columns?: LayoutTrack[];
+      grid_template_rows?: LayoutTrack[];
+      radius?: AnimatedNumber;
+      fill?: PaintFill | null;
+      stroke?: StrokeSpec | null;
+      clip_content?: boolean;
+      children: LayerNode[];
     };
 
 export interface LayerNode {
@@ -611,6 +593,7 @@ export interface LayerNode {
   matte?: MatteSpec | null;
   motion_blur?: MotionBlurSpec | null;
   receive_light?: boolean;
+  layout?: LayoutItemSpec | null;
   kind: LayerKind;
 }
 
@@ -646,7 +629,6 @@ export interface SceneDocument {
   image_sequences: ImageSequenceAsset[];
   videos: Array<{ id: string; path: string }>;
   lotties: LottieAsset[];
-  models_3d?: Model3dAsset[];
   audio_tracks: AudioTrack[];
   frame_keys: Array<string | null> | null;
   layers: LayerNode[];
@@ -770,4 +752,46 @@ export interface RenderResult {
   elapsed_sec: number;
   fps: number;
   outputs: EncodedOutputInfo[];
+}
+
+export interface TextMetrics {
+  width: number;
+  height: number;
+  max_intrinsic_width: number;
+  min_intrinsic_width: number;
+  line_count: number;
+  did_exceed_max_lines: boolean;
+}
+
+export interface FitTextResult {
+  font_size: number;
+  metrics: TextMetrics;
+  fits: boolean;
+}
+
+export interface LayoutNodeRect {
+  id: string;
+  kind: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  clipped: boolean;
+}
+
+export interface LayoutWarning {
+  layer_id: string;
+  code: string;
+  message: string;
+  rect: [number, number, number, number];
+}
+
+export interface FrameLayoutReport {
+  frame: number;
+  nodes: LayoutNodeRect[];
+  warnings: LayoutWarning[];
+}
+
+export interface LayoutInspectResult {
+  frames: FrameLayoutReport[];
 }

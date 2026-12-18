@@ -626,28 +626,12 @@ test('TypeScript SDK P1 #6-#9: MeshWarp (CoonsPatch & Grid), ThorVG Lottie, Came
   }
 });
 
-test('TypeScript SDK Phase A+B: Multiplane 2.5D (preserve3d, card flip, DoF, light25d) & True 3D Scene3d + project3d', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-3d-'));
+test('TypeScript SDK Multiplane 2.5D: preserve3d, card flip, DoF, and light25d', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-25d-'));
   const session = new FramexSession();
   try {
-    const screenImg = path.join(tmp, 'screen.png');
-    await new Composition({ id: 'scr', width: 128, height: 128, fps: 30, totalFrames: 2, background: '#38BDF8', session })
-      .sequence(0, 2, (s) => {
-        s.circle({ x: 64, y: 64, radius: 42, fill: '#FACC15' });
-      })
-      .still(screenImg, { frame: 0 });
-
-    // project3d sanity check matches perspective camera projection
-    const centerProj = sdk.project3d([0, 0, 0], { position: [0, 0, 5], target: [0, 0, 0], fov: 45 }, { width: 640, height: 360 });
-    assert.equal(centerProj.visible, true);
-    assert.ok(Math.abs(centerProj.x - 320) < 1e-4 && Math.abs(centerProj.y - 180) < 1e-4);
-
-    const rightProj = sdk.project3d([1.2, 0.4, 0], { position: [0, 0, 5], target: [0, 0, 0], fov: 45 }, { width: 640, height: 360 });
-    assert.equal(rightProj.visible, true);
-    assert.ok(rightProj.x > 320 && rightProj.y < 180);
-
     const comp = new Composition({
-      id: 'TsPhaseAB3d',
+      id: 'TsMultiplane25d',
       width: 640,
       height: 360,
       fps: 30,
@@ -655,7 +639,6 @@ test('TypeScript SDK Phase A+B: Multiplane 2.5D (preserve3d, card flip, DoF, lig
       background: '#090F1D',
       session,
     })
-      .image('screen', screenImg)
       .preserve3d(true)
       .light25d({ direction: [-0.4, -0.6, 1.0], ambient: 0.65, diffuse: 0.45, specular: 0.3 })
       .camera({
@@ -667,8 +650,8 @@ test('TypeScript SDK Phase A+B: Multiplane 2.5D (preserve3d, card flip, DoF, lig
       .sequence(0, 12, (s) => {
         // Two-sided 2.5D card flip with backfaceCulling + anchorZ
         s.rect({
-          x: 40,
-          y: 70,
+          x: 250,
+          y: 80,
           z: -40,
           width: 140,
           height: 200,
@@ -680,8 +663,8 @@ test('TypeScript SDK Phase A+B: Multiplane 2.5D (preserve3d, card flip, DoF, lig
           fill: '#22C55E',
         });
         s.rect({
-          x: 40,
-          y: 70,
+          x: 250,
+          y: 80,
           z: -40,
           width: 140,
           height: 200,
@@ -692,53 +675,148 @@ test('TypeScript SDK Phase A+B: Multiplane 2.5D (preserve3d, card flip, DoF, lig
           backfaceCulling: true,
           fill: '#EC4899',
         });
-
-        // True 3D sub-scene: beveled 3D device slab + extruded SVG star + metallic torus + contact shadow
-        s.scene3d({
-          x: 180,
-          y: 0,
-          z: 40,
-          width: 460,
-          height: 360,
-          camera: { position: [0, 0.4, 5.2], target: [0, 0, 0], fov: 42 },
-          contactShadow: { y: -1.35, opacity: 0.4, blur: 1.4 },
-          nodes: [
-            {
-              id: 'device',
-              position: [-0.7, 0.1, 0],
-              rotation: [0, anim.interpolate([0, 11], [-28, 28]), 0],
-              geometry: { shape: 'box', width: 1.5, height: 2.2, depth: 0.18, radius: 0.08 },
-              material: { baseColor: '#1E293B', metallic: 0.85, roughness: 0.28 },
-              frontMaterial: { baseColor: '#FFFFFF', metallic: 0.05, roughness: 0.3, textureAssetId: 'screen' },
-            },
-            {
-              id: 'badge3d',
-              position: [1.0, 0.15, 0.2],
-              rotation: [anim.interpolate([0, 11], [-15, 15]), anim.interpolate([0, 11], [0, 60]), 0],
-              geometry: {
-                shape: 'extrude',
-                d: 'M 50 5 L 61 38 L 96 38 L 68 59 L 79 92 L 50 72 L 21 92 L 32 59 L 4 38 L 39 38 Z',
-                depth: 0.32,
-                bevel: 0.06,
-                curveScale: 0.016,
-              },
-              material: { baseColor: '#F59E0B', metallic: 0.9, roughness: 0.22 },
-            },
-          ],
-        });
       });
 
     await comp.validate();
-    const stillOut = path.join(tmp, 'scene3d_still.png');
+    const stillOut = path.join(tmp, 'multiplane_25d_still.png');
     const st = await comp.still(stillOut, { frame: 6 });
-    assert.ok(fs.existsSync(stillOut) && st.bytes > 2000);
+    assert.ok(fs.existsSync(stillOut) && st.bytes > 1000);
 
-    const outMp4 = path.join(tmp, 'phase_ab_3d.mp4');
+    const outMp4 = path.join(tmp, 'multiplane_25d.mp4');
     const res = await comp.render({
       outputs: [{ path: outMp4, codec: 'h264', encoder: { mode: 'software' }, preset: 'ultrafast' }],
     });
     assert.equal(res.frames_rendered, 12);
-    assert.ok(fs.existsSync(outMp4) && fs.statSync(outMp4).size > 2000);
+    assert.ok(fs.existsSync(outMp4) && fs.statSync(outMp4).size > 1000);
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('TypeScript SDK M1: Taffy Flexbox & CSS Grid auto-layout, text extras, measureText/fitText, and inspectLayout', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-m1-'));
+  const session = new FramexSession();
+  try {
+    // 1. Standalone measureText & fitText
+    const m = await sdk.measureText({
+      text: 'Framex Native Taffy Layout Engine Headline',
+      fontSize: 28,
+      fontWeight: 700,
+      maxWidth: 160,
+      session,
+    });
+    assert.ok(m.line_count >= 2 && m.height > 40, `expected wrapped lines: ${JSON.stringify(m)}`);
+
+    const fitted = await sdk.fitText({
+      text: 'Auto-Fit Hero Headline',
+      targetWidth: 220,
+      minFontSize: 10,
+      maxFontSize: 96,
+      fontWeight: 700,
+      session,
+    });
+    assert.equal(fitted.fits, true);
+    assert.ok(fitted.font_size > 10 && fitted.metrics.max_intrinsic_width <= 220.5);
+
+    // 2. Flex + Grid composition with text decorations, highlight pill & ellipsis
+    const comp = new Composition({
+      id: 'TsM1Layout',
+      width: 640,
+      height: 360,
+      fps: 30,
+      totalFrames: 10,
+      background: '#0F172A',
+      session,
+    }).sequence(0, 10, (s) => {
+      s.flex(
+        {
+          id: 'root_flex',
+          x: 24,
+          y: 24,
+          width: 592,
+          height: 312,
+          direction: 'column',
+          padding: [16, 20],
+          gap: 14,
+          radius: 16,
+          fill: '#1E293B',
+        },
+        (f) => {
+          f.text({
+            id: 'hero_title',
+            text: 'Auto-Fit Hero Headline',
+            fontSize: fitted.font_size,
+            fontWeight: 700,
+            italic: true,
+            decoration: 'underline',
+            color: '#0F172A',
+            backgroundColor: '#FACC15',
+          });
+          f.grid(
+            {
+              id: 'kpi_grid',
+              width: '100%',
+              columns: 'repeat(2, 1fr)',
+              rows: '1fr 1fr',
+              gap: 12,
+              layout: { flexGrow: 1 },
+            },
+            (g) => {
+              g.rect({ id: 'card_span', fill: '#38BDF8', radius: 10, layout: { gridColumn: '1 / span 2' } });
+              g.rect({ id: 'card_l', fill: '#22C55E', radius: 10 });
+              g.rect({ id: 'card_r', fill: '#EC4899', radius: 10 });
+            },
+          );
+        },
+      );
+    });
+
+    await comp.validate();
+    const report = await comp.inspectLayout([0]);
+    assert.equal(report.frames.length, 1);
+    const nodes = report.frames[0]!.nodes;
+    const spanCard = nodes.find((n) => n.id === 'card_span')!;
+    const leftCard = nodes.find((n) => n.id === 'card_l')!;
+    const rightCard = nodes.find((n) => n.id === 'card_r')!;
+    assert.ok(spanCard.width > leftCard.width * 1.8, 'gridColumn span 2 must span both columns');
+    assert.ok(rightCard.x > leftCard.x + leftCard.width + 10, 'gap=12 must separate left and right grid cards');
+    assert.equal(report.frames[0]!.warnings.length, 0);
+
+    const stillOut = path.join(tmp, 'm1_layout.png');
+    const st = await comp.still(stillOut, { frame: 0 });
+    assert.ok(fs.existsSync(stillOut) && st.bytes > 1500);
+
+    // 3. Overflow & truncation diagnostic detection
+    const badComp = new Composition({
+      id: 'TsM1Diag',
+      width: 320,
+      height: 180,
+      fps: 30,
+      totalFrames: 4,
+      background: '#000000',
+      session,
+    }).sequence(0, 4, (s) => {
+      s.text({
+        id: 'trunc_lbl',
+        x: 10,
+        y: 10,
+        text: 'Very Long Headline That Exceeds Single Line Max Lines',
+        maxWidth: 120,
+        fontSize: 24,
+        maxLines: 1,
+        ellipsis: '...',
+      });
+      s.flex({ id: 'tiny_box', x: 10, y: 60, width: 80, height: 40 }, (f) => {
+        f.rect({ id: 'big_child', width: 120, height: 60, fill: '#FFF', layout: { flexShrink: 0 } });
+      });
+      s.rect({ id: 'off_rect', x: 300, y: 10, width: 60, height: 30, fill: '#F00' });
+    });
+    const diagRep = await badComp.inspectLayout([0]);
+    const codes = new Set(diagRep.frames[0]!.warnings.map((w) => w.code));
+    assert.ok(codes.has('TEXT_TRUNCATED'));
+    assert.ok(codes.has('CONTENT_OVERFLOW'));
+    assert.ok(codes.has('OUT_OF_CANVAS'));
   } finally {
     await session.close();
     fs.rmSync(tmp, { recursive: true, force: true });

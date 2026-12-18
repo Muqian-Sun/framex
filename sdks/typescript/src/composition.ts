@@ -14,44 +14,50 @@ import type {
   AudioTrack,
   BackendPreference,
   BlendMode,
-  Camera3dSpec,
   CameraSpec,
   ClipSpec,
   ColorAdjustSpec,
   ColorInput,
   ColorOrAnim,
   ColorRgba,
-  ContactShadowSpec,
   CornerPinSpec,
   Diagnostic,
   DropShadowSpec,
   EasingSpec,
   Extrapolation,
   FitMode,
-  Geometry3dSpec,
+  FitTextResult,
+  FlexDirection,
+  FlexWrap,
   GradientStop,
+  GridLineSpec,
+  GridPlacementSpec,
   GridResult,
   HostProbeReport,
   ImageTileMode,
   LayerFilter,
   LayerNode,
+  LayoutAlignContent,
+  LayoutAlignItems,
+  LayoutEdges,
+  LayoutInspectResult,
+  LayoutItemSpec,
+  LayoutLength,
+  LayoutPosition,
+  LayoutTrack,
+  LayoutTrackMax,
+  LayoutTrackMin,
   Light25dSpec,
-  Light3dSpec,
-  Material3dSpec,
   MatteMode,
   MatteSpec,
   MeshWarpMode,
   MotionBlurSpec,
-  Node3dKind,
-  Node3dSpec,
   NumberOrAnim,
   OutlineFilterSpec,
   OutputSpec,
   PaintFill,
   Point2,
-  Point3,
   ProgressEvent,
-  ProjectedPoint2d,
   RenderOptions,
   RenderResult,
   SceneDocument,
@@ -66,8 +72,9 @@ import type {
   StrokeJoin,
   StrokeSpec,
   TextAlign,
+  TextDecoration,
+  TextMetrics,
   TextRunSpec,
-  Transform3dSpec,
   TransformSpec,
   VideoOverflow,
 } from './types.js';
@@ -320,107 +327,6 @@ export interface Light25dInput {
   color?: ColorOrAnim;
 }
 
-export interface Camera3dInput {
-  position?: Point3Input;
-  target?: Point3Input;
-  up?: Point3 | [number, number, number];
-  fov?: NumberOrAnim;
-  near?: number;
-  far?: number;
-}
-
-export type Light3dInput =
-  | {
-      kind: 'directional';
-      direction: Point3Input;
-      color?: ColorOrAnim;
-      intensity?: NumberOrAnim;
-    }
-  | {
-      kind: 'point';
-      position: Point3Input;
-      color?: ColorOrAnim;
-      intensity?: NumberOrAnim;
-      range?: NumberOrAnim;
-    };
-
-export interface ContactShadowInput {
-  y?: number;
-  opacity?: number;
-  scale?: number;
-  blur?: number;
-  maxHeight?: number;
-  color?: ColorInput;
-}
-
-export interface Material3dInput {
-  baseColor?: ColorOrAnim;
-  metallic?: NumberOrAnim;
-  roughness?: NumberOrAnim;
-  emissive?: ColorOrAnim;
-  emissiveIntensity?: NumberOrAnim;
-  opacity?: NumberOrAnim;
-  doubleSided?: boolean;
-  textureAssetId?: string;
-  videoTrimStartSec?: number;
-  videoPlaybackRate?: number;
-  videoOverflow?: VideoOverflow;
-  uvScale?: [number, number];
-}
-
-export type Geometry3dInput =
-  | {
-      shape: 'box';
-      width: NumberOrAnim;
-      height: NumberOrAnim;
-      depth: NumberOrAnim;
-      radius?: NumberOrAnim;
-    }
-  | { shape: 'sphere'; radius: NumberOrAnim; sectors?: number; stacks?: number }
-  | {
-      shape: 'cylinder';
-      radiusTop: NumberOrAnim;
-      radiusBottom: NumberOrAnim;
-      height: NumberOrAnim;
-      sectors?: number;
-    }
-  | {
-      shape: 'torus';
-      radius: NumberOrAnim;
-      tubeRadius: NumberOrAnim;
-      radialSegments?: number;
-      tubularSegments?: number;
-    }
-  | { shape: 'plane'; width: NumberOrAnim; height: NumberOrAnim }
-  | {
-      shape: 'extrude';
-      d: StringOrAnim;
-      depth: NumberOrAnim;
-      bevel?: NumberOrAnim;
-      center?: boolean;
-      curveScale?: number;
-    };
-
-export interface Node3dInput {
-  id?: string;
-  visible?: boolean;
-  position?: Point3Input;
-  rotation?: Point3Input;
-  scale?: Point3Input | NumberOrAnim;
-  pivot?: Point3Input;
-  kind?: 'group' | 'mesh' | 'model';
-  geometry?: Geometry3dInput;
-  material?: Material3dInput;
-  frontMaterial?: Material3dInput;
-  assetId?: string;
-  animationIndex?: number;
-  animationTimeSec?: NumberOrAnim;
-  playbackRate?: number;
-  loopAnimation?: boolean;
-  materialOverride?: Material3dInput;
-  children?: Node3dInput[];
-}
-
 export type MeshWarpInput =
   | {
       mode: 'coons_patch';
@@ -449,6 +355,50 @@ export type MeshWarpInput =
       colors?: ColorOrAnim[];
     };
 
+export type LayoutLengthInput =
+  | NumberOrAnim
+  | 'auto'
+  | `${number}%`
+  | `${number}px`
+  | LayoutLength;
+
+export type LayoutEdgesInput =
+  | LayoutLengthInput
+  | [LayoutLengthInput, LayoutLengthInput]
+  | [LayoutLengthInput, LayoutLengthInput, LayoutLengthInput, LayoutLengthInput]
+  | {
+      all?: LayoutLengthInput;
+      x?: LayoutLengthInput;
+      y?: LayoutLengthInput;
+      top?: LayoutLengthInput;
+      right?: LayoutLengthInput;
+      bottom?: LayoutLengthInput;
+      left?: LayoutLengthInput;
+    };
+
+export type LayoutTrackInput = number | string | LayoutTrack;
+export type GridLineInput = number | string | GridLineSpec;
+
+export interface LayoutItemInput {
+  width?: LayoutLengthInput;
+  height?: LayoutLengthInput;
+  minWidth?: LayoutLengthInput;
+  maxWidth?: LayoutLengthInput;
+  minHeight?: LayoutLengthInput;
+  maxHeight?: LayoutLengthInput;
+  margin?: LayoutEdgesInput;
+  flexGrow?: number;
+  flexShrink?: number;
+  flexBasis?: LayoutLengthInput;
+  alignSelf?: LayoutAlignItems;
+  justifySelf?: LayoutAlignItems;
+  position?: LayoutPosition;
+  inset?: LayoutEdgesInput;
+  aspectRatio?: number;
+  gridColumn?: GridLineInput;
+  gridRow?: GridLineInput;
+}
+
 export interface CommonLayerProps {
   id?: string;
   x?: NumberOrAnim;
@@ -468,6 +418,7 @@ export interface CommonLayerProps {
   opacity?: NumberOrAnim;
   backfaceCulling?: boolean;
   receiveLight?: boolean;
+  layout?: LayoutItemInput;
   cornerPin?: CornerPinInput;
   blendMode?: BlendMode;
   blur?: NumberOrAnim;
@@ -556,122 +507,6 @@ function toAnimPoint3(pt: Point3Input | undefined, fallback: [number, number, nu
     x: toAnimNum(pt.x, fallback[0], duration),
     y: toAnimNum(pt.y, fallback[1], duration),
     z: toAnimNum(pt.z, fallback[2], duration),
-  };
-}
-
-function toStaticPoint3(pt: Point3 | [number, number, number] | undefined, fallback: [number, number, number]): Point3 {
-  if (pt === undefined) return { x: fallback[0], y: fallback[1], z: fallback[2] };
-  if (Array.isArray(pt)) return { x: pt[0], y: pt[1], z: pt[2] };
-  return pt;
-}
-
-function toMaterial3d(m: Material3dInput | undefined, duration: number): Material3dSpec {
-  const src = m ?? {};
-  return {
-    base_color: toAnimColor(src.baseColor, { r: 255, g: 255, b: 255, a: 255 }),
-    metallic: toAnimNum(src.metallic, 0, duration),
-    roughness: toAnimNum(src.roughness, 0.45, duration),
-    emissive: toAnimColor(src.emissive, { r: 0, g: 0, b: 0, a: 255 }),
-    emissive_intensity: toAnimNum(src.emissiveIntensity, 0, duration),
-    opacity: toAnimNum(src.opacity, 1, duration),
-    double_sided: src.doubleSided ?? false,
-    texture_asset_id: src.textureAssetId ?? null,
-    video_trim_start_sec: src.videoTrimStartSec ?? 0,
-    video_playback_rate: src.videoPlaybackRate ?? 1,
-    video_overflow: src.videoOverflow ?? 'hold',
-    uv_scale: src.uvScale ?? [1, 1],
-  };
-}
-
-function toGeometry3d(g: Geometry3dInput, duration: number): Geometry3dSpec {
-  switch (g.shape) {
-    case 'box':
-      return {
-        shape: 'box',
-        width: toAnimNum(g.width, 1, duration),
-        height: toAnimNum(g.height, 1, duration),
-        depth: toAnimNum(g.depth, 1, duration),
-        radius: toAnimNum(g.radius, 0, duration),
-      };
-    case 'sphere':
-      return {
-        shape: 'sphere',
-        radius: toAnimNum(g.radius, 1, duration),
-        sectors: g.sectors ?? 32,
-        stacks: g.stacks ?? 20,
-      };
-    case 'cylinder':
-      return {
-        shape: 'cylinder',
-        radius_top: toAnimNum(g.radiusTop, 1, duration),
-        radius_bottom: toAnimNum(g.radiusBottom, 1, duration),
-        height: toAnimNum(g.height, 2, duration),
-        sectors: g.sectors ?? 32,
-      };
-    case 'torus':
-      return {
-        shape: 'torus',
-        radius: toAnimNum(g.radius, 1, duration),
-        tube_radius: toAnimNum(g.tubeRadius, 0.35, duration),
-        radial_segments: g.radialSegments ?? 32,
-        tubular_segments: g.tubularSegments ?? 20,
-      };
-    case 'plane':
-      return {
-        shape: 'plane',
-        width: toAnimNum(g.width, 2, duration),
-        height: toAnimNum(g.height, 2, duration),
-      };
-    case 'extrude':
-      return {
-        shape: 'extrude',
-        d: toAnimStr(g.d, duration),
-        depth: toAnimNum(g.depth, 0.4, duration),
-        bevel: toAnimNum(g.bevel, 0, duration),
-        center: g.center ?? true,
-        curve_scale: g.curveScale ?? 0.02,
-      };
-  }
-}
-
-function toNode3d(n: Node3dInput, idx: number, duration: number): Node3dSpec {
-  const scaleInput: Point3Input | undefined =
-    typeof n.scale === 'number' || (typeof n.scale === 'object' && n.scale !== null && 'kind' in n.scale) || typeof n.scale === 'function'
-      ? [n.scale as NumberOrAnim, n.scale as NumberOrAnim, n.scale as NumberOrAnim]
-      : (n.scale as Point3Input | undefined);
-  const transform: Transform3dSpec = {
-    position: toAnimPoint3(n.position, [0, 0, 0], duration),
-    rotation_deg: toAnimPoint3(n.rotation, [0, 0, 0], duration),
-    scale: toAnimPoint3(scaleInput, [1, 1, 1], duration),
-    pivot: toAnimPoint3(n.pivot, [0, 0, 0], duration),
-  };
-  let kind: Node3dKind;
-  if (n.kind === 'model' || (n.assetId !== undefined && n.geometry === undefined)) {
-    kind = {
-      kind: 'model',
-      asset_id: n.assetId ?? '',
-      animation_index: n.animationIndex ?? null,
-      animation_time_sec: n.animationTimeSec !== undefined ? toAnimNum(n.animationTimeSec, 0, duration) : null,
-      playback_rate: n.playbackRate ?? 1,
-      loop_animation: n.loopAnimation ?? true,
-      material_override: n.materialOverride ? toMaterial3d(n.materialOverride, duration) : null,
-    };
-  } else if (n.geometry) {
-    kind = {
-      kind: 'mesh',
-      geometry: toGeometry3d(n.geometry, duration),
-      material: toMaterial3d(n.material, duration),
-      front_material: n.frontMaterial ? toMaterial3d(n.frontMaterial, duration) : null,
-    };
-  } else {
-    kind = { kind: 'group' };
-  }
-  return {
-    id: n.id ?? `node3d_${idx + 1}`,
-    visible: n.visible ?? true,
-    transform,
-    kind,
-    children: (n.children ?? []).map((ch, ci) => toNode3d(ch, ci, duration)),
   };
 }
 
@@ -950,6 +785,202 @@ function toMeshWarpMode(mesh: MeshWarpInput, duration: number): MeshWarpMode {
   };
 }
 
+function toLayoutLength(v: LayoutLengthInput | undefined, duration: number, defaultAuto = true): LayoutLength {
+  if (v === undefined) return defaultAuto ? { unit: 'auto' } : { unit: 'px', value: anim.constant(0) };
+  if (v === 'auto') return { unit: 'auto' };
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (s === 'auto') return { unit: 'auto' };
+    if (s.endsWith('%')) {
+      const n = Number.parseFloat(s.slice(0, -1));
+      if (!Number.isFinite(n)) throw new Error(`Invalid percent layout length: ${v}`);
+      return { unit: 'percent', value: anim.constant(n) };
+    }
+    const n = Number.parseFloat(s.endsWith('px') ? s.slice(0, -2) : s);
+    if (!Number.isFinite(n)) throw new Error(`Invalid px layout length: ${v}`);
+    return { unit: 'px', value: anim.constant(n) };
+  }
+  if (typeof v === 'object' && v !== null && 'unit' in v) {
+    return v as LayoutLength;
+  }
+  return { unit: 'px', value: toAnimNum(v as NumberOrAnim, 0, duration) };
+}
+
+function toLayoutEdges(e: LayoutEdgesInput | undefined, duration: number, defaultAuto = false): LayoutEdges {
+  const fallback: LayoutLength = defaultAuto
+    ? { unit: 'auto' }
+    : { unit: 'px', value: anim.constant(0) };
+  if (e === undefined) return { top: fallback, right: fallback, bottom: fallback, left: fallback };
+  if (Array.isArray(e)) {
+    if (e.length === 2) {
+      const vy = toLayoutLength(e[0], duration, defaultAuto);
+      const vx = toLayoutLength(e[1], duration, defaultAuto);
+      return { top: vy, right: vx, bottom: vy, left: vx };
+    }
+    return {
+      top: toLayoutLength(e[0], duration, defaultAuto),
+      right: toLayoutLength(e[1], duration, defaultAuto),
+      bottom: toLayoutLength(e[2], duration, defaultAuto),
+      left: toLayoutLength(e[3], duration, defaultAuto),
+    };
+  }
+  if (
+    typeof e === 'object' &&
+    e !== null &&
+    !('unit' in e) &&
+    !('kind' in e)
+  ) {
+    const obj = e as {
+      all?: LayoutLengthInput;
+      x?: LayoutLengthInput;
+      y?: LayoutLengthInput;
+      top?: LayoutLengthInput;
+      right?: LayoutLengthInput;
+      bottom?: LayoutLengthInput;
+      left?: LayoutLengthInput;
+    };
+    const base = obj.all !== undefined ? toLayoutLength(obj.all, duration, defaultAuto) : fallback;
+    const vx = obj.x !== undefined ? toLayoutLength(obj.x, duration, defaultAuto) : base;
+    const vy = obj.y !== undefined ? toLayoutLength(obj.y, duration, defaultAuto) : base;
+    return {
+      top: obj.top !== undefined ? toLayoutLength(obj.top, duration, defaultAuto) : vy,
+      right: obj.right !== undefined ? toLayoutLength(obj.right, duration, defaultAuto) : vx,
+      bottom: obj.bottom !== undefined ? toLayoutLength(obj.bottom, duration, defaultAuto) : vy,
+      left: obj.left !== undefined ? toLayoutLength(obj.left, duration, defaultAuto) : vx,
+    };
+  }
+  const u = toLayoutLength(e as LayoutLengthInput, duration, defaultAuto);
+  return { top: u, right: u, bottom: u, left: u };
+}
+
+function parseTrackMin(tok: string): LayoutTrackMin {
+  const s = tok.trim();
+  if (s === 'auto') return { unit: 'auto' };
+  if (s === 'min-content' || s === 'min_content') return { unit: 'min_content' };
+  if (s === 'max-content' || s === 'max_content') return { unit: 'max_content' };
+  if (s.endsWith('%')) return { unit: 'percent', value: Number.parseFloat(s.slice(0, -1)) };
+  return { unit: 'px', value: Number.parseFloat(s.endsWith('px') ? s.slice(0, -2) : s) };
+}
+
+function parseTrackMax(tok: string): LayoutTrackMax {
+  const s = tok.trim();
+  if (s === 'auto') return { unit: 'auto' };
+  if (s === 'min-content' || s === 'min_content') return { unit: 'min_content' };
+  if (s === 'max-content' || s === 'max_content') return { unit: 'max_content' };
+  if (s.endsWith('fr')) return { unit: 'fr', value: Number.parseFloat(s.slice(0, -2)) };
+  if (s.endsWith('%')) return { unit: 'percent', value: Number.parseFloat(s.slice(0, -1)) };
+  return { unit: 'px', value: Number.parseFloat(s.endsWith('px') ? s.slice(0, -2) : s) };
+}
+
+function parseTrackListString(raw: string): LayoutTrack[] {
+  const out: LayoutTrack[] = [];
+  // Split top-level whitespace outside parentheses
+  const tokens: string[] = [];
+  let cur = '';
+  let depth = 0;
+  for (const ch of raw.trim()) {
+    if (ch === '(') depth++;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    if (/\s/.test(ch) && depth === 0) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+
+  for (const tok of tokens) {
+    const s = tok.trim();
+    const rep = /^repeat\(\s*(\d+)\s*,\s*(.+)\)$/i.exec(s);
+    if (rep) {
+      const n = Number.parseInt(rep[1]!, 10);
+      const inner = parseTrackListString(rep[2]!);
+      for (let i = 0; i < n; i++) out.push(...inner);
+      continue;
+    }
+    const mm = /^minmax\(\s*([^,]+)\s*,\s*([^)]+)\s*\)$/i.exec(s);
+    if (mm) {
+      out.push({ unit: 'min_max', min: parseTrackMin(mm[1]!), max: parseTrackMax(mm[2]!) });
+      continue;
+    }
+    if (s === 'auto') out.push({ unit: 'auto' });
+    else if (s === 'min-content' || s === 'min_content') out.push({ unit: 'min_content' });
+    else if (s === 'max-content' || s === 'max_content') out.push({ unit: 'max_content' });
+    else if (s.endsWith('fr')) out.push({ unit: 'fr', value: Number.parseFloat(s.slice(0, -2)) });
+    else if (s.endsWith('%')) out.push({ unit: 'percent', value: Number.parseFloat(s.slice(0, -1)) });
+    else out.push({ unit: 'px', value: Number.parseFloat(s.endsWith('px') ? s.slice(0, -2) : s) });
+  }
+  return out;
+}
+
+function toLayoutTracks(input: LayoutTrackInput | LayoutTrackInput[] | undefined): LayoutTrack[] {
+  if (input === undefined) return [];
+  const items = Array.isArray(input) ? input : [input];
+  const out: LayoutTrack[] = [];
+  for (const item of items) {
+    if (typeof item === 'number') {
+      out.push({ unit: 'px', value: item });
+    } else if (typeof item === 'string') {
+      out.push(...parseTrackListString(item));
+    } else {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function parseGridPlacement(tok: string): GridPlacementSpec {
+  const s = tok.trim().toLowerCase();
+  if (!s || s === 'auto') return { kind: 'auto' };
+  const sp = /^span\s+(\d+)$/.exec(s);
+  if (sp) return { kind: 'span', count: Number.parseInt(sp[1]!, 10) };
+  return { kind: 'line', index: Number.parseInt(s, 10) };
+}
+
+function toGridLine(input: GridLineInput | undefined): GridLineSpec {
+  if (input === undefined) return { start: { kind: 'auto' }, end: { kind: 'auto' } };
+  if (typeof input === 'number') {
+    return { start: { kind: 'line', index: input }, end: { kind: 'auto' } };
+  }
+  if (typeof input === 'string') {
+    const parts = input.split('/');
+    if (parts.length === 2) {
+      return { start: parseGridPlacement(parts[0]!), end: parseGridPlacement(parts[1]!) };
+    }
+    return { start: parseGridPlacement(input), end: { kind: 'auto' } };
+  }
+  return {
+    start: input.start ?? { kind: 'auto' },
+    end: input.end ?? { kind: 'auto' },
+  };
+}
+
+function toLayoutItem(item: LayoutItemInput | undefined, duration: number): LayoutItemSpec | null {
+  if (!item) return null;
+  return {
+    width: toLayoutLength(item.width, duration, true),
+    height: toLayoutLength(item.height, duration, true),
+    min_width: toLayoutLength(item.minWidth, duration, true),
+    max_width: toLayoutLength(item.maxWidth, duration, true),
+    min_height: toLayoutLength(item.minHeight, duration, true),
+    max_height: toLayoutLength(item.maxHeight, duration, true),
+    margin: toLayoutEdges(item.margin, duration, false),
+    flex_grow: item.flexGrow ?? 0,
+    flex_shrink: item.flexShrink ?? 1,
+    flex_basis: toLayoutLength(item.flexBasis, duration, true),
+    align_self: item.alignSelf ?? null,
+    justify_self: item.justifySelf ?? null,
+    position: item.position ?? 'relative',
+    inset: toLayoutEdges(item.inset, duration, true),
+    aspect_ratio: item.aspectRatio ?? null,
+    grid_column: toGridLine(item.gridColumn),
+    grid_row: toGridLine(item.gridRow),
+  };
+}
+
 export class SequenceBuilder {
   private readonly layers: LayerNode[];
   private readonly from: number;
@@ -1028,13 +1059,14 @@ export class SequenceBuilder {
       matte: this.buildMatte(props.matte),
       motion_blur: toMotionBlur(props.motionBlur),
       receive_light: props.receiveLight ?? true,
+      layout: toLayoutItem(props.layout, this.duration),
     };
   }
 
   rect(
     props: CommonLayerProps & {
-      width: NumberOrAnim;
-      height: NumberOrAnim;
+      width?: NumberOrAnim;
+      height?: NumberOrAnim;
       radius?: NumberOrAnim;
       fill?: FillInput;
       stroke?: StrokeInput;
@@ -1127,7 +1159,10 @@ export class SequenceBuilder {
         fontFamily: string;
         fontSize: number;
         fontWeight?: number;
+        italic?: boolean;
         color: ColorOrAnim;
+        backgroundColor?: ColorOrAnim;
+        decoration?: TextDecoration;
         letterSpacing?: number;
         stroke?: StrokeInput;
       }>;
@@ -1136,12 +1171,16 @@ export class SequenceBuilder {
       fontFamily?: string;
       fontSize?: number;
       fontWeight?: number;
+      italic?: boolean;
       color?: ColorOrAnim;
+      backgroundColor?: ColorOrAnim;
+      decoration?: TextDecoration;
       align?: TextAlign;
       letterSpacing?: number;
       stroke?: StrokeInput;
       textShadow?: CommonLayerProps['shadow'];
       maxLines?: number;
+      ellipsis?: string;
     },
   ): this {
     const runs: TextRunSpec[] = (props.runs ?? []).map((r) => ({
@@ -1149,7 +1188,13 @@ export class SequenceBuilder {
       font_family: r.fontFamily,
       font_size: r.fontSize,
       font_weight: r.fontWeight ?? 400,
+      italic: r.italic ?? false,
       color: toAnimColor(r.color, { r: 255, g: 255, b: 255, a: 255 }),
+      background_color:
+        r.backgroundColor !== undefined
+          ? toAnimColor(r.backgroundColor, { r: 0, g: 0, b: 0, a: 0 })
+          : null,
+      decoration: r.decoration ?? 'none',
       letter_spacing: r.letterSpacing ?? 0,
       stroke: toStroke(r.stroke, this.duration),
     }));
@@ -1164,12 +1209,19 @@ export class SequenceBuilder {
         font_family: props.fontFamily ?? 'sans-serif',
         font_size: props.fontSize ?? 32,
         font_weight: props.fontWeight ?? 400,
+        italic: props.italic ?? false,
         color: toAnimColor(props.color, { r: 255, g: 255, b: 255, a: 255 }),
+        background_color:
+          props.backgroundColor !== undefined
+            ? toAnimColor(props.backgroundColor, { r: 0, g: 0, b: 0, a: 0 })
+            : null,
+        decoration: props.decoration ?? 'none',
         align: props.align ?? 'left',
         letter_spacing: props.letterSpacing ?? 0,
         stroke: toStroke(props.stroke, this.duration),
         shadow: toShadow(props.textShadow, this.duration),
         max_lines: props.maxLines ?? null,
+        ellipsis: props.ellipsis ?? null,
       },
     });
     return this;
@@ -1178,8 +1230,8 @@ export class SequenceBuilder {
   image(
     props: CommonLayerProps & {
       assetId: string;
-      width: NumberOrAnim;
-      height: NumberOrAnim;
+      width?: NumberOrAnim;
+      height?: NumberOrAnim;
       fit?: FitMode;
       radius?: NumberOrAnim;
       srcRect?: SourceRectInput;
@@ -1205,8 +1257,8 @@ export class SequenceBuilder {
   imageSequence(
     props: CommonLayerProps & {
       assetId: string;
-      width: NumberOrAnim;
-      height: NumberOrAnim;
+      width?: NumberOrAnim;
+      height?: NumberOrAnim;
       fit?: FitMode;
       radius?: NumberOrAnim;
       fps?: number;
@@ -1236,8 +1288,8 @@ export class SequenceBuilder {
   video(
     props: CommonLayerProps & {
       assetId: string;
-      width: NumberOrAnim;
-      height: NumberOrAnim;
+      width?: NumberOrAnim;
+      height?: NumberOrAnim;
       fit?: FitMode;
       radius?: NumberOrAnim;
       trimStartSec?: number;
@@ -1292,8 +1344,8 @@ export class SequenceBuilder {
   lottie(
     props: CommonLayerProps & {
       assetId: string;
-      width: NumberOrAnim;
-      height: NumberOrAnim;
+      width?: NumberOrAnim;
+      height?: NumberOrAnim;
       fit?: FitMode;
       radius?: NumberOrAnim;
       trimStartSec?: number;
@@ -1320,94 +1372,6 @@ export class SequenceBuilder {
     return this;
   }
 
-  scene3d(
-    props: CommonLayerProps & {
-      width: NumberOrAnim;
-      height: NumberOrAnim;
-      camera?: Camera3dInput;
-      ambientColor?: ColorOrAnim;
-      ambientIntensity?: NumberOrAnim;
-      environmentIntensity?: NumberOrAnim;
-      lights?: Light3dInput[];
-      contactShadow?: ContactShadowInput | boolean | null;
-      msaa?: number;
-      nodes: Node3dInput[];
-    },
-  ): this {
-    const camIn = props.camera ?? {};
-    const camera: Camera3dSpec = {
-      position: toAnimPoint3(camIn.position, [0, 0, 5], this.duration),
-      target: toAnimPoint3(camIn.target, [0, 0, 0], this.duration),
-      up: toStaticPoint3(camIn.up, [0, 1, 0]),
-      fov_deg: toAnimNum(camIn.fov, 45, this.duration),
-      near: camIn.near ?? 0.05,
-      far: camIn.far ?? 200,
-    };
-    const defaultLights: Light3dSpec[] = [
-      {
-        kind: 'directional',
-        direction: toAnimPoint3([0.5, 0.8, 0.7], [0.5, 0.8, 0.7], this.duration),
-        color: toAnimColor('#FFFFFF', { r: 255, g: 255, b: 255, a: 255 }),
-        intensity: anim.constant(1.15),
-      },
-      {
-        kind: 'directional',
-        direction: toAnimPoint3([-0.6, 0.35, -0.5], [-0.6, 0.35, -0.5], this.duration),
-        color: toAnimColor('#BAE6FD', { r: 186, g: 230, b: 253, a: 255 }),
-        intensity: anim.constant(0.45),
-      },
-    ];
-    const lights: Light3dSpec[] =
-      props.lights === undefined
-        ? defaultLights
-        : props.lights.map((l) =>
-            l.kind === 'directional'
-              ? {
-                  kind: 'directional',
-                  direction: toAnimPoint3(l.direction, [0, 1, 1], this.duration),
-                  color: toAnimColor(l.color, { r: 255, g: 255, b: 255, a: 255 }),
-                  intensity: toAnimNum(l.intensity, 1, this.duration),
-                }
-              : {
-                  kind: 'point',
-                  position: toAnimPoint3(l.position, [0, 2, 2], this.duration),
-                  color: toAnimColor(l.color, { r: 255, g: 255, b: 255, a: 255 }),
-                  intensity: toAnimNum(l.intensity, 1, this.duration),
-                  range: toAnimNum(l.range, 20, this.duration),
-                },
-          );
-    let contact_shadow: ContactShadowSpec | null = null;
-    if (props.contactShadow === true) {
-      contact_shadow = {};
-    } else if (props.contactShadow && typeof props.contactShadow === 'object') {
-      contact_shadow = {
-        y: props.contactShadow.y ?? 0,
-        opacity: props.contactShadow.opacity ?? 0.35,
-        scale: props.contactShadow.scale ?? 8,
-        blur: props.contactShadow.blur ?? 1.5,
-        max_height: props.contactShadow.maxHeight ?? 6,
-        color: parseColor(props.contactShadow.color ?? '#000000'),
-      };
-    }
-    this.layers.push({
-      ...this.buildCommon(props),
-      kind: {
-        type: 'scene3d',
-        width: toAnimNum(props.width, 0, this.duration),
-        height: toAnimNum(props.height, 0, this.duration),
-        camera,
-        ambient_color: toAnimColor(props.ambientColor, { r: 255, g: 255, b: 255, a: 255 }),
-        ambient_intensity: toAnimNum(props.ambientIntensity, 0.35, this.duration),
-        environment_intensity: toAnimNum(props.environmentIntensity, 0.65, this.duration),
-        lights,
-        contact_shadow,
-        msaa: props.msaa ?? 4,
-        nodes: props.nodes.map((n, idx) => toNode3d(n, idx, this.duration)),
-      },
-    });
-    return this;
-  }
-
   group(
     props: CommonLayerProps & { preserve3d?: boolean },
     buildChildren: (childSeq: SequenceBuilder) => void,
@@ -1417,6 +1381,113 @@ export class SequenceBuilder {
     this.layers.push({
       ...this.buildCommon(props),
       kind: { type: 'group', children, preserve_3d: props.preserve3d ?? false },
+    });
+    return this;
+  }
+
+  /** W3C CSS Flexbox auto-layout container (powered by pure-Rust `taffy`). */
+  flex(
+    props: CommonLayerProps & {
+      width?: LayoutLengthInput;
+      height?: LayoutLengthInput;
+      padding?: LayoutEdgesInput;
+      gap?: NumberOrAnim;
+      rowGap?: NumberOrAnim;
+      columnGap?: NumberOrAnim;
+      direction?: FlexDirection;
+      wrap?: FlexWrap;
+      justifyContent?: LayoutAlignContent;
+      alignItems?: LayoutAlignItems;
+      alignContent?: LayoutAlignContent;
+      radius?: NumberOrAnim;
+      fill?: FillInput;
+      stroke?: StrokeInput;
+      clipContent?: boolean;
+    },
+    buildChildren: (childSeq: SequenceBuilder) => void,
+  ): this {
+    const children: LayerNode[] = [];
+    buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId));
+    const rowGap = props.rowGap ?? props.gap;
+    const colGap = props.columnGap ?? props.gap;
+    this.layers.push({
+      ...this.buildCommon(props),
+      kind: {
+        type: 'layout',
+        display: 'flex',
+        width: toLayoutLength(props.width, this.duration, true),
+        height: toLayoutLength(props.height, this.duration, true),
+        padding: toLayoutEdges(props.padding, this.duration, false),
+        row_gap: toAnimNum(rowGap, 0, this.duration),
+        column_gap: toAnimNum(colGap, 0, this.duration),
+        flex_direction: props.direction ?? 'row',
+        flex_wrap: props.wrap ?? 'no_wrap',
+        justify_content: props.justifyContent ?? 'normal',
+        align_items: props.alignItems ?? 'normal',
+        justify_items: 'normal',
+        align_content: props.alignContent ?? 'normal',
+        grid_template_columns: [],
+        grid_template_rows: [],
+        radius: toAnimNum(props.radius, 0, this.duration),
+        fill: toPaintFill(props.fill, this.duration),
+        stroke: toStroke(props.stroke, this.duration),
+        clip_content: props.clipContent ?? false,
+        children,
+      },
+    });
+    return this;
+  }
+
+  /** W3C CSS Grid auto-layout container (powered by pure-Rust `taffy`). */
+  grid(
+    props: CommonLayerProps & {
+      width?: LayoutLengthInput;
+      height?: LayoutLengthInput;
+      padding?: LayoutEdgesInput;
+      gap?: NumberOrAnim;
+      rowGap?: NumberOrAnim;
+      columnGap?: NumberOrAnim;
+      columns?: LayoutTrackInput | LayoutTrackInput[];
+      rows?: LayoutTrackInput | LayoutTrackInput[];
+      justifyContent?: LayoutAlignContent;
+      alignItems?: LayoutAlignItems;
+      justifyItems?: LayoutAlignItems;
+      alignContent?: LayoutAlignContent;
+      radius?: NumberOrAnim;
+      fill?: FillInput;
+      stroke?: StrokeInput;
+      clipContent?: boolean;
+    },
+    buildChildren: (childSeq: SequenceBuilder) => void,
+  ): this {
+    const children: LayerNode[] = [];
+    buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId));
+    const rowGap = props.rowGap ?? props.gap;
+    const colGap = props.columnGap ?? props.gap;
+    this.layers.push({
+      ...this.buildCommon(props),
+      kind: {
+        type: 'layout',
+        display: 'grid',
+        width: toLayoutLength(props.width, this.duration, true),
+        height: toLayoutLength(props.height, this.duration, true),
+        padding: toLayoutEdges(props.padding, this.duration, false),
+        row_gap: toAnimNum(rowGap, 0, this.duration),
+        column_gap: toAnimNum(colGap, 0, this.duration),
+        flex_direction: 'row',
+        flex_wrap: 'no_wrap',
+        justify_content: props.justifyContent ?? 'normal',
+        align_items: props.alignItems ?? 'normal',
+        justify_items: props.justifyItems ?? 'normal',
+        align_content: props.alignContent ?? 'normal',
+        grid_template_columns: toLayoutTracks(props.columns),
+        grid_template_rows: toLayoutTracks(props.rows),
+        radius: toAnimNum(props.radius, 0, this.duration),
+        fill: toPaintFill(props.fill, this.duration),
+        stroke: toStroke(props.stroke, this.duration),
+        clip_content: props.clipContent ?? false,
+        children,
+      },
     });
     return this;
   }
@@ -1454,7 +1525,6 @@ export class Composition {
       image_sequences: [],
       videos: [],
       lotties: [],
-      models_3d: [],
       audio_tracks: [],
       frame_keys: null,
       layers: [],
@@ -1563,12 +1633,6 @@ export class Composition {
     return this;
   }
 
-  model3d(id: string, filePath: string): this {
-    this.doc.models_3d = this.doc.models_3d ?? [];
-    this.doc.models_3d.push({ id, path: path.resolve(filePath) });
-    return this;
-  }
-
   audio(track: {
     path: string;
     startFrame?: number;
@@ -1628,6 +1692,35 @@ export class Composition {
   async validate(opts: { session?: FramexSession } = {}): Promise<{ valid: boolean; diagnostics: Diagnostic[] }> {
     return _invokeEngine(
       { op: 'validate', scene: this.doc },
+      { session: opts.session ?? this.session },
+    );
+  }
+
+  /** Measures text metrics using Skia shaping + fonts registered on this composition. */
+  async measureText(opts: MeasureTextInput & { session?: FramexSession }): Promise<TextMetrics> {
+    return measureText({
+      ...opts,
+      fonts: [...this.doc.fonts, ...(opts.fonts ?? [])],
+      session: opts.session ?? this.session,
+    });
+  }
+
+  /** Binary-searches the largest fontSize fitting inside targetWidth (and optional targetHeight/maxLines). */
+  async fitText(opts: FitTextInput & { session?: FramexSession }): Promise<FitTextResult> {
+    return fitText({
+      ...opts,
+      fonts: [...this.doc.fonts, ...(opts.fonts ?? [])],
+      session: opts.session ?? this.session,
+    });
+  }
+
+  /** Inspects computed Flexbox/Grid/layer rects and returns TEXT_TRUNCATED / CONTENT_OVERFLOW / OUT_OF_CANVAS warnings. */
+  async inspectLayout(
+    frames: number[] = [0],
+    opts: { session?: FramexSession } = {},
+  ): Promise<LayoutInspectResult> {
+    return _invokeEngine<LayoutInspectResult>(
+      { op: 'inspect_layout', scene: this.doc, frames },
       { session: opts.session ?? this.session },
     );
   }
@@ -1740,87 +1833,103 @@ export class Composition {
   }
 }
 
-export async function probe(opts: { session?: FramexSession } = {}): Promise<HostProbeReport> {
-  return _invokeEngine<HostProbeReport>({ op: 'probe' }, opts);
+export interface MeasureTextInput {
+  text?: string;
+  runs?: Array<{
+    text: string;
+    fontFamily: string;
+    fontSize: number;
+    fontWeight?: number;
+    italic?: boolean;
+    letterSpacing?: number;
+  }>;
+  fonts?: Array<{ family: string; path: string }>;
+  maxWidth?: number;
+  lineHeight?: number;
+  fontFamily?: string;
+  fontSize?: number;
+  fontWeight?: number;
+  italic?: boolean;
+  letterSpacing?: number;
+  maxLines?: number;
+  ellipsis?: string;
 }
 
-/**
- * Projects a 3D world point onto 2D Scene3d layer pixel coordinates using the exact
- * right-handed `look_at_rh` + `perspective_rh_zo` camera math of the native 3D renderer.
- * Useful for attaching 2D Skia labels, callout lines, and badges onto moving 3D objects.
- */
-export function project3d(
-  point: Point3 | [number, number, number],
-  camera: {
-    position?: Point3 | [number, number, number];
-    target?: Point3 | [number, number, number];
-    up?: Point3 | [number, number, number];
-    fov?: number;
-    near?: number;
-    far?: number;
-  },
-  viewport: { width: number; height: number; x?: number; y?: number },
-): ProjectedPoint2d {
-  const p: [number, number, number] = Array.isArray(point) ? point : [point.x, point.y, point.z];
-  const eye = toStaticPoint3(camera.position, [0, 0, 5]);
-  const target = toStaticPoint3(camera.target, [0, 0, 0]);
-  const up = toStaticPoint3(camera.up, [0, 1, 0]);
-  const fov = Math.max(1, Math.min(179, camera.fov ?? 45));
-  const near = Math.max(1e-3, camera.near ?? 0.05);
-  const far = Math.max(near + 1, camera.far ?? 200);
+export interface FitTextInput {
+  text: string;
+  targetWidth: number;
+  targetHeight?: number;
+  minFontSize?: number;
+  maxFontSize?: number;
+  fonts?: Array<{ family: string; path: string }>;
+  fontFamily?: string;
+  fontWeight?: number;
+  italic?: boolean;
+  letterSpacing?: number;
+  lineHeightRatio?: number;
+  maxLines?: number;
+  ellipsis?: string;
+}
 
-  const sub = (a: [number, number, number], b: [number, number, number]): [number, number, number] => [
-    a[0] - b[0],
-    a[1] - b[1],
-    a[2] - b[2],
-  ];
-  const cross = (a: [number, number, number], b: [number, number, number]): [number, number, number] => [
-    a[1] * b[2] - a[2] * b[1],
-    a[2] * b[0] - a[0] * b[2],
-    a[0] * b[1] - a[1] * b[0],
-  ];
-  const dot = (a: [number, number, number], b: [number, number, number]) =>
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  const norm = (v: [number, number, number]): [number, number, number] => {
-    const l = Math.hypot(v[0], v[1], v[2]);
-    return l > 1e-6 ? [v[0] / l, v[1] / l, v[2] / l] : [0, 0, 1];
-  };
+export async function measureText(
+  opts: MeasureTextInput & { session?: FramexSession },
+): Promise<TextMetrics> {
+  const runs: TextRunSpec[] = (opts.runs ?? []).map((r) => ({
+    text: { kind: 'static', value: r.text },
+    font_family: r.fontFamily,
+    font_size: r.fontSize,
+    font_weight: r.fontWeight ?? 400,
+    italic: r.italic ?? false,
+    color: { kind: 'solid', color: { r: 255, g: 255, b: 255, a: 255 } },
+    background_color: null,
+    decoration: 'none',
+    letter_spacing: r.letterSpacing ?? 0,
+    stroke: null,
+  }));
+  return _invokeEngine<TextMetrics>(
+    {
+      op: 'measure_text',
+      fonts: (opts.fonts ?? []).map((f) => ({ family: f.family, path: path.resolve(f.path) })),
+      text: opts.text ?? '',
+      runs,
+      max_width: opts.maxWidth ?? null,
+      line_height: opts.lineHeight ?? null,
+      font_family: opts.fontFamily ?? 'sans-serif',
+      font_size: opts.fontSize ?? 32,
+      font_weight: opts.fontWeight ?? 400,
+      italic: opts.italic ?? false,
+      letter_spacing: opts.letterSpacing ?? 0,
+      max_lines: opts.maxLines ?? null,
+      ellipsis: opts.ellipsis ?? null,
+    },
+    { session: opts.session },
+  );
+}
 
-  const e: [number, number, number] = [eye.x, eye.y, eye.z];
-  const tgt: [number, number, number] = [target.x, target.y, target.z];
-  const u0: [number, number, number] = [up.x, up.y, up.z];
+export async function fitText(
+  opts: FitTextInput & { session?: FramexSession },
+): Promise<FitTextResult> {
+  return _invokeEngine<FitTextResult>(
+    {
+      op: 'fit_text',
+      fonts: (opts.fonts ?? []).map((f) => ({ family: f.family, path: path.resolve(f.path) })),
+      text: opts.text,
+      target_width: opts.targetWidth,
+      target_height: opts.targetHeight ?? null,
+      min_font_size: opts.minFontSize ?? 8,
+      max_font_size: opts.maxFontSize ?? 256,
+      font_family: opts.fontFamily ?? 'sans-serif',
+      font_weight: opts.fontWeight ?? 400,
+      italic: opts.italic ?? false,
+      letter_spacing: opts.letterSpacing ?? 0,
+      line_height_ratio: opts.lineHeightRatio ?? null,
+      max_lines: opts.maxLines ?? null,
+      ellipsis: opts.ellipsis ?? null,
+    },
+    { session: opts.session },
+  );
+}
 
-  const f = norm(sub(tgt, e));
-  let s = cross(f, u0);
-  if (dot(s, s) <= 1e-8) {
-    s = cross(f, [0, 0, 1]);
-    if (dot(s, s) <= 1e-8) s = [1, 0, 0];
-  }
-  s = norm(s);
-  const u = cross(s, f);
-
-  const vx = dot(s, p) - dot(s, e);
-  const vy = dot(u, p) - dot(u, e);
-  const vz = -dot(f, p) + dot(f, e);
-
-  const aspect = Math.max(1e-4, viewport.width / Math.max(1e-4, viewport.height));
-  const fProj = 1 / Math.max(1e-4, Math.tan(((fov * Math.PI) / 180) * 0.5));
-  const denom = near - far;
-  const cx = (fProj / aspect) * vx;
-  const cy = fProj * vy;
-  const cz = (far / denom) * vz + (far * near) / denom;
-  const cw = -vz;
-
-  if (cw <= 1e-4) {
-    return { x: viewport.x ?? 0, y: viewport.y ?? 0, depth: 1, visible: false };
-  }
-  const xNdc = cx / cw;
-  const yNdc = cy / cw;
-  const zNdc = cz / cw;
-  return {
-    x: (viewport.x ?? 0) + (xNdc * 0.5 + 0.5) * viewport.width,
-    y: (viewport.y ?? 0) + (0.5 - yNdc * 0.5) * viewport.height,
-    depth: zNdc,
-    visible: cw > near && cz >= 0 && zNdc <= 1,
-  };
+export async function probe(opts: { session?: FramexSession } = {}): Promise<HostProbeReport> {
+  return _invokeEngine<HostProbeReport>({ op: 'probe' }, opts);
 }

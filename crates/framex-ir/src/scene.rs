@@ -231,12 +231,6 @@ pub struct LottieAsset {
     pub path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Model3dAsset {
-    pub id: String,
-    pub path: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Point3 {
     pub x: f32,
@@ -860,6 +854,16 @@ pub enum TextAlign {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextDecoration {
+    #[default]
+    None,
+    Underline,
+    LineThrough,
+    Overline,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextRunSpec {
     pub text: AnimatedString,
@@ -867,7 +871,13 @@ pub struct TextRunSpec {
     pub font_size: f32,
     #[serde(default = "default_weight")]
     pub font_weight: i32,
+    #[serde(default)]
+    pub italic: bool,
     pub color: AnimatedColor,
+    #[serde(default)]
+    pub background_color: Option<AnimatedColor>,
+    #[serde(default)]
+    pub decoration: TextDecoration,
     #[serde(default)]
     pub letter_spacing: f32,
     pub stroke: Option<StrokeSpec>,
@@ -948,315 +958,246 @@ fn default_mesh_blend() -> BlendMode {
     BlendMode::Modulate
 }
 
-fn default_cam3d_pos() -> AnimatedPoint3 {
-    AnimatedPoint3::constant(0.0, 0.0, 5.0)
-}
-fn default_cam3d_target() -> AnimatedPoint3 {
-    AnimatedPoint3::constant(0.0, 0.0, 0.0)
-}
-fn default_cam3d_up() -> Point3 {
-    Point3::UP
-}
-fn anim_cam3d_fov() -> AnimatedNumber {
-    AnimatedNumber::constant(45.0)
-}
-fn default_cam3d_near() -> f32 {
-    0.05
-}
-fn default_cam3d_far() -> f32 {
-    200.0
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutDisplay {
+    #[default]
+    Flex,
+    Grid,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Camera3dSpec {
-    #[serde(default = "default_cam3d_pos")]
-    pub position: AnimatedPoint3,
-    #[serde(default = "default_cam3d_target")]
-    pub target: AnimatedPoint3,
-    #[serde(default = "default_cam3d_up")]
-    pub up: Point3,
-    #[serde(default = "anim_cam3d_fov")]
-    pub fov_deg: AnimatedNumber,
-    #[serde(default = "default_cam3d_near")]
-    pub near: f32,
-    #[serde(default = "default_cam3d_far")]
-    pub far: f32,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlexDirection {
+    #[default]
+    Row,
+    Column,
+    RowReverse,
+    ColumnReverse,
 }
 
-impl Default for Camera3dSpec {
-    fn default() -> Self {
-        Self {
-            position: default_cam3d_pos(),
-            target: default_cam3d_target(),
-            up: default_cam3d_up(),
-            fov_deg: anim_cam3d_fov(),
-            near: default_cam3d_near(),
-            far: default_cam3d_far(),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlexWrap {
+    #[default]
+    NoWrap,
+    Wrap,
+    WrapReverse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutAlignItems {
+    #[default]
+    Normal,
+    Start,
+    End,
+    FlexStart,
+    FlexEnd,
+    Center,
+    Baseline,
+    Stretch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutAlignContent {
+    #[default]
+    Normal,
+    Start,
+    End,
+    FlexStart,
+    FlexEnd,
+    Center,
+    Stretch,
+    SpaceBetween,
+    SpaceEvenly,
+    SpaceAround,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutPosition {
+    #[default]
+    Relative,
+    Absolute,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(tag = "unit", rename_all = "snake_case")]
+pub enum LayoutLength {
+    #[default]
+    Auto,
+    Px { value: AnimatedNumber },
+    /// Percentage in `[0.0, 100.0]` (e.g. `50.0` means `50%`).
+    Percent { value: AnimatedNumber },
+}
+
+impl LayoutLength {
+    pub fn px(value: f64) -> Self {
+        Self::Px {
+            value: AnimatedNumber::constant(value),
+        }
+    }
+
+    pub fn percent(value: f64) -> Self {
+        Self::Percent {
+            value: AnimatedNumber::constant(value),
         }
     }
 }
 
-fn anim_light3d_range() -> AnimatedNumber {
-    AnimatedNumber::constant(20.0)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LayoutEdges {
+    #[serde(default)]
+    pub top: LayoutLength,
+    #[serde(default)]
+    pub right: LayoutLength,
+    #[serde(default)]
+    pub bottom: LayoutLength,
+    #[serde(default)]
+    pub left: LayoutLength,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Light3dSpec {
-    Directional {
-        direction: AnimatedPoint3,
-        #[serde(default = "default_white_color")]
-        color: AnimatedColor,
-        #[serde(default = "anim_one")]
-        intensity: AnimatedNumber,
-    },
-    Point {
-        position: AnimatedPoint3,
-        #[serde(default = "default_white_color")]
-        color: AnimatedColor,
-        #[serde(default = "anim_one")]
-        intensity: AnimatedNumber,
-        #[serde(default = "anim_light3d_range")]
-        range: AnimatedNumber,
-    },
-}
+impl LayoutEdges {
+    pub fn zero() -> Self {
+        Self {
+            top: LayoutLength::px(0.0),
+            right: LayoutLength::px(0.0),
+            bottom: LayoutLength::px(0.0),
+            left: LayoutLength::px(0.0),
+        }
+    }
 
-fn default_cs_opacity() -> f32 {
-    0.35
-}
-fn default_cs_scale() -> f32 {
-    8.0
-}
-fn default_cs_blur() -> f32 {
-    1.5
-}
-fn default_cs_max_height() -> f32 {
-    6.0
-}
-fn default_black_rgba() -> ColorRgba {
-    ColorRgba::BLACK
+    pub fn uniform_px(v: f64) -> Self {
+        Self {
+            top: LayoutLength::px(v),
+            right: LayoutLength::px(v),
+            bottom: LayoutLength::px(v),
+            left: LayoutLength::px(v),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct ContactShadowSpec {
-    #[serde(default)]
-    pub y: f32,
-    #[serde(default = "default_cs_opacity")]
-    pub opacity: f32,
-    #[serde(default = "default_cs_scale")]
-    pub scale: f32,
-    #[serde(default = "default_cs_blur")]
-    pub blur: f32,
-    #[serde(default = "default_cs_max_height")]
-    pub max_height: f32,
-    #[serde(default = "default_black_rgba")]
-    pub color: ColorRgba,
+#[serde(tag = "unit", rename_all = "snake_case")]
+pub enum LayoutTrackMin {
+    Auto,
+    MinContent,
+    MaxContent,
+    Px { value: f32 },
+    Percent { value: f32 },
 }
 
-impl Default for ContactShadowSpec {
-    fn default() -> Self {
-        Self {
-            y: 0.0,
-            opacity: default_cs_opacity(),
-            scale: default_cs_scale(),
-            blur: default_cs_blur(),
-            max_height: default_cs_max_height(),
-            color: default_black_rgba(),
-        }
-    }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "unit", rename_all = "snake_case")]
+pub enum LayoutTrackMax {
+    Auto,
+    MinContent,
+    MaxContent,
+    Px { value: f32 },
+    Percent { value: f32 },
+    Fr { value: f32 },
 }
 
-fn default_pt3_zero() -> AnimatedPoint3 {
-    AnimatedPoint3::constant(0.0, 0.0, 0.0)
-}
-fn default_pt3_one() -> AnimatedPoint3 {
-    AnimatedPoint3::constant(1.0, 1.0, 1.0)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Transform3dSpec {
-    #[serde(default = "default_pt3_zero")]
-    pub position: AnimatedPoint3,
-    #[serde(default = "default_pt3_zero")]
-    pub rotation_deg: AnimatedPoint3,
-    #[serde(default = "default_pt3_one")]
-    pub scale: AnimatedPoint3,
-    #[serde(default = "default_pt3_zero")]
-    pub pivot: AnimatedPoint3,
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "unit", rename_all = "snake_case")]
+pub enum LayoutTrack {
+    Auto,
+    Px { value: f32 },
+    Percent { value: f32 },
+    Fr { value: f32 },
+    MinContent,
+    MaxContent,
+    MinMax { min: LayoutTrackMin, max: LayoutTrackMax },
 }
 
-impl Default for Transform3dSpec {
-    fn default() -> Self {
-        Self {
-            position: default_pt3_zero(),
-            rotation_deg: default_pt3_zero(),
-            scale: default_pt3_one(),
-            pivot: default_pt3_zero(),
-        }
-    }
-}
-
-fn anim_default_roughness() -> AnimatedNumber {
-    AnimatedNumber::constant(0.45)
-}
-fn default_black_anim_color() -> AnimatedColor {
-    AnimatedColor::solid(ColorRgba::BLACK)
-}
-fn default_uv_scale() -> [f32; 2] {
-    [1.0, 1.0]
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Material3dSpec {
-    #[serde(default = "default_white_color")]
-    pub base_color: AnimatedColor,
-    #[serde(default = "anim_zero")]
-    pub metallic: AnimatedNumber,
-    #[serde(default = "anim_default_roughness")]
-    pub roughness: AnimatedNumber,
-    #[serde(default = "default_black_anim_color")]
-    pub emissive: AnimatedColor,
-    #[serde(default = "anim_zero")]
-    pub emissive_intensity: AnimatedNumber,
-    #[serde(default = "anim_one")]
-    pub opacity: AnimatedNumber,
-    #[serde(default)]
-    pub double_sided: bool,
-    #[serde(default)]
-    pub texture_asset_id: Option<String>,
-    #[serde(default)]
-    pub video_trim_start_sec: f64,
-    #[serde(default = "default_one")]
-    pub video_playback_rate: f64,
-    #[serde(default)]
-    pub video_overflow: VideoOverflow,
-    #[serde(default = "default_uv_scale")]
-    pub uv_scale: [f32; 2],
-}
-
-impl Default for Material3dSpec {
-    fn default() -> Self {
-        Self {
-            base_color: default_white_color(),
-            metallic: anim_zero(),
-            roughness: anim_default_roughness(),
-            emissive: default_black_anim_color(),
-            emissive_intensity: anim_zero(),
-            opacity: anim_one(),
-            double_sided: false,
-            texture_asset_id: None,
-            video_trim_start_sec: 0.0,
-            video_playback_rate: 1.0,
-            video_overflow: VideoOverflow::Hold,
-            uv_scale: default_uv_scale(),
-        }
-    }
-}
-
-fn default_sectors() -> u32 {
-    32
-}
-fn default_stacks() -> u32 {
-    20
-}
-fn default_extrude_scale() -> f32 {
-    0.02
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "shape", rename_all = "snake_case")]
-pub enum Geometry3dSpec {
-    Box {
-        width: AnimatedNumber,
-        height: AnimatedNumber,
-        depth: AnimatedNumber,
-        #[serde(default = "anim_zero")]
-        radius: AnimatedNumber,
-    },
-    Sphere {
-        radius: AnimatedNumber,
-        #[serde(default = "default_sectors")]
-        sectors: u32,
-        #[serde(default = "default_stacks")]
-        stacks: u32,
-    },
-    Cylinder {
-        radius_top: AnimatedNumber,
-        radius_bottom: AnimatedNumber,
-        height: AnimatedNumber,
-        #[serde(default = "default_sectors")]
-        sectors: u32,
-    },
-    Torus {
-        radius: AnimatedNumber,
-        tube_radius: AnimatedNumber,
-        #[serde(default = "default_sectors")]
-        radial_segments: u32,
-        #[serde(default = "default_stacks")]
-        tubular_segments: u32,
-    },
-    Plane {
-        width: AnimatedNumber,
-        height: AnimatedNumber,
-    },
-    Extrude {
-        d: AnimatedString,
-        depth: AnimatedNumber,
-        #[serde(default = "anim_zero")]
-        bevel: AnimatedNumber,
-        #[serde(default = "default_true")]
-        center: bool,
-        #[serde(default = "default_extrude_scale")]
-        curve_scale: f32,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Node3dKind {
-    Group,
-    Mesh {
-        geometry: Geometry3dSpec,
-        #[serde(default)]
-        material: Material3dSpec,
-        #[serde(default)]
-        front_material: Option<Material3dSpec>,
-    },
-    Model {
-        asset_id: String,
-        #[serde(default)]
-        animation_index: Option<usize>,
-        #[serde(default)]
-        animation_time_sec: Option<AnimatedNumber>,
-        #[serde(default = "default_one")]
-        playback_rate: f64,
-        #[serde(default = "default_true")]
-        loop_animation: bool,
-        #[serde(default)]
-        material_override: Option<Material3dSpec>,
-    },
+pub enum GridPlacementSpec {
+    #[default]
+    Auto,
+    Line { index: i16 },
+    Span { count: u16 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GridLineSpec {
+    #[serde(default)]
+    pub start: GridPlacementSpec,
+    #[serde(default)]
+    pub end: GridPlacementSpec,
+}
+
+fn default_flex_shrink() -> f32 {
+    1.0
+}
+
+fn default_zero_edges() -> LayoutEdges {
+    LayoutEdges::zero()
+}
+
+/// Optional CSS Flexbox / Grid item layout properties attached to any `LayerNode` inside a `Layout` container.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Node3dSpec {
-    pub id: String,
-    #[serde(default = "default_true")]
-    pub visible: bool,
+pub struct LayoutItemSpec {
     #[serde(default)]
-    pub transform: Transform3dSpec,
-    pub kind: Node3dKind,
+    pub width: LayoutLength,
     #[serde(default)]
-    pub children: Vec<Node3dSpec>,
+    pub height: LayoutLength,
+    #[serde(default)]
+    pub min_width: LayoutLength,
+    #[serde(default)]
+    pub max_width: LayoutLength,
+    #[serde(default)]
+    pub min_height: LayoutLength,
+    #[serde(default)]
+    pub max_height: LayoutLength,
+    #[serde(default = "default_zero_edges")]
+    pub margin: LayoutEdges,
+    #[serde(default)]
+    pub flex_grow: f32,
+    #[serde(default = "default_flex_shrink")]
+    pub flex_shrink: f32,
+    #[serde(default)]
+    pub flex_basis: LayoutLength,
+    #[serde(default)]
+    pub align_self: Option<LayoutAlignItems>,
+    #[serde(default)]
+    pub justify_self: Option<LayoutAlignItems>,
+    #[serde(default)]
+    pub position: LayoutPosition,
+    #[serde(default)]
+    pub inset: LayoutEdges,
+    #[serde(default)]
+    pub aspect_ratio: Option<f32>,
+    #[serde(default)]
+    pub grid_column: GridLineSpec,
+    #[serde(default)]
+    pub grid_row: GridLineSpec,
 }
 
-fn anim_default_ambient3d() -> AnimatedNumber {
-    AnimatedNumber::constant(0.35)
-}
-fn anim_default_env3d() -> AnimatedNumber {
-    AnimatedNumber::constant(0.65)
-}
-fn default_msaa() -> u32 {
-    4
+impl Default for LayoutItemSpec {
+    fn default() -> Self {
+        Self {
+            width: LayoutLength::Auto,
+            height: LayoutLength::Auto,
+            min_width: LayoutLength::Auto,
+            max_width: LayoutLength::Auto,
+            min_height: LayoutLength::Auto,
+            max_height: LayoutLength::Auto,
+            margin: LayoutEdges::zero(),
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: LayoutLength::Auto,
+            align_self: None,
+            justify_self: None,
+            position: LayoutPosition::Relative,
+            inset: LayoutEdges::default(),
+            aspect_ratio: None,
+            grid_column: GridLineSpec::default(),
+            grid_row: GridLineSpec::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1319,8 +1260,14 @@ pub enum LayerKind {
         font_size: f32,
         #[serde(default = "default_weight")]
         font_weight: i32,
+        #[serde(default)]
+        italic: bool,
         #[serde(default = "default_white_color")]
         color: AnimatedColor,
+        #[serde(default)]
+        background_color: Option<AnimatedColor>,
+        #[serde(default)]
+        decoration: TextDecoration,
         #[serde(default)]
         align: TextAlign,
         #[serde(default)]
@@ -1328,6 +1275,8 @@ pub enum LayerKind {
         stroke: Option<StrokeSpec>,
         shadow: Option<DropShadowSpec>,
         max_lines: Option<usize>,
+        #[serde(default)]
+        ellipsis: Option<String>,
     },
     Image {
         asset_id: String,
@@ -1418,26 +1367,46 @@ pub enum LayerKind {
         #[serde(default)]
         overflow: VideoOverflow,
     },
-    /// Native Z-buffered PBR True 3D sub-scene (meshes, glTF/.glb/.obj models, SVG extrusion, video textures).
-    Scene3d {
-        width: AnimatedNumber,
-        height: AnimatedNumber,
+    /// W3C CSS Flexbox / Grid auto-layout container (powered by pure-Rust `taffy`).
+    Layout {
         #[serde(default)]
-        camera: Camera3dSpec,
-        #[serde(default = "default_white_color")]
-        ambient_color: AnimatedColor,
-        #[serde(default = "anim_default_ambient3d")]
-        ambient_intensity: AnimatedNumber,
-        #[serde(default = "anim_default_env3d")]
-        environment_intensity: AnimatedNumber,
+        display: LayoutDisplay,
         #[serde(default)]
-        lights: Vec<Light3dSpec>,
+        width: LayoutLength,
         #[serde(default)]
-        contact_shadow: Option<ContactShadowSpec>,
-        #[serde(default = "default_msaa")]
-        msaa: u32,
+        height: LayoutLength,
+        #[serde(default = "default_zero_edges")]
+        padding: LayoutEdges,
+        #[serde(default = "anim_zero")]
+        row_gap: AnimatedNumber,
+        #[serde(default = "anim_zero")]
+        column_gap: AnimatedNumber,
         #[serde(default)]
-        nodes: Vec<Node3dSpec>,
+        flex_direction: FlexDirection,
+        #[serde(default)]
+        flex_wrap: FlexWrap,
+        #[serde(default)]
+        justify_content: LayoutAlignContent,
+        #[serde(default)]
+        align_items: LayoutAlignItems,
+        #[serde(default)]
+        justify_items: LayoutAlignItems,
+        #[serde(default)]
+        align_content: LayoutAlignContent,
+        #[serde(default)]
+        grid_template_columns: Vec<LayoutTrack>,
+        #[serde(default)]
+        grid_template_rows: Vec<LayoutTrack>,
+        #[serde(default = "anim_zero")]
+        radius: AnimatedNumber,
+        #[serde(default)]
+        fill: Option<PaintFill>,
+        #[serde(default)]
+        stroke: Option<StrokeSpec>,
+        #[serde(default)]
+        clip_content: bool,
+        #[serde(default)]
+        children: Vec<LayerNode>,
     },
 }
 
@@ -1478,6 +1447,9 @@ pub struct LayerNode {
     /// Whether this layer responds to `scene.light_25d` shading (default `true`).
     #[serde(default = "default_true")]
     pub receive_light: bool,
+    /// Optional Flexbox/Grid child sizing & placement when nested inside `LayerKind::Layout`.
+    #[serde(default)]
+    pub layout: Option<LayoutItemSpec>,
     pub kind: LayerKind,
 }
 
@@ -1496,6 +1468,7 @@ impl Default for LayerNode {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Group {
                 children: Vec::new(),
                 preserve_3d: false,
@@ -1540,8 +1513,6 @@ pub struct SceneDocument {
     #[serde(default)]
     pub lotties: Vec<LottieAsset>,
     #[serde(default)]
-    pub models_3d: Vec<Model3dAsset>,
-    #[serde(default)]
     pub audio_tracks: Vec<AudioTrack>,
     /// Optional per-frame deterministic dedup keys (length == total_frames).
     pub frame_keys: Option<Vec<Option<String>>>,
@@ -1567,7 +1538,6 @@ impl Default for SceneDocument {
             image_sequences: Vec::new(),
             videos: Vec::new(),
             lotties: Vec::new(),
-            models_3d: Vec::new(),
             audio_tracks: Vec::new(),
             frame_keys: None,
             layers: Vec::new(),
@@ -1649,11 +1619,124 @@ pub struct RenderOptions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextMetrics {
+    /// Rendered longest line width in logical pixels (constrained by `max_width` if given).
+    pub width: f32,
+    /// Total paragraph height in logical pixels.
+    pub height: f32,
+    /// Unconstrained single-line natural width in logical pixels.
+    pub max_intrinsic_width: f32,
+    /// Minimum width without breaking inside words.
+    pub min_intrinsic_width: f32,
+    /// Laid-out line count.
+    pub line_count: usize,
+    /// True if text was truncated because it exceeded `max_lines`.
+    pub did_exceed_max_lines: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FitTextResult {
+    pub font_size: f32,
+    pub metrics: TextMetrics,
+    pub fits: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayoutNodeRect {
+    pub id: String,
+    pub kind: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub clipped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayoutWarning {
+    pub layer_id: String,
+    pub code: String,
+    pub message: String,
+    /// `[x, y, width, height]` in scene canvas logical pixels.
+    pub rect: [f32; 4],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameLayoutReport {
+    pub frame: u32,
+    pub nodes: Vec<LayoutNodeRect>,
+    pub warnings: Vec<LayoutWarning>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayoutInspectResult {
+    pub frames: Vec<FrameLayoutReport>,
+}
+
+fn default_min_font_size() -> f32 {
+    8.0
+}
+fn default_max_font_size() -> f32 {
+    256.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RuntimeCommand {
     Probe,
     Validate {
         scene: SceneDocument,
+    },
+    MeasureText {
+        #[serde(default)]
+        fonts: Vec<FontAsset>,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        runs: Vec<TextRunSpec>,
+        max_width: Option<f32>,
+        line_height: Option<f32>,
+        #[serde(default = "default_font_family")]
+        font_family: String,
+        #[serde(default = "default_font_size")]
+        font_size: f32,
+        #[serde(default = "default_weight")]
+        font_weight: i32,
+        #[serde(default)]
+        italic: bool,
+        #[serde(default)]
+        letter_spacing: f32,
+        max_lines: Option<usize>,
+        #[serde(default)]
+        ellipsis: Option<String>,
+    },
+    FitText {
+        #[serde(default)]
+        fonts: Vec<FontAsset>,
+        text: String,
+        target_width: f32,
+        target_height: Option<f32>,
+        #[serde(default = "default_min_font_size")]
+        min_font_size: f32,
+        #[serde(default = "default_max_font_size")]
+        max_font_size: f32,
+        #[serde(default = "default_font_family")]
+        font_family: String,
+        #[serde(default = "default_weight")]
+        font_weight: i32,
+        #[serde(default)]
+        italic: bool,
+        #[serde(default)]
+        letter_spacing: f32,
+        line_height_ratio: Option<f32>,
+        max_lines: Option<usize>,
+        #[serde(default)]
+        ellipsis: Option<String>,
+    },
+    InspectLayout {
+        scene: SceneDocument,
+        #[serde(default)]
+        frames: Vec<u32>,
     },
     Still {
         scene: SceneDocument,

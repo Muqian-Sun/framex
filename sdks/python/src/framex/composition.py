@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -10,13 +9,15 @@ from typing import Any, Callable, Sequence
 from ._runtime import FramexSession, _invoke_engine
 from .types import (
     BackendPreference,
+    FitTextResult,
     GridResult,
     HostProbeReport,
+    LayoutInspectResult,
     OutputInput,
     ProgressEvent,
-    ProjectedPoint2d,
     RenderResult,
     StillResult,
+    TextMetrics,
     ValidateResult,
 )
 
@@ -207,125 +208,186 @@ def _to_anim_point3(pt: Any, fallback: tuple[float, float, float], duration: int
     }
 
 
-def _to_static_point3(pt: Any, fallback: tuple[float, float, float]) -> dict[str, float]:
-    if pt is None:
-        return {"x": fallback[0], "y": fallback[1], "z": fallback[2]}
-    if isinstance(pt, dict):
-        return {"x": float(pt["x"]), "y": float(pt["y"]), "z": float(pt["z"])}
-    return {"x": float(pt[0]), "y": float(pt[1]), "z": float(pt[2])}
+def _to_layout_length(v: Any, duration: int, *, default_auto: bool = True) -> dict[str, Any]:
+    if v is None:
+        return {"unit": "auto"} if default_auto else {"unit": "px", "value": anim.constant(0.0)}
+    if isinstance(v, str):
+        s = v.strip()
+        if s == "auto":
+            return {"unit": "auto"}
+        if s.endswith("%"):
+            return {"unit": "percent", "value": anim.constant(float(s[:-1]))}
+        if s.endswith("px"):
+            return {"unit": "px", "value": anim.constant(float(s[:-2]))}
+        return {"unit": "px", "value": anim.constant(float(s))}
+    if isinstance(v, dict) and "unit" in v:
+        return v
+    return {"unit": "px", "value": _to_anim_num(v, 0.0, duration)}
 
 
-def _to_material3d(mat: dict[str, Any] | None, duration: int) -> dict[str, Any]:
-    src = mat or {}
-    uv = src.get("uv_scale", (1.0, 1.0))
+def _to_layout_edges(e: Any, duration: int, *, default_auto: bool = False) -> dict[str, Any]:
+    fallback = {"unit": "auto"} if default_auto else {"unit": "px", "value": anim.constant(0.0)}
+    if e is None:
+        return {"top": fallback, "right": fallback, "bottom": fallback, "left": fallback}
+    if isinstance(e, (list, tuple)):
+        if len(e) == 2:
+            vy = _to_layout_length(e[0], duration, default_auto=default_auto)
+            vx = _to_layout_length(e[1], duration, default_auto=default_auto)
+            return {"top": vy, "right": vx, "bottom": vy, "left": vx}
+        return {
+            "top": _to_layout_length(e[0], duration, default_auto=default_auto),
+            "right": _to_layout_length(e[1], duration, default_auto=default_auto),
+            "bottom": _to_layout_length(e[2], duration, default_auto=default_auto),
+            "left": _to_layout_length(e[3], duration, default_auto=default_auto),
+        }
+    if isinstance(e, dict) and "unit" not in e and "kind" not in e:
+        base = _to_layout_length(e["all"], duration, default_auto=default_auto) if "all" in e else fallback
+        vx = _to_layout_length(e["x"], duration, default_auto=default_auto) if "x" in e else base
+        vy = _to_layout_length(e["y"], duration, default_auto=default_auto) if "y" in e else base
+        return {
+            "top": _to_layout_length(e["top"], duration, default_auto=default_auto) if "top" in e else vy,
+            "right": _to_layout_length(e["right"], duration, default_auto=default_auto) if "right" in e else vx,
+            "bottom": _to_layout_length(e["bottom"], duration, default_auto=default_auto) if "bottom" in e else vy,
+            "left": _to_layout_length(e["left"], duration, default_auto=default_auto) if "left" in e else vx,
+        }
+    u = _to_layout_length(e, duration, default_auto=default_auto)
+    return {"top": u, "right": u, "bottom": u, "left": u}
+
+
+def _parse_track_min(tok: str) -> dict[str, Any]:
+    s = tok.strip()
+    if s == "auto":
+        return {"unit": "auto"}
+    if s in ("min-content", "min_content"):
+        return {"unit": "min_content"}
+    if s in ("max-content", "max_content"):
+        return {"unit": "max_content"}
+    if s.endswith("%"):
+        return {"unit": "percent", "value": float(s[:-1])}
+    return {"unit": "px", "value": float(s[:-2] if s.endswith("px") else s)}
+
+
+def _parse_track_max(tok: str) -> dict[str, Any]:
+    s = tok.strip()
+    if s == "auto":
+        return {"unit": "auto"}
+    if s in ("min-content", "min_content"):
+        return {"unit": "min_content"}
+    if s in ("max-content", "max_content"):
+        return {"unit": "max_content"}
+    if s.endswith("fr"):
+        return {"unit": "fr", "value": float(s[:-2])}
+    if s.endswith("%"):
+        return {"unit": "percent", "value": float(s[:-1])}
+    return {"unit": "px", "value": float(s[:-2] if s.endswith("px") else s)}
+
+
+def _parse_track_list_str(raw: str) -> list[dict[str, Any]]:
+    tokens: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in raw.strip():
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        if ch.isspace() and depth == 0:
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        tokens.append("".join(cur))
+
+    out: list[dict[str, Any]] = []
+    for tok in tokens:
+        s = tok.strip()
+        m_rep = re.fullmatch(r"repeat\(\s*(\d+)\s*,\s*(.+)\)", s, re.IGNORECASE)
+        if m_rep:
+            n = int(m_rep.group(1))
+            inner = _parse_track_list_str(m_rep.group(2))
+            for _ in range(n):
+                out.extend(inner)
+            continue
+        m_mm = re.fullmatch(r"minmax\(\s*([^,]+)\s*,\s*([^)]+)\s*\)", s, re.IGNORECASE)
+        if m_mm:
+            out.append({"unit": "min_max", "min": _parse_track_min(m_mm.group(1)), "max": _parse_track_max(m_mm.group(2))})
+            continue
+        if s == "auto":
+            out.append({"unit": "auto"})
+        elif s in ("min-content", "min_content"):
+            out.append({"unit": "min_content"})
+        elif s in ("max-content", "max_content"):
+            out.append({"unit": "max_content"})
+        elif s.endswith("fr"):
+            out.append({"unit": "fr", "value": float(s[:-2])})
+        elif s.endswith("%"):
+            out.append({"unit": "percent", "value": float(s[:-1])})
+        else:
+            out.append({"unit": "px", "value": float(s[:-2] if s.endswith("px") else s)})
+    return out
+
+
+def _to_layout_tracks(tracks: Any) -> list[dict[str, Any]]:
+    if tracks is None:
+        return []
+    items = [tracks] if isinstance(tracks, (int, float, str, dict)) else list(tracks)
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, (int, float)):
+            out.append({"unit": "px", "value": float(item)})
+        elif isinstance(item, str):
+            out.extend(_parse_track_list_str(item))
+        else:
+            out.append(item)
+    return out
+
+
+def _parse_grid_placement(tok: str) -> dict[str, Any]:
+    s = tok.strip().lower()
+    if not s or s == "auto":
+        return {"kind": "auto"}
+    m = re.fullmatch(r"span\s+(\d+)", s)
+    if m:
+        return {"kind": "span", "count": int(m.group(1))}
+    return {"kind": "line", "index": int(s)}
+
+
+def _to_grid_line(v: Any) -> dict[str, Any]:
+    if v is None:
+        return {"start": {"kind": "auto"}, "end": {"kind": "auto"}}
+    if isinstance(v, int):
+        return {"start": {"kind": "line", "index": v}, "end": {"kind": "auto"}}
+    if isinstance(v, str):
+        parts = v.split("/")
+        if len(parts) == 2:
+            return {"start": _parse_grid_placement(parts[0]), "end": _parse_grid_placement(parts[1])}
+        return {"start": _parse_grid_placement(v), "end": {"kind": "auto"}}
+    return v
+
+
+def _to_layout_item(item: dict[str, Any] | None, duration: int) -> dict[str, Any] | None:
+    if item is None:
+        return None
     return {
-        "base_color": _to_anim_color(src.get("base_color"), {"r": 255, "g": 255, "b": 255, "a": 255}),
-        "metallic": _to_anim_num(src.get("metallic", 0.0), 0.0, duration),
-        "roughness": _to_anim_num(src.get("roughness", 0.45), 0.45, duration),
-        "emissive": _to_anim_color(src.get("emissive"), {"r": 0, "g": 0, "b": 0, "a": 255}),
-        "emissive_intensity": _to_anim_num(src.get("emissive_intensity", 0.0), 0.0, duration),
-        "opacity": _to_anim_num(src.get("opacity", 1.0), 1.0, duration),
-        "double_sided": bool(src.get("double_sided", False)),
-        "texture_asset_id": src.get("texture_asset_id"),
-        "video_trim_start_sec": float(src.get("video_trim_start_sec", 0.0)),
-        "video_playback_rate": float(src.get("video_playback_rate", 1.0)),
-        "video_overflow": str(src.get("video_overflow", "hold")),
-        "uv_scale": [float(uv[0]), float(uv[1])],
-    }
-
-
-def _to_geometry3d(g: dict[str, Any], duration: int) -> dict[str, Any]:
-    shape = str(g["shape"])
-    if shape == "box":
-        return {
-            "shape": "box",
-            "width": _to_anim_num(g["width"], 1.0, duration),
-            "height": _to_anim_num(g["height"], 1.0, duration),
-            "depth": _to_anim_num(g["depth"], 1.0, duration),
-            "radius": _to_anim_num(g.get("radius", 0.0), 0.0, duration),
-        }
-    if shape == "sphere":
-        return {
-            "shape": "sphere",
-            "radius": _to_anim_num(g["radius"], 1.0, duration),
-            "sectors": int(g.get("sectors", 32)),
-            "stacks": int(g.get("stacks", 20)),
-        }
-    if shape == "cylinder":
-        return {
-            "shape": "cylinder",
-            "radius_top": _to_anim_num(g["radius_top"], 1.0, duration),
-            "radius_bottom": _to_anim_num(g["radius_bottom"], 1.0, duration),
-            "height": _to_anim_num(g["height"], 2.0, duration),
-            "sectors": int(g.get("sectors", 32)),
-        }
-    if shape == "torus":
-        return {
-            "shape": "torus",
-            "radius": _to_anim_num(g["radius"], 1.0, duration),
-            "tube_radius": _to_anim_num(g["tube_radius"], 0.35, duration),
-            "radial_segments": int(g.get("radial_segments", 32)),
-            "tubular_segments": int(g.get("tubular_segments", 20)),
-        }
-    if shape == "plane":
-        return {
-            "shape": "plane",
-            "width": _to_anim_num(g["width"], 2.0, duration),
-            "height": _to_anim_num(g["height"], 2.0, duration),
-        }
-    if shape == "extrude":
-        return {
-            "shape": "extrude",
-            "d": _to_anim_str(g["d"], duration),
-            "depth": _to_anim_num(g.get("depth", 0.4), 0.4, duration),
-            "bevel": _to_anim_num(g.get("bevel", 0.0), 0.0, duration),
-            "center": bool(g.get("center", True)),
-            "curve_scale": float(g.get("curve_scale", 0.02)),
-        }
-    raise ValueError(f"Unsupported 3D geometry shape: {shape!r}")
-
-
-def _to_node3d(n: dict[str, Any], idx: int, duration: int) -> dict[str, Any]:
-    raw_scale = n.get("scale")
-    if isinstance(raw_scale, (int, float)) or callable(raw_scale) or (isinstance(raw_scale, dict) and "kind" in raw_scale):
-        scale_in: Any = (raw_scale, raw_scale, raw_scale)
-    else:
-        scale_in = raw_scale
-    transform = {
-        "position": _to_anim_point3(n.get("position"), (0.0, 0.0, 0.0), duration),
-        "rotation_deg": _to_anim_point3(n.get("rotation"), (0.0, 0.0, 0.0), duration),
-        "scale": _to_anim_point3(scale_in, (1.0, 1.0, 1.0), duration),
-        "pivot": _to_anim_point3(n.get("pivot"), (0.0, 0.0, 0.0), duration),
-    }
-    kind_name = n.get("kind")
-    if kind_name == "model" or ("asset_id" in n and "geometry" not in n):
-        at = n.get("animation_time_sec")
-        mo = n.get("material_override")
-        kind: dict[str, Any] = {
-            "kind": "model",
-            "asset_id": str(n["asset_id"]),
-            "animation_index": int(n["animation_index"]) if n.get("animation_index") is not None else None,
-            "animation_time_sec": _to_anim_num(at, 0.0, duration) if at is not None else None,
-            "playback_rate": float(n.get("playback_rate", 1.0)),
-            "loop_animation": bool(n.get("loop_animation", True)),
-            "material_override": _to_material3d(mo, duration) if mo is not None else None,
-        }
-    elif "geometry" in n:
-        fm = n.get("front_material")
-        kind = {
-            "kind": "mesh",
-            "geometry": _to_geometry3d(n["geometry"], duration),
-            "material": _to_material3d(n.get("material"), duration),
-            "front_material": _to_material3d(fm, duration) if fm is not None else None,
-        }
-    else:
-        kind = {"kind": "group"}
-    return {
-        "id": str(n.get("id") or f"node3d_{idx + 1}"),
-        "visible": bool(n.get("visible", True)),
-        "transform": transform,
-        "kind": kind,
-        "children": [_to_node3d(ch, ci, duration) for ci, ch in enumerate(n.get("children") or [])],
+        "width": _to_layout_length(item.get("width"), duration, default_auto=True),
+        "height": _to_layout_length(item.get("height"), duration, default_auto=True),
+        "min_width": _to_layout_length(item.get("min_width"), duration, default_auto=True),
+        "max_width": _to_layout_length(item.get("max_width"), duration, default_auto=True),
+        "min_height": _to_layout_length(item.get("min_height"), duration, default_auto=True),
+        "max_height": _to_layout_length(item.get("max_height"), duration, default_auto=True),
+        "margin": _to_layout_edges(item.get("margin"), duration, default_auto=False),
+        "flex_grow": float(item.get("flex_grow", 0.0)),
+        "flex_shrink": float(item.get("flex_shrink", 1.0)),
+        "flex_basis": _to_layout_length(item.get("flex_basis"), duration, default_auto=True),
+        "align_self": item.get("align_self"),
+        "justify_self": item.get("justify_self"),
+        "position": str(item.get("position", "relative")),
+        "inset": _to_layout_edges(item.get("inset"), duration, default_auto=True),
+        "aspect_ratio": float(item["aspect_ratio"]) if item.get("aspect_ratio") is not None else None,
+        "grid_column": _to_grid_line(item.get("grid_column")),
+        "grid_row": _to_grid_line(item.get("grid_row")),
     }
 
 
@@ -654,6 +716,7 @@ class SequenceBuilder:
         opacity: NumberOrAnim = 1.0,
         backface_culling: bool = False,
         receive_light: bool = True,
+        layout: dict[str, Any] | None = None,
         corner_pin: dict[str, Any] | None = None,
         blend_mode: str = "src_over",
         blur: NumberOrAnim | None = None,
@@ -706,13 +769,14 @@ class SequenceBuilder:
             "matte": self._build_matte(matte),
             "motion_blur": _to_motion_blur(motion_blur),
             "receive_light": bool(receive_light),
+            "layout": _to_layout_item(layout, self._duration),
         }
 
     def rect(
         self,
         *,
-        width: NumberOrAnim,
-        height: NumberOrAnim,
+        width: NumberOrAnim = 0.0,
+        height: NumberOrAnim = 0.0,
         radius: NumberOrAnim = 0.0,
         fill: Any = None,
         stroke: dict[str, Any] | None = None,
@@ -809,12 +873,16 @@ class SequenceBuilder:
         font_family: str = "sans-serif",
         font_size: float = 32.0,
         font_weight: int = 400,
+        italic: bool = False,
         color: ColorInput | dict[str, Any] = "#FFFFFF",
+        background_color: ColorInput | dict[str, Any] | None = None,
+        decoration: str = "none",
         align: str = "left",
         letter_spacing: float = 0.0,
         stroke: dict[str, Any] | None = None,
         text_shadow: dict[str, Any] | None = None,
         max_lines: int | None = None,
+        ellipsis: str | None = None,
         **common: Any,
     ) -> SequenceBuilder:
         node = self._common(**common)
@@ -824,7 +892,14 @@ class SequenceBuilder:
                 "font_family": r["font_family"],
                 "font_size": float(r["font_size"]),
                 "font_weight": int(r.get("font_weight", 400)),
+                "italic": bool(r.get("italic", False)),
                 "color": _to_anim_color(r["color"], {"r": 255, "g": 255, "b": 255, "a": 255}),
+                "background_color": (
+                    _to_anim_color(r["background_color"], {"r": 0, "g": 0, "b": 0, "a": 0})
+                    if r.get("background_color") is not None
+                    else None
+                ),
+                "decoration": str(r.get("decoration", "none")),
                 "letter_spacing": float(r.get("letter_spacing", 0.0)),
                 "stroke": _to_stroke(r.get("stroke"), self._duration),
             }
@@ -839,12 +914,20 @@ class SequenceBuilder:
             "font_family": font_family,
             "font_size": float(font_size),
             "font_weight": int(font_weight),
+            "italic": bool(italic),
             "color": _to_anim_color(color, {"r": 255, "g": 255, "b": 255, "a": 255}),
+            "background_color": (
+                _to_anim_color(background_color, {"r": 0, "g": 0, "b": 0, "a": 0})
+                if background_color is not None
+                else None
+            ),
+            "decoration": decoration,
             "align": align,
             "letter_spacing": float(letter_spacing),
             "stroke": _to_stroke(stroke, self._duration),
             "shadow": _to_shadow(text_shadow, self._duration),
             "max_lines": max_lines,
+            "ellipsis": ellipsis,
         }
         self._layers.append(node)
         return self
@@ -853,8 +936,8 @@ class SequenceBuilder:
         self,
         *,
         asset_id: str,
-        width: NumberOrAnim,
-        height: NumberOrAnim,
+        width: NumberOrAnim = 0.0,
+        height: NumberOrAnim = 0.0,
         fit: str = "contain",
         radius: NumberOrAnim = 0.0,
         src_rect: dict[str, Any] | None = None,
@@ -879,8 +962,8 @@ class SequenceBuilder:
         self,
         *,
         asset_id: str,
-        width: NumberOrAnim,
-        height: NumberOrAnim,
+        width: NumberOrAnim = 0.0,
+        height: NumberOrAnim = 0.0,
         fit: str = "contain",
         radius: NumberOrAnim = 0.0,
         fps: float | None = None,
@@ -909,8 +992,8 @@ class SequenceBuilder:
         self,
         *,
         asset_id: str,
-        width: NumberOrAnim,
-        height: NumberOrAnim,
+        width: NumberOrAnim = 0.0,
+        height: NumberOrAnim = 0.0,
         fit: str = "cover",
         radius: NumberOrAnim = 0.0,
         trim_start_sec: float = 0.0,
@@ -963,8 +1046,8 @@ class SequenceBuilder:
         self,
         *,
         asset_id: str,
-        width: NumberOrAnim,
-        height: NumberOrAnim,
+        width: NumberOrAnim = 0.0,
+        height: NumberOrAnim = 0.0,
         fit: str = "contain",
         radius: NumberOrAnim = 0.0,
         trim_start_sec: float = 0.0,
@@ -989,97 +1072,6 @@ class SequenceBuilder:
         self._layers.append(node)
         return self
 
-    def scene_3d(
-        self,
-        *,
-        width: NumberOrAnim,
-        height: NumberOrAnim,
-        nodes: Sequence[dict[str, Any]],
-        camera: dict[str, Any] | None = None,
-        ambient_color: ColorInput | dict[str, Any] = "#FFFFFF",
-        ambient_intensity: NumberOrAnim = 0.35,
-        environment_intensity: NumberOrAnim = 0.65,
-        lights: Sequence[dict[str, Any]] | None = None,
-        contact_shadow: dict[str, Any] | bool | None = None,
-        msaa: int = 4,
-        **common: Any,
-    ) -> SequenceBuilder:
-        cam_in = camera or {}
-        cam_spec = {
-            "position": _to_anim_point3(cam_in.get("position"), (0.0, 0.0, 5.0), self._duration),
-            "target": _to_anim_point3(cam_in.get("target"), (0.0, 0.0, 0.0), self._duration),
-            "up": _to_static_point3(cam_in.get("up"), (0.0, 1.0, 0.0)),
-            "fov_deg": _to_anim_num(cam_in.get("fov", cam_in.get("fov_deg", 45.0)), 45.0, self._duration),
-            "near": float(cam_in.get("near", 0.05)),
-            "far": float(cam_in.get("far", 200.0)),
-        }
-        if lights is None:
-            norm_lights = [
-                {
-                    "kind": "directional",
-                    "direction": _to_anim_point3((0.5, 0.8, 0.7), (0.5, 0.8, 0.7), self._duration),
-                    "color": _to_anim_color("#FFFFFF", {"r": 255, "g": 255, "b": 255, "a": 255}),
-                    "intensity": anim.constant(1.15),
-                },
-                {
-                    "kind": "directional",
-                    "direction": _to_anim_point3((-0.6, 0.35, -0.5), (-0.6, 0.35, -0.5), self._duration),
-                    "color": _to_anim_color("#BAE6FD", {"r": 186, "g": 230, "b": 253, "a": 255}),
-                    "intensity": anim.constant(0.45),
-                },
-            ]
-        else:
-            norm_lights = []
-            for l3 in lights:
-                if l3.get("kind") == "point":
-                    norm_lights.append(
-                        {
-                            "kind": "point",
-                            "position": _to_anim_point3(l3.get("position"), (0.0, 2.0, 2.0), self._duration),
-                            "color": _to_anim_color(l3.get("color"), {"r": 255, "g": 255, "b": 255, "a": 255}),
-                            "intensity": _to_anim_num(l3.get("intensity", 1.0), 1.0, self._duration),
-                            "range": _to_anim_num(l3.get("range", 20.0), 20.0, self._duration),
-                        }
-                    )
-                else:
-                    norm_lights.append(
-                        {
-                            "kind": "directional",
-                            "direction": _to_anim_point3(l3.get("direction"), (0.0, 1.0, 1.0), self._duration),
-                            "color": _to_anim_color(l3.get("color"), {"r": 255, "g": 255, "b": 255, "a": 255}),
-                            "intensity": _to_anim_num(l3.get("intensity", 1.0), 1.0, self._duration),
-                        }
-                    )
-        cs_spec = None
-        if contact_shadow is True:
-            cs_spec = {}
-        elif isinstance(contact_shadow, dict):
-            cs_spec = {
-                "y": float(contact_shadow.get("y", 0.0)),
-                "opacity": float(contact_shadow.get("opacity", 0.35)),
-                "scale": float(contact_shadow.get("scale", 8.0)),
-                "blur": float(contact_shadow.get("blur", 1.5)),
-                "max_height": float(contact_shadow.get("max_height", 6.0)),
-                "color": parse_color(contact_shadow.get("color", "#000000")),
-            }
-
-        node = self._common(**common)
-        node["kind"] = {
-            "type": "scene3d",
-            "width": _to_anim_num(width, 0.0, self._duration),
-            "height": _to_anim_num(height, 0.0, self._duration),
-            "camera": cam_spec,
-            "ambient_color": _to_anim_color(ambient_color, {"r": 255, "g": 255, "b": 255, "a": 255}),
-            "ambient_intensity": _to_anim_num(ambient_intensity, 0.35, self._duration),
-            "environment_intensity": _to_anim_num(environment_intensity, 0.65, self._duration),
-            "lights": norm_lights,
-            "contact_shadow": cs_spec,
-            "msaa": int(msaa),
-            "nodes": [_to_node3d(n, idx, self._duration) for idx, n in enumerate(nodes)],
-        }
-        self._layers.append(node)
-        return self
-
     def group(
         self,
         build_children: Callable[[SequenceBuilder], None] | None = None,
@@ -1091,6 +1083,117 @@ class SequenceBuilder:
         children: list[dict[str, Any]] = []
         node = self._common(**common)
         node["kind"] = {"type": "group", "children": children, "preserve_3d": bool(preserve_3d)}
+        self._layers.append(node)
+        child_seq = SequenceBuilder(children, self._from, self._duration, self._next_id)
+        if build_children is not None:
+            build_children(child_seq)
+            return self
+        return child_seq
+
+    def flex(
+        self,
+        build_children: Callable[[SequenceBuilder], None] | None = None,
+        *,
+        width: Any = None,
+        height: Any = None,
+        padding: Any = None,
+        gap: NumberOrAnim | None = None,
+        row_gap: NumberOrAnim | None = None,
+        column_gap: NumberOrAnim | None = None,
+        direction: str = "row",
+        wrap: str = "no_wrap",
+        justify_content: str = "normal",
+        align_items: str = "normal",
+        align_content: str = "normal",
+        radius: NumberOrAnim = 0.0,
+        fill: Any = None,
+        stroke: dict[str, Any] | None = None,
+        clip_content: bool = False,
+        **common: Any,
+    ) -> SequenceBuilder:
+        """Creates a W3C Flexbox layout container (`with s.flex(direction='column', gap=16) as f:`)."""
+        children: list[dict[str, Any]] = []
+        node = self._common(**common)
+        rg = row_gap if row_gap is not None else (gap if gap is not None else 0.0)
+        cg = column_gap if column_gap is not None else (gap if gap is not None else 0.0)
+        node["kind"] = {
+            "type": "layout",
+            "display": "flex",
+            "width": _to_layout_length(width, self._duration, default_auto=True),
+            "height": _to_layout_length(height, self._duration, default_auto=True),
+            "padding": _to_layout_edges(padding, self._duration, default_auto=False),
+            "row_gap": _to_anim_num(rg, 0.0, self._duration),
+            "column_gap": _to_anim_num(cg, 0.0, self._duration),
+            "flex_direction": direction,
+            "flex_wrap": wrap,
+            "justify_content": justify_content,
+            "align_items": align_items,
+            "justify_items": "normal",
+            "align_content": align_content,
+            "grid_template_columns": [],
+            "grid_template_rows": [],
+            "radius": _to_anim_num(radius, 0.0, self._duration),
+            "fill": _to_paint_fill(fill, self._duration),
+            "stroke": _to_stroke(stroke, self._duration),
+            "clip_content": bool(clip_content),
+            "children": children,
+        }
+        self._layers.append(node)
+        child_seq = SequenceBuilder(children, self._from, self._duration, self._next_id)
+        if build_children is not None:
+            build_children(child_seq)
+            return self
+        return child_seq
+
+    def grid(
+        self,
+        build_children: Callable[[SequenceBuilder], None] | None = None,
+        *,
+        width: Any = None,
+        height: Any = None,
+        padding: Any = None,
+        gap: NumberOrAnim | None = None,
+        row_gap: NumberOrAnim | None = None,
+        column_gap: NumberOrAnim | None = None,
+        columns: Any = None,
+        rows: Any = None,
+        justify_content: str = "normal",
+        align_items: str = "normal",
+        justify_items: str = "normal",
+        align_content: str = "normal",
+        radius: NumberOrAnim = 0.0,
+        fill: Any = None,
+        stroke: dict[str, Any] | None = None,
+        clip_content: bool = False,
+        **common: Any,
+    ) -> SequenceBuilder:
+        """Creates a W3C CSS Grid layout container (`with s.grid(columns='1fr 1fr', gap=16) as g:`)."""
+        children: list[dict[str, Any]] = []
+        node = self._common(**common)
+        rg = row_gap if row_gap is not None else (gap if gap is not None else 0.0)
+        cg = column_gap if column_gap is not None else (gap if gap is not None else 0.0)
+        node["kind"] = {
+            "type": "layout",
+            "display": "grid",
+            "width": _to_layout_length(width, self._duration, default_auto=True),
+            "height": _to_layout_length(height, self._duration, default_auto=True),
+            "padding": _to_layout_edges(padding, self._duration, default_auto=False),
+            "row_gap": _to_anim_num(rg, 0.0, self._duration),
+            "column_gap": _to_anim_num(cg, 0.0, self._duration),
+            "flex_direction": "row",
+            "flex_wrap": "no_wrap",
+            "justify_content": justify_content,
+            "align_items": align_items,
+            "justify_items": justify_items,
+            "align_content": align_content,
+            "grid_template_columns": _to_layout_tracks(columns),
+            "grid_template_rows": _to_layout_tracks(rows),
+            "radius": _to_anim_num(radius, 0.0, self._duration),
+            "fill": _to_paint_fill(fill, self._duration),
+            "stroke": _to_stroke(stroke, self._duration),
+            "clip_content": bool(clip_content),
+            "children": children,
+        }
         self._layers.append(node)
         child_seq = SequenceBuilder(children, self._from, self._duration, self._next_id)
         if build_children is not None:
@@ -1129,7 +1232,6 @@ class Composition:
             "image_sequences": [],
             "videos": [],
             "lotties": [],
-            "models_3d": [],
             "audio_tracks": [],
             "frame_keys": None,
             "layers": [],
@@ -1273,10 +1375,6 @@ class Composition:
         self._doc["lotties"].append({"id": asset_id, "path": str(Path(file_path).resolve())})
         return self
 
-    def model_3d(self, asset_id: str, file_path: str | Path) -> Composition:
-        self._doc["models_3d"].append({"id": asset_id, "path": str(Path(file_path).resolve())})
-        return self
-
     def audio(
         self,
         file_path: str | Path,
@@ -1334,6 +1432,91 @@ class Composition:
     def validate(self, *, session: FramexSession | None = None) -> ValidateResult:
         return _invoke_engine(  # type: ignore[return-value]
             {"op": "validate", "scene": self._doc},
+            session=session or self._session,
+        )
+
+    def measure_text(
+        self,
+        text: str = "",
+        *,
+        runs: Sequence[dict[str, Any]] | None = None,
+        fonts: Sequence[dict[str, Any]] | None = None,
+        max_width: float | None = None,
+        line_height: float | None = None,
+        font_family: str = "sans-serif",
+        font_size: float = 32.0,
+        font_weight: int = 400,
+        italic: bool = False,
+        letter_spacing: float = 0.0,
+        max_lines: int | None = None,
+        ellipsis: str | None = None,
+        session: FramexSession | None = None,
+    ) -> TextMetrics:
+        all_fonts = list(self._doc["fonts"]) + list(fonts or [])
+        return measure_text(
+            text,
+            runs=runs,
+            fonts=all_fonts,
+            max_width=max_width,
+            line_height=line_height,
+            font_family=font_family,
+            font_size=font_size,
+            font_weight=font_weight,
+            italic=italic,
+            letter_spacing=letter_spacing,
+            max_lines=max_lines,
+            ellipsis=ellipsis,
+            session=session or self._session,
+        )
+
+    def fit_text(
+        self,
+        text: str,
+        *,
+        target_width: float,
+        target_height: float | None = None,
+        min_font_size: float = 8.0,
+        max_font_size: float = 256.0,
+        fonts: Sequence[dict[str, Any]] | None = None,
+        font_family: str = "sans-serif",
+        font_weight: int = 400,
+        italic: bool = False,
+        letter_spacing: float = 0.0,
+        line_height_ratio: float | None = None,
+        max_lines: int | None = None,
+        ellipsis: str | None = None,
+        session: FramexSession | None = None,
+    ) -> FitTextResult:
+        all_fonts = list(self._doc["fonts"]) + list(fonts or [])
+        return fit_text(
+            text,
+            target_width=target_width,
+            target_height=target_height,
+            min_font_size=min_font_size,
+            max_font_size=max_font_size,
+            fonts=all_fonts,
+            font_family=font_family,
+            font_weight=font_weight,
+            italic=italic,
+            letter_spacing=letter_spacing,
+            line_height_ratio=line_height_ratio,
+            max_lines=max_lines,
+            ellipsis=ellipsis,
+            session=session or self._session,
+        )
+
+    def inspect_layout(
+        self,
+        frames: Sequence[int] | None = None,
+        *,
+        session: FramexSession | None = None,
+    ) -> LayoutInspectResult:
+        return _invoke_engine(  # type: ignore[return-value]
+            {
+                "op": "inspect_layout",
+                "scene": self._doc,
+                "frames": [int(f) for f in (frames if frames is not None else [0])],
+            },
             session=session or self._session,
         )
 
@@ -1442,6 +1625,97 @@ class Composition:
         )
 
 
+def measure_text(
+    text: str = "",
+    *,
+    runs: Sequence[dict[str, Any]] | None = None,
+    fonts: Sequence[dict[str, Any]] | None = None,
+    max_width: float | None = None,
+    line_height: float | None = None,
+    font_family: str = "sans-serif",
+    font_size: float = 32.0,
+    font_weight: int = 400,
+    italic: bool = False,
+    letter_spacing: float = 0.0,
+    max_lines: int | None = None,
+    ellipsis: str | None = None,
+    session: FramexSession | None = None,
+) -> TextMetrics:
+    ir_runs = [
+        {
+            "text": {"kind": "static", "value": str(r["text"])},
+            "font_family": str(r["font_family"]),
+            "font_size": float(r["font_size"]),
+            "font_weight": int(r.get("font_weight", 400)),
+            "italic": bool(r.get("italic", False)),
+            "color": {"kind": "solid", "color": {"r": 255, "g": 255, "b": 255, "a": 255}},
+            "background_color": None,
+            "decoration": "none",
+            "letter_spacing": float(r.get("letter_spacing", 0.0)),
+            "stroke": None,
+        }
+        for r in (runs or [])
+    ]
+    ir_fonts = [{"family": str(f["family"]), "path": str(Path(f["path"]).resolve())} for f in (fonts or [])]
+    return _invoke_engine(  # type: ignore[return-value]
+        {
+            "op": "measure_text",
+            "fonts": ir_fonts,
+            "text": text,
+            "runs": ir_runs,
+            "max_width": float(max_width) if max_width is not None else None,
+            "line_height": float(line_height) if line_height is not None else None,
+            "font_family": font_family,
+            "font_size": float(font_size),
+            "font_weight": int(font_weight),
+            "italic": bool(italic),
+            "letter_spacing": float(letter_spacing),
+            "max_lines": max_lines,
+            "ellipsis": ellipsis,
+        },
+        session=session,
+    )
+
+
+def fit_text(
+    text: str,
+    *,
+    target_width: float,
+    target_height: float | None = None,
+    min_font_size: float = 8.0,
+    max_font_size: float = 256.0,
+    fonts: Sequence[dict[str, Any]] | None = None,
+    font_family: str = "sans-serif",
+    font_weight: int = 400,
+    italic: bool = False,
+    letter_spacing: float = 0.0,
+    line_height_ratio: float | None = None,
+    max_lines: int | None = None,
+    ellipsis: str | None = None,
+    session: FramexSession | None = None,
+) -> FitTextResult:
+    ir_fonts = [{"family": str(f["family"]), "path": str(Path(f["path"]).resolve())} for f in (fonts or [])]
+    return _invoke_engine(  # type: ignore[return-value]
+        {
+            "op": "fit_text",
+            "fonts": ir_fonts,
+            "text": text,
+            "target_width": float(target_width),
+            "target_height": float(target_height) if target_height is not None else None,
+            "min_font_size": float(min_font_size),
+            "max_font_size": float(max_font_size),
+            "font_family": font_family,
+            "font_weight": int(font_weight),
+            "italic": bool(italic),
+            "letter_spacing": float(letter_spacing),
+            "line_height_ratio": float(line_height_ratio) if line_height_ratio is not None else None,
+            "max_lines": max_lines,
+            "ellipsis": ellipsis,
+        },
+        session=session,
+    )
+
+
 def probe(
     *,
     session: FramexSession | None = None,
@@ -1450,75 +1724,3 @@ def probe(
         {"op": "probe"},
         session=session,
     )
-
-
-def project_3d(
-    point: Any,
-    camera: dict[str, Any] | None = None,
-    viewport: dict[str, float] | None = None,
-) -> ProjectedPoint2d:
-    """Projects a 3D world point onto 2D Scene3d layer pixel coordinates matching the native 3D camera."""
-    cam = camera or {}
-    vp = viewport or {"width": 1920.0, "height": 1080.0}
-    p3 = _to_static_point3(point, (0.0, 0.0, 0.0))
-    eye = _to_static_point3(cam.get("position"), (0.0, 0.0, 5.0))
-    target = _to_static_point3(cam.get("target"), (0.0, 0.0, 0.0))
-    up = _to_static_point3(cam.get("up"), (0.0, 1.0, 0.0))
-    fov = max(1.0, min(179.0, float(cam.get("fov", cam.get("fov_deg", 45.0)))))
-    near = max(1e-3, float(cam.get("near", 0.05)))
-    far = max(near + 1.0, float(cam.get("far", 200.0)))
-
-    def _sub(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
-        return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-    def _cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
-        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-
-    def _dot(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
-        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-    def _norm(v: tuple[float, float, float]) -> tuple[float, float, float]:
-        l = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-        return (v[0] / l, v[1] / l, v[2] / l) if l > 1e-6 else (0.0, 0.0, 1.0)
-
-    e = (eye["x"], eye["y"], eye["z"])
-    t = (target["x"], target["y"], target["z"])
-    u0 = (up["x"], up["y"], up["z"])
-    pv = (p3["x"], p3["y"], p3["z"])
-
-    f = _norm(_sub(t, e))
-    s = _cross(f, u0)
-    if _dot(s, s) <= 1e-8:
-        s = _cross(f, (0.0, 0.0, 1.0))
-        if _dot(s, s) <= 1e-8:
-            s = (1.0, 0.0, 0.0)
-    s = _norm(s)
-    u = _cross(s, f)
-
-    vx = _dot(s, pv) - _dot(s, e)
-    vy = _dot(u, pv) - _dot(u, e)
-    vz = -_dot(f, pv) + _dot(f, e)
-
-    vw = float(vp.get("width", 1920.0))
-    vh = float(vp.get("height", 1080.0))
-    vx0 = float(vp.get("x", 0.0))
-    vy0 = float(vp.get("y", 0.0))
-    aspect = max(1e-4, vw / max(1e-4, vh))
-    f_proj = 1.0 / max(1e-4, math.tan(math.radians(fov) * 0.5))
-    denom = near - far
-    cx = (f_proj / aspect) * vx
-    cy = f_proj * vy
-    cz = (far / denom) * vz + (far * near) / denom
-    cw = -vz
-
-    if cw <= 1e-4:
-        return {"x": vx0, "y": vy0, "depth": 1.0, "visible": False}
-    x_ndc = cx / cw
-    y_ndc = cy / cw
-    z_ndc = cz / cw
-    return {
-        "x": vx0 + (x_ndc * 0.5 + 0.5) * vw,
-        "y": vy0 + (0.5 - y_ndc * 0.5) * vh,
-        "depth": z_ndc,
-        "visible": cw > near and cz >= 0.0 and z_ndc <= 1.0,
-    }

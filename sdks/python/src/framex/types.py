@@ -40,8 +40,35 @@ Extrapolation = Literal["clamp", "extend", "identity"]
 StrokeCap = Literal["butt", "round", "square"]
 StrokeJoin = Literal["miter", "round", "bevel"]
 TextAlign = Literal["left", "center", "right"]
+TextDecoration = Literal["none", "underline", "line_through", "overline"]
 FitMode = Literal["contain", "cover", "fill"]
 VideoOverflow = Literal["hold", "loop", "transparent"]
+LayoutDisplay = Literal["flex", "grid"]
+FlexDirection = Literal["row", "column", "row_reverse", "column_reverse"]
+FlexWrap = Literal["no_wrap", "wrap", "wrap_reverse"]
+LayoutAlignItems = Literal[
+    "normal",
+    "start",
+    "end",
+    "flex_start",
+    "flex_end",
+    "center",
+    "baseline",
+    "stretch",
+]
+LayoutAlignContent = Literal[
+    "normal",
+    "start",
+    "end",
+    "flex_start",
+    "flex_end",
+    "center",
+    "stretch",
+    "space_between",
+    "space_evenly",
+    "space_around",
+]
+LayoutPosition = Literal["relative", "absolute"]
 VideoCodec = Literal["h264", "h265", "vp9", "prores4444"]
 BackendPreference = Literal["auto", "gpu", "cpu"]
 
@@ -62,13 +89,6 @@ class Point3(TypedDict):
     x: float
     y: float
     z: float
-
-
-class ProjectedPoint2d(TypedDict):
-    x: float
-    y: float
-    depth: float
-    visible: bool
 
 
 class CropSpec(TypedDict):
@@ -170,3 +190,45 @@ class RenderResult(TypedDict):
     elapsed_sec: float
     fps: float
     outputs: list[EncodedOutputInfo]
+
+
+class TextMetrics(TypedDict):
+    width: float
+    height: float
+    max_intrinsic_width: float
+    min_intrinsic_width: float
+    line_count: int
+    did_exceed_max_lines: bool
+
+
+class FitTextResult(TypedDict):
+    font_size: float
+    metrics: TextMetrics
+    fits: bool
+
+
+class LayoutNodeRect(TypedDict):
+    id: str
+    kind: str
+    x: float
+    y: float
+    width: float
+    height: float
+    clipped: bool
+
+
+class LayoutWarning(TypedDict):
+    layer_id: str
+    code: str
+    message: str
+    rect: list[float]
+
+
+class FrameLayoutReport(TypedDict):
+    frame: int
+    nodes: list[LayoutNodeRect]
+    warnings: list[LayoutWarning]
+
+
+class LayoutInspectResult(TypedDict):
+    frames: list[FrameLayoutReport]

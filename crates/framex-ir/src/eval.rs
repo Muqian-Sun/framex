@@ -1,7 +1,5 @@
 //! Pure deterministic per-frame scene evaluation.
 
-use std::collections::HashSet;
-
 use crate::motion::{interpolate, spring};
 use crate::scene::*;
 
@@ -229,150 +227,73 @@ pub struct EvaluatedTextRun {
     pub font_family: String,
     pub font_size: f32,
     pub font_weight: i32,
+    pub italic: bool,
     pub color: ColorRgba,
+    pub background_color: Option<ColorRgba>,
+    pub decoration: TextDecoration,
     pub letter_spacing: f32,
     pub stroke: Option<EvaluatedStroke>,
 }
 
-#[derive(Debug, Clone)]
-pub struct EvaluatedCamera3d {
-    pub position: Point3,
-    pub target: Point3,
-    pub up: Point3,
-    pub fov_deg: f32,
-    pub near: f32,
-    pub far: f32,
+#[derive(Debug, Clone, Copy, Default)]
+pub enum EvaluatedLayoutLength {
+    #[default]
+    Auto,
+    Px(f32),
+    /// Percentage in `[0.0, 100.0]`.
+    Percent(f32),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EvaluatedLayoutEdges {
+    pub top: EvaluatedLayoutLength,
+    pub right: EvaluatedLayoutLength,
+    pub bottom: EvaluatedLayoutLength,
+    pub left: EvaluatedLayoutLength,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EvaluatedLayoutItem {
+    pub width: EvaluatedLayoutLength,
+    pub height: EvaluatedLayoutLength,
+    pub min_width: EvaluatedLayoutLength,
+    pub max_width: EvaluatedLayoutLength,
+    pub min_height: EvaluatedLayoutLength,
+    pub max_height: EvaluatedLayoutLength,
+    pub margin: EvaluatedLayoutEdges,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: EvaluatedLayoutLength,
+    pub align_self: Option<LayoutAlignItems>,
+    pub justify_self: Option<LayoutAlignItems>,
+    pub position: LayoutPosition,
+    pub inset: EvaluatedLayoutEdges,
+    pub aspect_ratio: Option<f32>,
+    pub grid_column: GridLineSpec,
+    pub grid_row: GridLineSpec,
 }
 
 #[derive(Debug, Clone)]
-pub enum EvaluatedLight3d {
-    Directional {
-        direction: Point3,
-        color: ColorRgba,
-        intensity: f32,
-    },
-    Point {
-        position: Point3,
-        color: ColorRgba,
-        intensity: f32,
-        range: f32,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct EvaluatedTransform3d {
-    pub position: Point3,
-    pub rotation_deg: Point3,
-    pub scale: Point3,
-    pub pivot: Point3,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum EvaluatedTexture3d {
-    Image(String),
-    Video {
-        key: VideoFrameKey,
-        source_time_us: i64,
-    },
-}
-
-impl EvaluatedTexture3d {
-    pub fn source_time_sec(&self) -> f64 {
-        match self {
-            Self::Image(_) => 0.0,
-            Self::Video { source_time_us, .. } => (*source_time_us as f64) / 1_000_000.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct EvaluatedMaterial3d {
-    pub base_color: ColorRgba,
-    pub metallic: f32,
-    pub roughness: f32,
-    pub emissive: ColorRgba,
-    pub emissive_intensity: f32,
-    pub opacity: f32,
-    pub double_sided: bool,
-    pub texture: Option<EvaluatedTexture3d>,
-    pub uv_scale: [f32; 2],
-}
-
-#[derive(Debug, Clone)]
-pub enum EvaluatedGeometry3d {
-    Box {
-        width: f32,
-        height: f32,
-        depth: f32,
-        radius: f32,
-    },
-    Sphere {
-        radius: f32,
-        sectors: u32,
-        stacks: u32,
-    },
-    Cylinder {
-        radius_top: f32,
-        radius_bottom: f32,
-        height: f32,
-        sectors: u32,
-    },
-    Torus {
-        radius: f32,
-        tube_radius: f32,
-        radial_segments: u32,
-        tubular_segments: u32,
-    },
-    Plane {
-        width: f32,
-        height: f32,
-    },
-    Extrude {
-        d: String,
-        depth: f32,
-        bevel: f32,
-        center: bool,
-        curve_scale: f32,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub enum EvaluatedNode3dKind {
-    Group,
-    Mesh {
-        geometry: EvaluatedGeometry3d,
-        material: EvaluatedMaterial3d,
-        front_material: Option<EvaluatedMaterial3d>,
-    },
-    Model {
-        asset_id: String,
-        animation_index: Option<usize>,
-        animation_time_sec: f64,
-        loop_animation: bool,
-        material_override: Option<EvaluatedMaterial3d>,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct EvaluatedNode3d {
-    pub id: String,
-    pub transform: EvaluatedTransform3d,
-    pub kind: EvaluatedNode3dKind,
-    pub children: Vec<EvaluatedNode3d>,
-}
-
-#[derive(Debug, Clone)]
-pub struct EvaluatedScene3d {
-    pub width: f32,
-    pub height: f32,
-    pub camera: EvaluatedCamera3d,
-    pub ambient_color: ColorRgba,
-    pub ambient_intensity: f32,
-    pub environment_intensity: f32,
-    pub lights: Vec<EvaluatedLight3d>,
-    pub contact_shadow: Option<ContactShadowSpec>,
-    pub msaa: u32,
-    pub nodes: Vec<EvaluatedNode3d>,
+pub struct EvaluatedLayoutContainer {
+    pub display: LayoutDisplay,
+    pub width: EvaluatedLayoutLength,
+    pub height: EvaluatedLayoutLength,
+    pub padding: EvaluatedLayoutEdges,
+    pub row_gap: f32,
+    pub column_gap: f32,
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    pub justify_content: LayoutAlignContent,
+    pub align_items: LayoutAlignItems,
+    pub justify_items: LayoutAlignItems,
+    pub align_content: LayoutAlignContent,
+    pub grid_template_columns: Vec<LayoutTrack>,
+    pub grid_template_rows: Vec<LayoutTrack>,
+    pub radius: f32,
+    pub fill: Option<EvaluatedFill>,
+    pub stroke: Option<EvaluatedStroke>,
+    pub clip_content: bool,
+    pub children: Vec<EvaluatedLayer>,
 }
 
 #[derive(Debug, Clone)]
@@ -418,12 +339,16 @@ pub enum EvaluatedLayerKind {
         font_family: String,
         font_size: f32,
         font_weight: i32,
+        italic: bool,
         color: ColorRgba,
+        background_color: Option<ColorRgba>,
+        decoration: TextDecoration,
         align: TextAlign,
         letter_spacing: f32,
         stroke: Option<EvaluatedStroke>,
         shadow: Option<EvaluatedShadow>,
         max_lines: Option<usize>,
+        ellipsis: Option<String>,
     },
     Image {
         asset_id: String,
@@ -469,7 +394,7 @@ pub enum EvaluatedLayerKind {
         explicit_frame: Option<f32>,
         overflow: VideoOverflow,
     },
-    Scene3d(Box<EvaluatedScene3d>),
+    Layout(Box<EvaluatedLayoutContainer>),
 }
 
 #[derive(Debug, Clone)]
@@ -486,6 +411,7 @@ pub struct EvaluatedLayer {
     pub clip: Option<EvaluatedClip>,
     pub matte: Option<EvaluatedMatte>,
     pub receive_light: bool,
+    pub layout: Option<EvaluatedLayoutItem>,
     pub kind: EvaluatedLayerKind,
 }
 
@@ -959,168 +885,51 @@ fn eval_light_25d(light: &Light25dSpec, t: f64, fps: f64) -> EvaluatedLight25d {
     }
 }
 
-fn eval_material_3d(
-    mat: &Material3dSpec,
-    lf: f64,
-    fps: f64,
-    video_ids: &HashSet<&str>,
-) -> EvaluatedMaterial3d {
-    let texture = mat.texture_asset_id.as_ref().map(|aid| {
-        if video_ids.contains(aid.as_str()) {
-            let source_time_sec = (mat.video_trim_start_sec + (lf / fps) * mat.video_playback_rate).max(0.0);
-            let source_time_us = (source_time_sec * 1_000_000.0).round() as i64;
-            EvaluatedTexture3d::Video {
-                key: VideoFrameKey::new(aid.clone(), source_time_sec, mat.video_overflow),
-                source_time_us,
-            }
-        } else {
-            EvaluatedTexture3d::Image(aid.clone())
+fn eval_layout_len(len: &LayoutLength, lf: f64, fps: f64) -> EvaluatedLayoutLength {
+    match len {
+        LayoutLength::Auto => EvaluatedLayoutLength::Auto,
+        LayoutLength::Px { value } => EvaluatedLayoutLength::Px(eval_number_at(value, lf, fps) as f32),
+        LayoutLength::Percent { value } => {
+            EvaluatedLayoutLength::Percent(eval_number_at(value, lf, fps) as f32)
         }
-    });
-    EvaluatedMaterial3d {
-        base_color: eval_color_at(&mat.base_color, lf),
-        metallic: eval_number_at(&mat.metallic, lf, fps).clamp(0.0, 1.0) as f32,
-        roughness: eval_number_at(&mat.roughness, lf, fps).clamp(0.04, 1.0) as f32,
-        emissive: eval_color_at(&mat.emissive, lf),
-        emissive_intensity: eval_number_at(&mat.emissive_intensity, lf, fps).max(0.0) as f32,
-        opacity: eval_number_at(&mat.opacity, lf, fps).clamp(0.0, 1.0) as f32,
-        double_sided: mat.double_sided,
-        texture,
-        uv_scale: mat.uv_scale,
     }
 }
 
-fn eval_node_3d(
-    node: &Node3dSpec,
-    lf: f64,
-    fps: f64,
-    video_ids: &HashSet<&str>,
-) -> Option<EvaluatedNode3d> {
-    if !node.visible {
-        return None;
+fn eval_layout_edges(edges: &LayoutEdges, lf: f64, fps: f64) -> EvaluatedLayoutEdges {
+    EvaluatedLayoutEdges {
+        top: eval_layout_len(&edges.top, lf, fps),
+        right: eval_layout_len(&edges.right, lf, fps),
+        bottom: eval_layout_len(&edges.bottom, lf, fps),
+        left: eval_layout_len(&edges.left, lf, fps),
     }
-    let transform = EvaluatedTransform3d {
-        position: eval_point3_at(&node.transform.position, lf, fps),
-        rotation_deg: eval_point3_at(&node.transform.rotation_deg, lf, fps),
-        scale: eval_point3_at(&node.transform.scale, lf, fps),
-        pivot: eval_point3_at(&node.transform.pivot, lf, fps),
-    };
-    let kind = match &node.kind {
-        Node3dKind::Group => EvaluatedNode3dKind::Group,
-        Node3dKind::Mesh {
-            geometry,
-            material,
-            front_material,
-        } => {
-            let ev_geom = match geometry {
-                Geometry3dSpec::Box {
-                    width,
-                    height,
-                    depth,
-                    radius,
-                } => EvaluatedGeometry3d::Box {
-                    width: eval_number_at(width, lf, fps).max(0.0) as f32,
-                    height: eval_number_at(height, lf, fps).max(0.0) as f32,
-                    depth: eval_number_at(depth, lf, fps).max(0.0) as f32,
-                    radius: eval_number_at(radius, lf, fps).max(0.0) as f32,
-                },
-                Geometry3dSpec::Sphere {
-                    radius,
-                    sectors,
-                    stacks,
-                } => EvaluatedGeometry3d::Sphere {
-                    radius: eval_number_at(radius, lf, fps).max(0.0) as f32,
-                    sectors: (*sectors).max(3),
-                    stacks: (*stacks).max(2),
-                },
-                Geometry3dSpec::Cylinder {
-                    radius_top,
-                    radius_bottom,
-                    height,
-                    sectors,
-                } => EvaluatedGeometry3d::Cylinder {
-                    radius_top: eval_number_at(radius_top, lf, fps).max(0.0) as f32,
-                    radius_bottom: eval_number_at(radius_bottom, lf, fps).max(0.0) as f32,
-                    height: eval_number_at(height, lf, fps).max(0.0) as f32,
-                    sectors: (*sectors).max(3),
-                },
-                Geometry3dSpec::Torus {
-                    radius,
-                    tube_radius,
-                    radial_segments,
-                    tubular_segments,
-                } => EvaluatedGeometry3d::Torus {
-                    radius: eval_number_at(radius, lf, fps).max(0.0) as f32,
-                    tube_radius: eval_number_at(tube_radius, lf, fps).max(0.0) as f32,
-                    radial_segments: (*radial_segments).max(3),
-                    tubular_segments: (*tubular_segments).max(3),
-                },
-                Geometry3dSpec::Plane { width, height } => EvaluatedGeometry3d::Plane {
-                    width: eval_number_at(width, lf, fps).max(0.0) as f32,
-                    height: eval_number_at(height, lf, fps).max(0.0) as f32,
-                },
-                Geometry3dSpec::Extrude {
-                    d,
-                    depth,
-                    bevel,
-                    center,
-                    curve_scale,
-                } => EvaluatedGeometry3d::Extrude {
-                    d: eval_string_at(d, lf),
-                    depth: eval_number_at(depth, lf, fps).max(0.001) as f32,
-                    bevel: eval_number_at(bevel, lf, fps).max(0.0) as f32,
-                    center: *center,
-                    curve_scale: *curve_scale,
-                },
-            };
-            EvaluatedNode3dKind::Mesh {
-                geometry: ev_geom,
-                material: eval_material_3d(material, lf, fps, video_ids),
-                front_material: front_material
-                    .as_ref()
-                    .map(|fm| eval_material_3d(fm, lf, fps, video_ids)),
-            }
-        }
-        Node3dKind::Model {
-            asset_id,
-            animation_index,
-            animation_time_sec,
-            playback_rate,
-            loop_animation,
-            material_override,
-        } => {
-            let anim_t = match animation_time_sec {
-                Some(spec) => eval_number_at(spec, lf, fps).max(0.0),
-                None => ((lf.max(0.0) / fps) * *playback_rate).max(0.0),
-            };
-            EvaluatedNode3dKind::Model {
-                asset_id: asset_id.clone(),
-                animation_index: *animation_index,
-                animation_time_sec: anim_t,
-                loop_animation: *loop_animation,
-                material_override: material_override
-                    .as_ref()
-                    .map(|mo| eval_material_3d(mo, lf, fps, video_ids)),
-            }
-        }
-    };
-    Some(EvaluatedNode3d {
-        id: node.id.clone(),
-        transform,
-        kind,
-        children: node
-            .children
-            .iter()
-            .filter_map(|c| eval_node_3d(c, lf, fps, video_ids))
-            .collect(),
-    })
+}
+
+fn eval_layout_item(item: &LayoutItemSpec, lf: f64, fps: f64) -> EvaluatedLayoutItem {
+    EvaluatedLayoutItem {
+        width: eval_layout_len(&item.width, lf, fps),
+        height: eval_layout_len(&item.height, lf, fps),
+        min_width: eval_layout_len(&item.min_width, lf, fps),
+        max_width: eval_layout_len(&item.max_width, lf, fps),
+        min_height: eval_layout_len(&item.min_height, lf, fps),
+        max_height: eval_layout_len(&item.max_height, lf, fps),
+        margin: eval_layout_edges(&item.margin, lf, fps),
+        flex_grow: item.flex_grow.max(0.0),
+        flex_shrink: item.flex_shrink.max(0.0),
+        flex_basis: eval_layout_len(&item.flex_basis, lf, fps),
+        align_self: item.align_self,
+        justify_self: item.justify_self,
+        position: item.position,
+        inset: eval_layout_edges(&item.inset, lf, fps),
+        aspect_ratio: item.aspect_ratio.filter(|v| v.is_finite() && *v > 0.0),
+        grid_column: item.grid_column,
+        grid_row: item.grid_row,
+    }
 }
 
 fn eval_layer(
     layer: &LayerNode,
     ctx: EvalTimeCtx,
     sequences: &[ImageSequenceAsset],
-    video_ids: &HashSet<&str>,
 ) -> Option<EvaluatedLayer> {
     if !layer.visible {
         return None;
@@ -1220,7 +1029,7 @@ fn eval_layer(
 
     let matte = layer.matte.as_ref().map(|m| EvaluatedMatte {
         mode: m.mode,
-        layer: eval_layer(&m.layer, child_ctx, sequences, video_ids).map(Box::new),
+        layer: eval_layer(&m.layer, child_ctx, sequences).map(Box::new),
     });
 
     let kind = match &layer.kind {
@@ -1230,7 +1039,7 @@ fn eval_layer(
         } => EvaluatedLayerKind::Group {
             children: children
                 .iter()
-                .filter_map(|ch| eval_layer(ch, child_ctx, sequences, video_ids))
+                .filter_map(|ch| eval_layer(ch, child_ctx, sequences))
                 .collect(),
             preserve_3d: *preserve_3d,
         },
@@ -1298,12 +1107,16 @@ fn eval_layer(
             font_family,
             font_size,
             font_weight,
+            italic,
             color,
+            background_color,
+            decoration,
             align,
             letter_spacing,
             stroke,
             shadow,
             max_lines,
+            ellipsis,
         } => EvaluatedLayerKind::Text {
             text: eval_string_at(text, lf),
             runs: runs
@@ -1313,7 +1126,10 @@ fn eval_layer(
                     font_family: r.font_family.clone(),
                     font_size: r.font_size,
                     font_weight: r.font_weight,
+                    italic: r.italic,
                     color: eval_color_at(&r.color, lf),
+                    background_color: r.background_color.as_ref().map(|c| eval_color_at(c, lf)),
+                    decoration: r.decoration,
                     letter_spacing: r.letter_spacing,
                     stroke: eval_stroke(&r.stroke, lf, fps),
                 })
@@ -1323,12 +1139,16 @@ fn eval_layer(
             font_family: font_family.clone(),
             font_size: *font_size,
             font_weight: *font_weight,
+            italic: *italic,
             color: eval_color_at(color, lf),
+            background_color: background_color.as_ref().map(|c| eval_color_at(c, lf)),
+            decoration: *decoration,
             align: *align,
             letter_spacing: *letter_spacing,
             stroke: eval_stroke(stroke, lf, fps),
             shadow: eval_shadow(shadow, lf, fps),
             max_lines: *max_lines,
+            ellipsis: ellipsis.clone(),
         },
         LayerKind::Image {
             asset_id,
@@ -1486,61 +1306,48 @@ fn eval_layer(
                 .map(|ef| eval_number_at(ef, lf, fps) as f32),
             overflow: *overflow,
         },
-        LayerKind::Scene3d {
+        LayerKind::Layout {
+            display,
             width,
             height,
-            camera,
-            ambient_color,
-            ambient_intensity,
-            environment_intensity,
-            lights,
-            contact_shadow,
-            msaa,
-            nodes,
-        } => EvaluatedLayerKind::Scene3d(Box::new(EvaluatedScene3d {
-            width: eval_number_at(width, lf, fps).max(0.0) as f32,
-            height: eval_number_at(height, lf, fps).max(0.0) as f32,
-            camera: EvaluatedCamera3d {
-                position: eval_point3_at(&camera.position, lf, fps),
-                target: eval_point3_at(&camera.target, lf, fps),
-                up: camera.up,
-                fov_deg: eval_number_at(&camera.fov_deg, lf, fps).clamp(1.0, 179.0) as f32,
-                near: camera.near.max(1e-3),
-                far: camera.far.max(camera.near + 1.0),
-            },
-            ambient_color: eval_color_at(ambient_color, lf),
-            ambient_intensity: eval_number_at(ambient_intensity, lf, fps).max(0.0) as f32,
-            environment_intensity: eval_number_at(environment_intensity, lf, fps).max(0.0) as f32,
-            lights: lights
+            padding,
+            row_gap,
+            column_gap,
+            flex_direction,
+            flex_wrap,
+            justify_content,
+            align_items,
+            justify_items,
+            align_content,
+            grid_template_columns,
+            grid_template_rows,
+            radius,
+            fill,
+            stroke,
+            clip_content,
+            children,
+        } => EvaluatedLayerKind::Layout(Box::new(EvaluatedLayoutContainer {
+            display: *display,
+            width: eval_layout_len(width, lf, fps),
+            height: eval_layout_len(height, lf, fps),
+            padding: eval_layout_edges(padding, lf, fps),
+            row_gap: eval_number_at(row_gap, lf, fps).max(0.0) as f32,
+            column_gap: eval_number_at(column_gap, lf, fps).max(0.0) as f32,
+            flex_direction: *flex_direction,
+            flex_wrap: *flex_wrap,
+            justify_content: *justify_content,
+            align_items: *align_items,
+            justify_items: *justify_items,
+            align_content: *align_content,
+            grid_template_columns: grid_template_columns.clone(),
+            grid_template_rows: grid_template_rows.clone(),
+            radius: eval_number_at(radius, lf, fps).max(0.0) as f32,
+            fill: eval_fill(fill, lf, fps),
+            stroke: eval_stroke(stroke, lf, fps),
+            clip_content: *clip_content,
+            children: children
                 .iter()
-                .map(|l3| match l3 {
-                    Light3dSpec::Directional {
-                        direction,
-                        color,
-                        intensity,
-                    } => EvaluatedLight3d::Directional {
-                        direction: eval_point3_at(direction, lf, fps),
-                        color: eval_color_at(color, lf),
-                        intensity: eval_number_at(intensity, lf, fps).max(0.0) as f32,
-                    },
-                    Light3dSpec::Point {
-                        position,
-                        color,
-                        intensity,
-                        range,
-                    } => EvaluatedLight3d::Point {
-                        position: eval_point3_at(position, lf, fps),
-                        color: eval_color_at(color, lf),
-                        intensity: eval_number_at(intensity, lf, fps).max(0.0) as f32,
-                        range: eval_number_at(range, lf, fps).max(0.01) as f32,
-                    },
-                })
-                .collect(),
-            contact_shadow: *contact_shadow,
-            msaa: *msaa,
-            nodes: nodes
-                .iter()
-                .filter_map(|n| eval_node_3d(n, lf, fps, video_ids))
+                .filter_map(|ch| eval_layer(ch, child_ctx, sequences))
                 .collect(),
         })),
     };
@@ -1558,6 +1365,7 @@ fn eval_layer(
         clip: eval_clip(&layer.clip, lf, fps),
         matte,
         receive_light: layer.receive_light,
+        layout: layer.layout.as_ref().map(|li| eval_layout_item(li, lf, fps)),
         kind,
     })
 }
@@ -1591,11 +1399,10 @@ pub fn evaluate_frame_sample(
         .light_25d
         .as_ref()
         .map(|l| eval_light_25d(l, cam_t, scene.fps));
-    let video_ids: HashSet<&str> = scene.videos.iter().map(|v| v.id.as_str()).collect();
     let layers = scene
         .layers
         .iter()
-        .filter_map(|l| eval_layer(l, ctx, &scene.image_sequences, &video_ids))
+        .filter_map(|l| eval_layer(l, ctx, &scene.image_sequences))
         .collect();
     EvaluatedFrame {
         frame: base_frame,
@@ -1639,39 +1446,6 @@ pub struct VideoFrameRequest {
 
 /// Collects all video layer demands required to draw a frame, preserving per-layer stream cursors.
 pub fn collect_video_requests(eval: &EvaluatedFrame) -> Vec<VideoFrameRequest> {
-    fn walk_mat(layer_id: &str, node_id: &str, slot: &str, mat: &EvaluatedMaterial3d, out: &mut Vec<VideoFrameRequest>) {
-        if let Some(tex @ EvaluatedTexture3d::Video { key, .. }) = &mat.texture {
-            out.push(VideoFrameRequest {
-                stream_key: format!("{layer_id}::{node_id}::{slot}"),
-                key: key.clone(),
-                source_time_sec: tex.source_time_sec(),
-            });
-        }
-    }
-    fn walk_nodes3d(layer_id: &str, nodes: &[EvaluatedNode3d], out: &mut Vec<VideoFrameRequest>) {
-        for n in nodes {
-            match &n.kind {
-                EvaluatedNode3dKind::Mesh {
-                    material,
-                    front_material,
-                    ..
-                } => {
-                    walk_mat(layer_id, &n.id, "mat", material, out);
-                    if let Some(fm) = front_material {
-                        walk_mat(layer_id, &n.id, "front", fm, out);
-                    }
-                }
-                EvaluatedNode3dKind::Model {
-                    material_override: Some(mo),
-                    ..
-                } => {
-                    walk_mat(layer_id, &n.id, "override", mo, out);
-                }
-                _ => {}
-            }
-            walk_nodes3d(layer_id, &n.children, out);
-        }
-    }
     fn walk(layers: &[EvaluatedLayer], out: &mut Vec<VideoFrameRequest>) {
         for l in layers {
             if let Some(m) = &l.matte {
@@ -1691,7 +1465,7 @@ pub fn collect_video_requests(eval: &EvaluatedFrame) -> Vec<VideoFrameRequest> {
                     source_time_sec: *source_time_sec,
                 }),
                 EvaluatedLayerKind::Group { children, .. } => walk(children, out),
-                EvaluatedLayerKind::Scene3d(s3d) => walk_nodes3d(&l.id, &s3d.nodes, out),
+                EvaluatedLayerKind::Layout(layout) => walk(&layout.children, out),
                 _ => {}
             }
         }
@@ -1748,7 +1522,8 @@ pub fn collect_effective_audio_tracks(scene: &SceneDocument) -> Vec<AudioTrack> 
                         });
                     }
                 }
-                LayerKind::Group { children, .. } => walk(children, fps, video_paths, out),
+                LayerKind::Group { children, .. }
+                | LayerKind::Layout { children, .. } => walk(children, fps, video_paths, out),
                 _ => {}
             }
         }
