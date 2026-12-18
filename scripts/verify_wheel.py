@@ -99,9 +99,34 @@ def verify_wheel_install_smoke(whl: Path) -> None:
         )
 
 
+def verify_artifacts_dir(artifacts_dir: Path) -> None:
+    if not artifacts_dir.is_dir():
+        raise SystemExit(f"Artifacts directory does not exist: {artifacts_dir}")
+    entries = sorted(artifacts_dir.iterdir(), key=lambda p: p.name)
+    non_files = [p.name for p in entries if not p.is_file()]
+    if non_files:
+        raise SystemExit(f"Unexpected non-file entries in {artifacts_dir}: {non_files}")
+    suffixes = sorted(p.suffix for p in entries)
+    if suffixes != [".tgz", ".whl"]:
+        raise SystemExit(
+            f"Expected exactly 1 .tgz and 1 .whl (zero standalone binary leak) in {artifacts_dir}, "
+            f"found: {[p.name for p in entries]}"
+        )
+    for p in entries:
+        size = p.stat().st_size
+        if size < MIN_BINARY_BYTES:
+            raise SystemExit(f"Artifact {p.name} is suspiciously small: {size} bytes (< {MIN_BINARY_BYTES})")
+        print(f"  {p.name} ({size / (1024 * 1024):.2f} MiB, {size} bytes)")
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[1] == "--verify-artifacts-dir":
+        verify_artifacts_dir(Path(argv[2]))
+        return 0
     if len(argv) != 2:
-        raise SystemExit(f"Usage: {argv[0]} <release-artifacts-dir>")
+        raise SystemExit(
+            f"Usage: {argv[0]} <release-artifacts-dir> | --verify-artifacts-dir <release-artifacts-dir>"
+        )
     artifacts_dir = Path(argv[1])
     whl = verify_wheel_archive(artifacts_dir)
     verify_wheel_install_smoke(whl)
