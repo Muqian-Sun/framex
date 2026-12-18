@@ -669,6 +669,105 @@ pub fn validate_scene_sksl(scene: &SceneDocument) -> Vec<Diagnostic> {
     diags
 }
 
+/// Metadata extracted from static images, SVGs, and animated GIF / animated WebP files via Skia.
+#[derive(Debug, Clone)]
+pub struct ImageInspectInfo {
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub has_alpha: bool,
+    pub is_animated: bool,
+    pub frame_count: u64,
+    pub duration_sec: Option<f64>,
+    pub fps: f64,
+}
+
+/// Inspects a local image/GIF/WebP/SVG file via Skia (`Codec` / `svg::Dom`).
+/// Returns `Ok(None)` when the file is not an image format (e.g., MP4/WebM/WAV/MP3) so the caller
+/// can hand off to FFmpeg without error.
+pub fn inspect_image_file(path: &str) -> Result<Option<ImageInspectInfo>, RenderError> {
+    let bytes = fs::read(path).map_err(|source| RenderError::AssetIo {
+        path: path.into(),
+        source,
+    })?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+
+    // 1. SVG detection (extension or XML/SVG prefix)
+    let is_svg_ext = path.to_ascii_lowercase().ends_with(".svg");
+    let trimmed = bytes
+        .iter()
+        .position(|&b| !b.is_ascii_whitespace())
+        .map(|i| &bytes[i..])
+        .unwrap_or(&bytes);
+    if is_svg_ext || trimmed.starts_with(b"<svg") || trimmed.starts_with(b"<?xml") {
+        let fm = FontMgr::new();
+        if let Ok(dom) = skia_safe::svg::Dom::from_bytes(&bytes, fm) {
+            let root = dom.root();
+            let sz = root.intrinsic_size();
+            let vb = root.view_box();
+            let (w, h) = if sz.width > 0.0 && sz.height > 0.0 {
+                (sz.width.round() as u32, sz.height.round() as u32)
+            } else if let Some(r) = vb {
+                (r.width().round().max(1.0) as u32, r.height().round().max(1.0) as u32)
+            } else {
+                (0, 0)
+            };
+            return Ok(Some(ImageInspectInfo {
+                width: w,
+                height: h,
+                format: "svg".to_string(),
+                has_alpha: true,
+                is_animated: false,
+                frame_count: 1,
+                duration_sec: None,
+                fps: 0.0,
+            }));
+        }
+    }
+
+    // 2. Raster & animated raster (PNG, JPEG, GIF, WebP, BMP, ICO) via Skia Codec
+    let data = Data::new_copy(&bytes);
+    let Some(mut codec) = Codec::from_data(data) else {
+        return Ok(None);
+    };
+    let info = codec.info();
+    let width = info.width().max(0) as u32;
+    let height = info.height().max(0) as u32;
+    let has_alpha = info.alpha_type() != AlphaType::Opaque;
+    let format = format!("{:?}", codec.encoded_format()).to_ascii_lowercase();
+    let frame_count = codec.get_frame_count().max(1);
+    let is_animated = frame_count > 1;
+    let (duration_sec, fps) = if is_animated {
+        let mut total_ms = 0.0f64;
+        for i in 0..frame_count {
+            let d = codec.get_frame_info(i).map(|fi| fi.duration).unwrap_or(100);
+            total_ms += if d <= 0 { 100.0 } else { d as f64 };
+        }
+        let dur = total_ms / 1000.0;
+        let est_fps = if dur > 1e-6 {
+            (frame_count as f64) / dur
+        } else {
+            0.0
+        };
+        (Some(dur), est_fps)
+    } else {
+        (None, 0.0)
+    };
+
+    Ok(Some(ImageInspectInfo {
+        width,
+        height,
+        format,
+        has_alpha,
+        is_animated,
+        frame_count: frame_count as u64,
+        duration_sec,
+        fps,
+    }))
+}
+
 /// Fail-closed validation of declared Lottie JSON assets on disk via ThorVG.
 pub fn validate_scene_lotties(scene: &SceneDocument) -> Vec<Diagnostic> {
     let mut diags = Vec::new();

@@ -1,13 +1,16 @@
 //! framex-media: In-process FFmpeg 8 (rsmpeg) video/audio encoding, decoding, SIMD YUV conversion,
 //! transparent WebM VP9 & ProRes 4444 alpha output, and lossless packet concatenation.
 
+pub mod analyze;
 pub mod audio;
 pub mod concat;
 pub mod convert;
 pub mod decoder;
 pub mod encoder;
+pub mod inspect;
 pub mod probe;
 
+pub use analyze::{analyze_audio, AudioAnalysisOptions, AudioAnalysisReport};
 pub use audio::{mix_audio_tracks, AudioStreamWriter, MixedAudio};
 pub use concat::concat_and_mux;
 pub use convert::{
@@ -16,6 +19,7 @@ pub use convert::{
 };
 pub use decoder::{DecodedRgbaFrame, VideoDecoderPool};
 pub use encoder::{EncodedOutputInfo, VideoStreamEncoder};
+pub use inspect::{inspect_media_ffmpeg, AudioStreamInfo, MediaInfo, VideoStreamInfo};
 pub use probe::{has_encoder, probe_media_capabilities, resolve_encoder, HostMediaCapabilities, MediaError, ResolvedEncoder};
 
 /// Silences verbose FFmpeg C library info logs (keeps errors only) so SDK IPC streams stay clean.
@@ -738,5 +742,200 @@ mod tests {
                 "repeat_last_frame must extend WebP ANMF frame 0 duration to 200ms for {tag}"
             );
         }
+    }
+
+    #[test]
+    fn m3_inspect_media_and_analyze_audio_fft_rms_and_beats() {
+        let dir = tempdir().unwrap();
+
+        // 1. Inspect MP4 (H.264 + AAC) and transparent WebM (VP9 alpha) and WAV (audio-only)
+        let wav_440 = dir.path().join("sine440.wav");
+        let wav_4000 = dir.path().join("sine4000.wav");
+        let wav_beats = dir.path().join("beats120.wav");
+        let wav_silent = dir.path().join("silent.wav");
+        write_freq_wav(&wav_440, 1.0, 44_100, 440.0, 16000.0);
+        write_freq_wav(&wav_4000, 1.0, 44_100, 4000.0, 16000.0);
+        write_freq_wav(&wav_silent, 1.0, 44_100, 440.0, 0.0);
+
+        // Synthesize a clean 120 BPM click track (3.0s, sharp 20ms bursts at 0.5s, 1.0s, 1.5s, 2.0s, 2.5s)
+        {
+            let sr = 44_100u32;
+            let total = (3 * sr) as usize;
+            let data_bytes = (total * 2) as u32;
+            let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&sr.to_le_bytes());
+            buf.extend_from_slice(&(sr * 2).to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&data_bytes.to_le_bytes());
+            let burst_len = (0.025 * sr as f64) as usize;
+            let hit_starts: Vec<usize> = [0.5, 1.0, 1.5, 2.0, 2.5]
+                .iter()
+                .map(|t| (t * sr as f64) as usize)
+                .collect();
+            for i in 0..total {
+                let mut sample = 0.0f64;
+                for &hs in &hit_starts {
+                    if i >= hs && i < hs + burst_len {
+                        let env = 1.0 - ((i - hs) as f64) / (burst_len as f64);
+                        // Broadband percussive click (180Hz + 1200Hz + 3600Hz)
+                        let t = (i as f64) / (sr as f64);
+                        let s = (2.0 * std::f64::consts::PI * 180.0 * t).sin()
+                            + 0.7 * (2.0 * std::f64::consts::PI * 1200.0 * t).sin()
+                            + 0.5 * (2.0 * std::f64::consts::PI * 3600.0 * t).sin();
+                        sample = s * env * 12000.0;
+                    }
+                }
+                buf.extend_from_slice(&(sample.clamp(-32767.0, 32767.0) as i16).to_le_bytes());
+            }
+            fs::write(&wav_beats, buf).unwrap();
+        }
+
+        // Encode tiny alpha WebM & H.264 MP4 with audio to inspect
+        let mp4_path = dir.path().join("inspect.mp4");
+        let webm_path = dir.path().join("inspect_alpha.webm");
+        let frame_rgba = vec![120u8; 64 * 48 * 4];
+        let mixed = mix_audio_tracks(
+            &[AudioTrack {
+                path: wav_440.to_string_lossy().into(),
+                start_frame: 0,
+                trim_start_sec: 0.0,
+                duration_sec: Some(0.5),
+                volume: AnimatedNumber::constant(0.8),
+                pan: AnimatedNumber::constant(0.0),
+                lowpass_hz: None,
+                highpass_hz: None,
+                filter_q: 0.707,
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                playback_rate: 1.0,
+                loop_audio: false,
+            }],
+            30.0,
+            0,
+            15,
+            48_000,
+        )
+        .unwrap()
+        .unwrap();
+        let wav_bytes = mixed.to_wav_bytes();
+        assert!(wav_bytes.starts_with(b"RIFF") && &wav_bytes[8..12] == b"WAVE");
+        assert!(wav_bytes.len() > 44);
+
+        let mp4_spec = OutputSpec {
+            output_path: mp4_path.to_string_lossy().into(),
+            codec: VideoCodec::H264,
+            encoder: EncoderPreference::Software,
+            alpha: false,
+            width: None,
+            height: None,
+            crop: None,
+            bitrate: None,
+            crf: Some(28),
+            gop: None,
+            preset: Some("ultrafast".into()),
+            audio_bitrate: None,
+            audio_sample_rate: None,
+        };
+        let mut enc = VideoStreamEncoder::open(&mp4_spec, 64, 48, 30.0, 2, true, true, false).unwrap();
+        for f in 0..15 {
+            enc.encode_rgba(f, &frame_rgba, 64, 48).unwrap();
+        }
+        enc.finish(Some(&mixed)).unwrap();
+
+        let webm_spec = OutputSpec {
+            output_path: webm_path.to_string_lossy().into(),
+            codec: VideoCodec::Vp9,
+            encoder: EncoderPreference::Software,
+            alpha: true,
+            width: None,
+            height: None,
+            crop: None,
+            bitrate: None,
+            crf: Some(32),
+            gop: None,
+            preset: None,
+            audio_bitrate: None,
+            audio_sample_rate: None,
+        };
+        let mut wenc = VideoStreamEncoder::open(&webm_spec, 64, 48, 30.0, 2, false, false, false).unwrap();
+        for f in 0..6 {
+            wenc.encode_rgba(f, &frame_rgba, 64, 48).unwrap();
+        }
+        wenc.finish(None).unwrap();
+
+        let mp4_info = inspect_media_ffmpeg(mp4_path.to_str().unwrap()).unwrap();
+        assert_eq!(mp4_info.media_type, "video");
+        let mv = mp4_info.video.as_ref().unwrap();
+        assert_eq!((mv.width, mv.height, mv.has_alpha), (64, 48, false));
+        assert!((mv.fps - 30.0).abs() < 0.5, "unexpected fps {}", mv.fps);
+        let ma = mp4_info.audio.as_ref().unwrap();
+        assert_eq!((ma.sample_rate, ma.channels), (48_000, 2));
+
+        let webm_info = inspect_media_ffmpeg(webm_path.to_str().unwrap()).unwrap();
+        assert_eq!(webm_info.media_type, "video");
+        assert!(webm_info.video.as_ref().unwrap().has_alpha, "VP9 alpha_mode=1 must report has_alpha=true");
+
+        let wav_info = inspect_media_ffmpeg(wav_440.to_str().unwrap()).unwrap();
+        assert_eq!(wav_info.media_type, "audio");
+        assert!(wav_info.video.is_none());
+        assert_eq!(wav_info.audio.as_ref().unwrap().sample_rate, 44_100);
+        assert!(inspect_media_ffmpeg("/nonexistent/file_xyz_m3.mp4").is_err());
+
+        // 2. Analyze 440 Hz vs 4000 Hz sine waves with realfft
+        let opts = AudioAnalysisOptions {
+            fps: 30.0,
+            fft_size: 1024,
+            num_bands: 16,
+            smoothing: 0.0,
+            ..AudioAnalysisOptions::default()
+        };
+        let rep440 = analyze_audio(wav_440.to_str().unwrap(), &opts).unwrap();
+        let rep4000 = analyze_audio(wav_4000.to_str().unwrap(), &opts).unwrap();
+        assert_eq!(rep440.total_frames, 30);
+        assert_eq!(rep440.bands.len(), 30);
+        assert_eq!(rep440.bands[15].len(), 16);
+        // 16000/32768 * 0.7071 ≈ 0.345 RMS
+        assert!((rep440.rms[15] - 0.345).abs() < 0.05, "unexpected 440Hz RMS: {}", rep440.rms[15]);
+        let argmax = |v: &[f32]| -> usize {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        let bin440 = argmax(&rep440.bands[15]);
+        let bin4000 = argmax(&rep4000.bands[15]);
+        assert!(
+            bin440 < bin4000 && bin440 <= 7 && bin4000 >= 10,
+            "440Hz peak band ({bin440}) must be strictly below 4000Hz peak band ({bin4000})"
+        );
+
+        // 3. Beat / onset detection on 120 BPM click track + zero false beats on silence
+        let beat_rep = analyze_audio(wav_beats.to_str().unwrap(), &opts).unwrap();
+        assert!(
+            beat_rep.beats.len() >= 4 && beat_rep.beats.len() <= 6,
+            "expected ~5 beats on 120 BPM track, got {:?}",
+            beat_rep.beats
+        );
+        // First beat at 0.5s = frame 15 (±2 frames)
+        assert!(
+            beat_rep.beats.iter().any(|&f| (f as i32 - 15).abs() <= 2),
+            "expected beat near frame 15, got {:?}",
+            beat_rep.beats
+        );
+        let bpm = beat_rep.estimated_bpm.expect("must estimate BPM on 120 BPM click track");
+        assert!((bpm - 120.0).abs() <= 8.0, "expected ~120 BPM, got {bpm}");
+
+        let sil_rep = analyze_audio(wav_silent.to_str().unwrap(), &opts).unwrap();
+        assert!(sil_rep.rms.iter().all(|&r| r < 1e-4));
+        assert!(sil_rep.beats.is_empty(), "silence must produce zero beats, got {:?}", sil_rep.beats);
     }
 }

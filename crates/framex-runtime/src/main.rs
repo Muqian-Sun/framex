@@ -6,11 +6,14 @@
 
 use std::io::{self, BufReader, Read, Write};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use framex_engine::{
-    fit_text, inspect_layout_with_cache, measure_text, probe_host, render_grid_with_cache,
-    render_still_with_cache, render_video_with_cache, validate_document, EngineError,
-    SessionAssetCache,
+    analyze_audio_file, fit_text, highlight_code, inspect_layout_with_cache, inspect_media,
+    measure_text, parse_captions, probe_host, render_grid_with_cache, render_still_with_cache,
+    render_video_with_cache, run_preview_server, validate_document, AudioAnalysisOptions,
+    EngineError, PreviewReadyInfo, SessionAssetCache,
 };
 use framex_ir::{decode_request, Diagnostic, ProtocolRequest, RuntimeCommand};
 use serde::Serialize;
@@ -28,6 +31,18 @@ enum RuntimeEvent<T: Serialize> {
         total: u32,
         fps: f64,
         backend: String,
+    },
+    PreviewReady {
+        url: String,
+        host: String,
+        port: u16,
+        scene_id: String,
+        width: u32,
+        height: u32,
+        fps: f64,
+        total_frames: u32,
+        backend: String,
+        has_audio: bool,
     },
     Result {
         ok: bool,
@@ -229,6 +244,141 @@ fn dispatch_request(req: ProtocolRequest, asset_cache: Option<&mut SessionAssetC
                     emit_json_line(&RuntimeEvent::Result {
                         ok: true,
                         data: res,
+                    });
+                    ExitCode::SUCCESS
+                }
+                Err(e) => handle_engine_error(e),
+            }
+        }
+        RuntimeCommand::InspectMedia { path } => match inspect_media(&path) {
+            Ok(info) => {
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: info,
+                });
+                ExitCode::SUCCESS
+            }
+            Err(e) => handle_engine_error(e),
+        },
+        RuntimeCommand::AnalyzeAudio {
+            path,
+            fps,
+            fft_size,
+            num_bands,
+            min_hz,
+            max_hz,
+            min_db,
+            max_db,
+            smoothing,
+            beat_sensitivity,
+            min_beat_gap_sec,
+            start_sec,
+            duration_sec,
+        } => {
+            let opts = AudioAnalysisOptions {
+                fps,
+                fft_size,
+                num_bands,
+                min_hz,
+                max_hz,
+                min_db,
+                max_db,
+                smoothing,
+                beat_sensitivity,
+                min_beat_gap_sec,
+                start_sec,
+                duration_sec,
+            };
+            match analyze_audio_file(&path, &opts) {
+                Ok(rep) => {
+                    emit_json_line(&RuntimeEvent::Result {
+                        ok: true,
+                        data: rep,
+                    });
+                    ExitCode::SUCCESS
+                }
+                Err(e) => handle_engine_error(e),
+            }
+        }
+        RuntimeCommand::ParseCaptions {
+            path,
+            content,
+            format,
+            max_words_per_cue,
+            max_chars_per_cue,
+            offset_sec,
+        } => match parse_captions(
+            path.as_deref(),
+            content.as_deref(),
+            format.as_deref(),
+            max_words_per_cue,
+            max_chars_per_cue,
+            offset_sec,
+        ) {
+            Ok(parsed) => {
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: parsed,
+                });
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                emit_error("CAPTIONS_ERROR", msg, vec![]);
+                ExitCode::from(1)
+            }
+        },
+        RuntimeCommand::HighlightCode {
+            code,
+            language,
+            theme,
+        } => match highlight_code(&code, &language, &theme) {
+            Ok(hl) => {
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: hl,
+                });
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                emit_error("HIGHLIGHT_ERROR", msg, vec![]);
+                ExitCode::from(1)
+            }
+        },
+        RuntimeCommand::Preview {
+            scene,
+            host,
+            port,
+            scale,
+            backend,
+        } => {
+            let stop = Arc::new(AtomicBool::new(false));
+            match run_preview_server(
+                &scene,
+                &host,
+                port,
+                scale,
+                backend,
+                asset_cache,
+                stop,
+                |info: &PreviewReadyInfo| {
+                    emit_json_line(&RuntimeEvent::<()>::PreviewReady {
+                        url: info.url.clone(),
+                        host: info.host.clone(),
+                        port: info.port,
+                        scene_id: info.scene_id.clone(),
+                        width: info.width,
+                        height: info.height,
+                        fps: info.fps,
+                        total_frames: info.total_frames,
+                        backend: info.backend.clone(),
+                        has_audio: info.has_audio,
+                    });
+                },
+            ) {
+                Ok(info) => {
+                    emit_json_line(&RuntimeEvent::Result {
+                        ok: true,
+                        data: info,
                     });
                     ExitCode::SUCCESS
                 }

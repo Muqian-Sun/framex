@@ -1833,6 +1833,68 @@ pub enum RuntimeCommand {
         scene: SceneDocument,
         options: RenderOptions,
     },
+    InspectMedia {
+        path: String,
+    },
+    AnalyzeAudio {
+        path: String,
+        #[serde(default = "default_analyze_fps")]
+        fps: f64,
+        #[serde(default = "default_fft_size")]
+        fft_size: usize,
+        #[serde(default = "default_num_bands")]
+        num_bands: usize,
+        #[serde(default = "default_min_hz")]
+        min_hz: f32,
+        #[serde(default = "default_max_hz")]
+        max_hz: f32,
+        #[serde(default = "default_min_db")]
+        min_db: f32,
+        #[serde(default = "default_max_db")]
+        max_db: f32,
+        #[serde(default = "default_smoothing")]
+        smoothing: f32,
+        #[serde(default = "default_beat_sensitivity")]
+        beat_sensitivity: f32,
+        #[serde(default = "default_min_beat_gap_sec")]
+        min_beat_gap_sec: f64,
+        #[serde(default)]
+        start_sec: f64,
+        #[serde(default)]
+        duration_sec: Option<f64>,
+    },
+    ParseCaptions {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        max_words_per_cue: Option<usize>,
+        #[serde(default)]
+        max_chars_per_cue: Option<usize>,
+        #[serde(default)]
+        offset_sec: f64,
+    },
+    HighlightCode {
+        code: String,
+        #[serde(default = "default_code_lang")]
+        language: String,
+        #[serde(default = "default_code_theme")]
+        theme: String,
+    },
+    Preview {
+        scene: SceneDocument,
+        #[serde(default = "default_preview_host")]
+        host: String,
+        #[serde(default)]
+        port: u16,
+        #[serde(default = "default_one")]
+        scale: f64,
+        #[serde(default)]
+        backend: BackendPreference,
+    },
 }
 
 fn default_cols() -> u32 {
@@ -1843,6 +1905,45 @@ fn default_padding() -> u32 {
 }
 fn default_grid_bg() -> ColorRgba {
     ColorRgba::new(26, 26, 26, 255)
+}
+fn default_analyze_fps() -> f64 {
+    30.0
+}
+fn default_fft_size() -> usize {
+    1024
+}
+fn default_num_bands() -> usize {
+    32
+}
+fn default_min_hz() -> f32 {
+    40.0
+}
+fn default_max_hz() -> f32 {
+    16_000.0
+}
+fn default_min_db() -> f32 {
+    -70.0
+}
+fn default_max_db() -> f32 {
+    -6.0
+}
+fn default_smoothing() -> f32 {
+    0.5
+}
+fn default_beat_sensitivity() -> f32 {
+    1.4
+}
+fn default_min_beat_gap_sec() -> f64 {
+    0.18
+}
+fn default_code_lang() -> String {
+    "txt".to_string()
+}
+fn default_code_theme() -> String {
+    "OneHalfDark".to_string()
+}
+fn default_preview_host() -> String {
+    "127.0.0.1".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

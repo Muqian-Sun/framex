@@ -2,6 +2,18 @@
 //! (sequential video prefetch -> GPU/CPU Skia render -> parallel SIMD YUV -> decoupled multi-output encoders),
 //! true frameKey dedup, CPU chunked lossless concat, persistent AssetPool reuse, and still/grid QC.
 
+pub mod captions;
+pub mod code_highlight;
+pub mod preview;
+
+pub use captions::{parse_captions, CaptionCue, CaptionWord, ParsedCaptions};
+pub use code_highlight::{highlight_code, HighlightedCode, HighlightedLine, HighlightedToken};
+pub use framex_media::{
+    analyze_audio, AudioAnalysisOptions, AudioAnalysisReport, AudioStreamInfo, MediaInfo,
+    VideoStreamInfo,
+};
+pub use preview::{run_preview_server, PreviewReadyInfo};
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,15 +24,15 @@ use std::time::Instant;
 use crossbeam_channel::bounded;
 use framex_ir::*;
 use framex_media::{
-    concat_and_mux, convert_rgba_to_packed_yuv, init_ffmpeg_logging, mix_audio_tracks,
-    pack_yuv420_planes, packed_yuv_buffer_size, probe_media_capabilities, resolve_encoder,
-    AudioStreamWriter, DirectYuvFormat, DirectYuvFrame, EncodedOutputInfo, HostMediaCapabilities,
-    MediaError, MixedAudio, VideoDecoderPool, VideoStreamEncoder,
+    concat_and_mux, convert_rgba_to_packed_yuv, init_ffmpeg_logging, inspect_media_ffmpeg,
+    mix_audio_tracks, pack_yuv420_planes, packed_yuv_buffer_size, probe_media_capabilities,
+    resolve_encoder, AudioStreamWriter, DirectYuvFormat, DirectYuvFrame, EncodedOutputInfo,
+    HostMediaCapabilities, MediaError, MixedAudio, VideoDecoderPool, VideoStreamEncoder,
 };
 use framex_render::{
-    compose_grid_png, encode_rgba_png, fit_text_size, inspect_scene_layout, measure_text_metrics,
-    probe_gpu, validate_scene_lotties, validate_scene_sksl, ActiveBackend, AssetPool,
-    DecodedVideoFrame, RenderError, RenderSession,
+    compose_grid_png, encode_rgba_png, fit_text_size, inspect_image_file, inspect_scene_layout,
+    measure_text_metrics, probe_gpu, validate_scene_lotties, validate_scene_sksl, ActiveBackend,
+    AssetPool, DecodedVideoFrame, RenderError, RenderSession,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -370,9 +382,55 @@ pub fn inspect_layout_with_cache(
     Ok(inspect_scene_layout(scene, frames, &assets))
 }
 
+/// Inspects any local video, audio, static image, SVG, or animated GIF / WebP file in-process.
+/// Images/SVGs/animated GIF & WebP are inspected via Skia `Codec` (exact animated frame count,
+/// duration, alpha); video & audio containers are inspected via FFmpeg 8 (`rsmpeg`).
+pub fn inspect_media(path: &str) -> Result<MediaInfo, EngineError> {
+    init_ffmpeg_logging();
+    let meta = fs::metadata(path)?;
+    let size_bytes = meta.len();
+
+    if let Some(img) = inspect_image_file(path)? {
+        let media_type = if img.is_animated { "image" } else { "image" }.to_string();
+        return Ok(MediaInfo {
+            path: path.to_string(),
+            media_type,
+            format_name: img.format.clone(),
+            size_bytes,
+            duration_sec: img.duration_sec,
+            bit_rate: None,
+            video: Some(VideoStreamInfo {
+                width: img.width,
+                height: img.height,
+                fps: img.fps,
+                codec: img.format,
+                pix_fmt: if img.has_alpha { "rgba" } else { "rgb24" }.to_string(),
+                has_alpha: img.has_alpha,
+                bit_rate: None,
+                frame_count: Some(img.frame_count),
+                rotation_deg: 0,
+                is_animated: img.is_animated,
+            }),
+            audio: None,
+        });
+    }
+
+    Ok(inspect_media_ffmpeg(path)?)
+}
+
+/// Analyzes an audio (or video-with-audio) file into frame-aligned RMS, peak, dBFS,
+/// logarithmic FFT frequency bands (`realfft` SIMD), and Spectral Flux onset/beat frames.
+pub fn analyze_audio_file(
+    path: &str,
+    opts: &AudioAnalysisOptions,
+) -> Result<AudioAnalysisReport, EngineError> {
+    init_ffmpeg_logging();
+    Ok(analyze_audio(path, opts)?)
+}
+
 type FrameSamples = Vec<(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)>;
 
-fn evaluate_frame_samples(
+pub(crate) fn evaluate_frame_samples(
     scene: &SceneDocument,
     frame: u32,
     mut vpool: Option<&mut VideoDecoderPool>,
@@ -2965,5 +3023,162 @@ mod tests {
             "animated WebP frame 4 center must be green: {:?}",
             &px4[center..center + 4]
         );
+    }
+
+    #[test]
+    fn m3_inspect_captions_highlight_and_live_http_preview_server() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let dir = tempdir().unwrap();
+
+        // 1. inspect_media on PNG + SVG + animated WebP
+        let png_path = dir.path().join("icon.png");
+        let rgba = vec![200u8; 40 * 30 * 4];
+        let png_bytes = encode_rgba_png(&rgba, 40, 30, false).unwrap();
+        fs::write(&png_path, png_bytes).unwrap();
+        let png_info = inspect_media(png_path.to_str().unwrap()).unwrap();
+        assert_eq!(png_info.media_type, "image");
+        assert_eq!(png_info.format_name, "png");
+        let pv = png_info.video.unwrap();
+        assert_eq!((pv.width, pv.height, pv.is_animated), (40, 30, false));
+
+        let svg_path = dir.path().join("badge.svg");
+        fs::write(&svg_path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="64"><rect width="128" height="64" fill="red"/></svg>"#).unwrap();
+        let svg_info = inspect_media(svg_path.to_str().unwrap()).unwrap();
+        assert_eq!(svg_info.format_name, "svg");
+        assert_eq!((svg_info.video.as_ref().unwrap().width, svg_info.video.as_ref().unwrap().height), (128, 64));
+
+        // 2. parse_captions: SRT + WebVTT (with inline karaoke timestamps) + Whisper JSON + CJK + pagination
+        let srt = "1\n00:00:00,500 --> 00:00:02,500\nHello world from Framex engine\n\n2\n00:00:03,000 --> 00:00:05,000\n你好世界！\n";
+        let srt_parsed = parse_captions(None, Some(srt), Some("auto"), Some(3), None, 0.0).unwrap();
+        assert_eq!(srt_parsed.format, "srt");
+        assert_eq!(srt_parsed.cue_count, 4, "max_words=3 splits 5-word EN into 3+2 and 4-char CJK into 3+1: {srt_parsed:?}");
+        assert_eq!(srt_parsed.cues[0].words.len(), 3);
+        assert_eq!(srt_parsed.cues[1].words.len(), 2);
+        // CJK cue tokenized per Han character with trailing punctuation attached (`你好世` + `界！`)
+        assert_eq!(srt_parsed.cues[2].text, "你好世");
+        assert_eq!(srt_parsed.cues[2].words.len(), 3);
+        assert_eq!(srt_parsed.cues[3].text, "界！");
+        assert_eq!(srt_parsed.cues[3].words.len(), 1);
+
+        let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello <00:00:02.000>world <00:00:03.200>again\n";
+        let vtt_parsed = parse_captions(None, Some(vtt), Some("auto"), None, None, 0.0).unwrap();
+        assert_eq!(vtt_parsed.format, "vtt");
+        assert_eq!(vtt_parsed.cues.len(), 1);
+        assert_eq!(vtt_parsed.cues[0].words.len(), 3);
+        assert!((vtt_parsed.cues[0].words[1].start_sec - 2.0).abs() < 1e-6);
+        assert!((vtt_parsed.cues[0].words[2].start_sec - 3.2).abs() < 1e-6);
+
+        let whisper = r#"{"segments":[{"start":0.0,"end":2.0,"text":"Rust renders fast","words":[{"word":"Rust","start":0.0,"end":0.6},{"word":"renders","start":0.6,"end":1.3},{"word":"fast","start":1.3,"end":2.0}]}]}"#;
+        let wh_parsed = parse_captions(None, Some(whisper), Some("auto"), None, None, 0.5).unwrap();
+        assert_eq!(wh_parsed.format, "whisper");
+        assert_eq!(wh_parsed.cues[0].words.len(), 3);
+        assert!((wh_parsed.cues[0].words[0].start_sec - 0.5).abs() < 1e-6);
+        assert!((wh_parsed.cues[0].words[2].end_sec - 2.5).abs() < 1e-6);
+
+        // 3. highlight_code: TypeScript + Rust + Dracula theme with distinct token colors
+        let ts_hl = highlight_code("export const speed: number = 42;\n// fast\n", "ts", "Dracula").unwrap();
+        assert_eq!(ts_hl.language, "TypeScript");
+        assert_eq!(ts_hl.theme, "Dracula");
+        assert_eq!(ts_hl.line_count, 2);
+        let distinct_colors: std::collections::HashSet<(u8, u8, u8)> = ts_hl.lines[0]
+            .tokens
+            .iter()
+            .map(|t| (t.color.r, t.color.g, t.color.b))
+            .collect();
+        assert!(distinct_colors.len() >= 3, "TypeScript syntax highlighting must produce >=3 distinct token colors, got {:?}", ts_hl.lines[0].tokens);
+
+        let rs_hl = highlight_code("fn main() { println!(\"ok\"); }\n", "rust", "OneHalfDark").unwrap();
+        assert_eq!(rs_hl.language, "Rust");
+        assert!(rs_hl.lines[0].tokens.len() >= 3);
+
+        // 4. Live localhost HTTP preview server (`tiny_http`) E2E: GET /, /api/meta, /api/frame/0, /api/layout/0, POST /api/shutdown
+        let scene = SceneDocument {
+            id: "M3PreviewTest".into(),
+            width: 160,
+            height: 90,
+            fps: 10.0,
+            total_frames: 4,
+            background: Some(ColorRgba::new(15, 23, 42, 255)),
+            layers: vec![LayerNode {
+                id: "box1".into(),
+                from: 0,
+                duration: 4,
+                kind: LayerKind::Rect {
+                    width: AnimatedNumber::constant(80.0),
+                    height: AnimatedNumber::constant(40.0),
+                    radius: AnimatedNumber::constant(8.0),
+                    corner_radii: None,
+                    fill: Some(PaintFill::Solid {
+                        color: AnimatedColor::solid(ColorRgba::new(56, 189, 248, 255)),
+                    }),
+                    stroke: None,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let (tx, rx) = crossbeam_channel::bounded::<PreviewReadyInfo>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let scene_bg = scene.clone();
+        let handle = std::thread::spawn(move || {
+            run_preview_server(
+                &scene_bg,
+                "127.0.0.1",
+                0,
+                0.5,
+                BackendPreference::Cpu,
+                None,
+                stop_bg,
+                |info| {
+                    let _ = tx.send(info.clone());
+                },
+            )
+            .unwrap()
+        });
+
+        let ready = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(ready.port > 0);
+
+        let http_req = |method: &str, path: &str| -> (String, Vec<u8>) {
+            let mut stream = TcpStream::connect(("127.0.0.1", ready.port)).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).unwrap();
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr = String::from_utf8_lossy(&raw[..split]).to_string();
+            let body = raw[split + 4..].to_vec();
+            (hdr, body)
+        };
+
+        let (h_html, b_html) = http_req("GET", "/");
+        assert!(h_html.contains("200 OK") && String::from_utf8_lossy(&b_html).contains("framex Studio"));
+
+        let (h_meta, b_meta) = http_req("GET", "/api/meta");
+        assert!(h_meta.contains("200 OK"));
+        let meta_json: serde_json::Value = serde_json::from_slice(&b_meta).unwrap();
+        assert_eq!(meta_json["scene_id"], "M3PreviewTest");
+        assert_eq!(meta_json["width"], 160);
+
+        let (h_png, b_png) = http_req("GET", "/api/frame/0?scale=0.5");
+        assert!(h_png.contains("200 OK") && h_png.contains("image/png"));
+        assert!(b_png.starts_with(b"\x89PNG\r\n\x1a\n"), "preview /api/frame/0 must return valid PNG bytes");
+
+        let (h_lay, b_lay) = http_req("GET", "/api/layout/0");
+        assert!(h_lay.contains("200 OK"));
+        let lay_json: serde_json::Value = serde_json::from_slice(&b_lay).unwrap();
+        assert_eq!(lay_json["frames"][0]["nodes"][0]["id"], "box1");
+
+        let (h_shut, _) = http_req("POST", "/api/shutdown");
+        assert!(h_shut.contains("200 OK"));
+        let final_info = handle.join().unwrap();
+        assert_eq!(final_info.port, ready.port);
     }
 }
