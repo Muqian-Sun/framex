@@ -82,6 +82,20 @@ export interface CornerPinSpec {
   dst: [AnimatedPoint2, AnimatedPoint2, AnimatedPoint2, AnimatedPoint2];
 }
 
+export interface MotionPathSpec {
+  d: AnimatedString;
+  progress: AnimatedNumber;
+  auto_rotate?: boolean;
+  rotation_offset_deg?: number;
+}
+
+export interface CornerRadiiSpec {
+  top_left: AnimatedNumber;
+  top_right: AnimatedNumber;
+  bottom_right: AnimatedNumber;
+  bottom_left: AnimatedNumber;
+}
+
 export interface TransformSpec {
   x: AnimatedNumber;
   y: AnimatedNumber;
@@ -100,6 +114,7 @@ export interface TransformSpec {
   opacity: AnimatedNumber;
   backface_culling?: boolean;
   corner_pin?: CornerPinSpec | null;
+  motion_path?: MotionPathSpec | null;
 }
 
 export type BlendMode =
@@ -169,6 +184,7 @@ export interface SkslShaderSpec {
 
 export interface LayerFilter {
   blur_sigma: AnimatedNumber;
+  backdrop_blur?: AnimatedNumber;
   shadow?: DropShadowSpec | null;
   color_adjust?: ColorAdjustSpec | null;
   outline?: OutlineFilterSpec | null;
@@ -183,6 +199,7 @@ export type ClipSpec =
       width: AnimatedNumber;
       height: AnimatedNumber;
       radius?: AnimatedNumber;
+      corner_radii?: CornerRadiiSpec | null;
       invert?: boolean;
     }
   | {
@@ -244,6 +261,7 @@ export type StrokeJoin = 'miter' | 'round' | 'bevel';
 
 export interface StrokeSpec {
   color: AnimatedColor;
+  fill?: PaintFill | null;
   width: AnimatedNumber;
   cap?: StrokeCap;
   join?: StrokeJoin;
@@ -459,6 +477,7 @@ export type LayerKind =
       width: AnimatedNumber;
       height: AnimatedNumber;
       radius?: AnimatedNumber;
+      corner_radii?: CornerRadiiSpec | null;
       fill?: PaintFill | null;
       stroke?: StrokeSpec | null;
     }
@@ -509,8 +528,12 @@ export type LayerKind =
       height: AnimatedNumber;
       fit?: FitMode;
       radius?: AnimatedNumber;
+      corner_radii?: CornerRadiiSpec | null;
       src_rect?: SourceRectSpec | null;
       sprite_sheet?: SpriteSheetSpec | null;
+      trim_start_sec?: number;
+      playback_rate?: number;
+      overflow?: VideoOverflow;
     }
   | {
       type: 'image_sequence';
@@ -519,6 +542,7 @@ export type LayerKind =
       height: AnimatedNumber;
       fit?: FitMode;
       radius?: AnimatedNumber;
+      corner_radii?: CornerRadiiSpec | null;
       fps?: number | null;
       frame_index?: AnimatedNumber | null;
       overflow?: VideoOverflow;
@@ -531,6 +555,7 @@ export type LayerKind =
       height: AnimatedNumber;
       fit?: FitMode;
       radius?: AnimatedNumber;
+      corner_radii?: CornerRadiiSpec | null;
       trim_start_sec?: number;
       playback_rate?: number;
       overflow?: VideoOverflow;
@@ -552,6 +577,7 @@ export type LayerKind =
       height: AnimatedNumber;
       fit?: FitMode;
       radius?: AnimatedNumber;
+      corner_radii?: CornerRadiiSpec | null;
       trim_start_sec?: number;
       playback_rate?: number;
       frame?: AnimatedNumber | null;
@@ -574,6 +600,7 @@ export type LayerKind =
       grid_template_columns?: LayoutTrack[];
       grid_template_rows?: LayoutTrack[];
       radius?: AnimatedNumber;
+      corner_radii?: CornerRadiiSpec | null;
       fill?: PaintFill | null;
       stroke?: StrokeSpec | null;
       clip_content?: boolean;
@@ -634,7 +661,7 @@ export interface SceneDocument {
   layers: LayerNode[];
 }
 
-export type VideoCodec = 'h264' | 'h265' | 'vp9' | 'prores4444';
+export type VideoCodec = 'h264' | 'h265' | 'vp9' | 'prores4444' | 'gif' | 'webp';
 export type EncoderPreference =
   | { mode: 'auto' }
   | { mode: 'hardware' }

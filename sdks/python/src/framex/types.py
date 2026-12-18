@@ -69,7 +69,8 @@ LayoutAlignContent = Literal[
     "space_around",
 ]
 LayoutPosition = Literal["relative", "absolute"]
-VideoCodec = Literal["h264", "h265", "vp9", "prores4444"]
+TransitionDirection = Literal["from_left", "from_right", "from_top", "from_bottom"]
+VideoCodec = Literal["h264", "h265", "vp9", "prores4444", "gif", "webp"]
 BackendPreference = Literal["auto", "gpu", "cpu"]
 
 

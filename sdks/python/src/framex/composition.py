@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -110,6 +111,182 @@ class anim:
     @staticmethod
     def string_samples(values: Sequence[str]) -> dict[str, Any]:
         return {"kind": "samples", "values": [str(v) for v in values]}
+
+
+class Transition:
+    """Built-in scene transition presets for `Composition.transition_series(...)`."""
+
+    @staticmethod
+    def none(duration: int = 0) -> dict[str, Any]:
+        return {"kind": "none", "duration": int(duration)}
+
+    @staticmethod
+    def fade(
+        duration: int,
+        *,
+        easing: dict[str, Any] | None = None,
+        fade_out_exiting: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "kind": "fade",
+            "duration": int(duration),
+            "easing": easing or Easing.cubic_in_out,
+            "fade_out_exiting": bool(fade_out_exiting),
+        }
+
+    @staticmethod
+    def slide(
+        duration: int,
+        direction: str = "from_right",
+        *,
+        easing: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "kind": "slide",
+            "duration": int(duration),
+            "direction": str(direction),
+            "easing": easing or Easing.cubic_in_out,
+        }
+
+    @staticmethod
+    def wipe(
+        duration: int,
+        direction: str = "from_left",
+        *,
+        easing: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "kind": "wipe",
+            "duration": int(duration),
+            "direction": str(direction),
+            "easing": easing or Easing.cubic_in_out,
+        }
+
+    @staticmethod
+    def flip(
+        duration: int,
+        direction: str = "from_right",
+        *,
+        easing: dict[str, Any] | None = None,
+        perspective: float | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "kind": "flip",
+            "duration": int(duration),
+            "direction": str(direction),
+            "easing": easing or Easing.cubic_in_out,
+            "perspective": float(perspective) if perspective is not None else None,
+        }
+
+    @staticmethod
+    def clock_wipe(
+        duration: int,
+        *,
+        easing: dict[str, Any] | None = None,
+        start_angle_deg: float = -90.0,
+    ) -> dict[str, Any]:
+        return {
+            "kind": "clock_wipe",
+            "duration": int(duration),
+            "easing": easing or Easing.cubic_in_out,
+            "start_angle_deg": float(start_angle_deg),
+        }
+
+    @staticmethod
+    def zoom(
+        duration: int,
+        *,
+        easing: dict[str, Any] | None = None,
+        scale: float = 1.15,
+    ) -> dict[str, Any]:
+        return {
+            "kind": "zoom",
+            "duration": int(duration),
+            "easing": easing or Easing.cubic_in_out,
+            "scale": float(scale),
+        }
+
+
+def _eval_easing_local(easing: dict[str, Any] | None, raw_t: float) -> float:
+    t = max(0.0, min(1.0, raw_t))
+    e = easing or Easing.linear
+    et = e.get("type", "linear")
+    if et == "linear":
+        return t
+    if et == "quad_in":
+        return t * t
+    if et == "quad_out":
+        return 1.0 - (1.0 - t) * (1.0 - t)
+    if et == "quad_in_out":
+        return 2.0 * t * t if t < 0.5 else 1.0 - ((-2.0 * t + 2.0) ** 2) / 2.0
+    if et == "cubic_in":
+        return t * t * t
+    if et == "cubic_out":
+        return 1.0 - ((1.0 - t) ** 3)
+    if et == "cubic_in_out":
+        return 4.0 * t * t * t if t < 0.5 else 1.0 - ((-2.0 * t + 2.0) ** 3) / 2.0
+    if et == "expo_out":
+        return 1.0 if t >= 1.0 else 1.0 - (2.0 ** (-10.0 * t))
+    if et == "back_out":
+        c1 = 1.70158
+        c3 = c1 + 1.0
+        return 1.0 + c3 * ((t - 1.0) ** 3) + c1 * ((t - 1.0) ** 2)
+    if et == "cubic_bezier":
+        x1, y1, x2, y2 = float(e["x1"]), float(e["y1"]), float(e["x2"]), float(e["y2"])
+
+        def _sx(u: float) -> float:
+            return 3 * (1 - u) * (1 - u) * u * x1 + 3 * (1 - u) * u * u * x2 + u * u * u
+
+        def _sy(u: float) -> float:
+            return 3 * (1 - u) * (1 - u) * u * y1 + 3 * (1 - u) * u * u * y2 + u * u * u
+
+        lo, hi = 0.0, 1.0
+        for _ in range(20):
+            mid = 0.5 * (lo + hi)
+            if _sx(mid) < t:
+                lo = mid
+            else:
+                hi = mid
+        return _sy(0.5 * (lo + hi))
+    return t
+
+
+def _build_clock_wipe_paths(
+    width: int,
+    height: int,
+    scene_duration: int,
+    trans_duration: int,
+    easing: dict[str, Any] | None,
+    start_angle_deg: float,
+) -> dict[str, Any]:
+    cx = width * 0.5
+    cy = height * 0.5
+    radius = math.hypot(width, height)
+    start_rad = math.radians(start_angle_deg)
+    full_rect = f"M 0 0 L {width} 0 L {width} {height} L 0 {height} Z"
+    empty_path = f"M {cx:.2f} {cy:.2f} Z"
+    samples: list[str] = []
+    for f in range(scene_duration):
+        if f >= trans_duration or trans_duration <= 0:
+            samples.append(full_rect)
+            continue
+        p = _eval_easing_local(easing, f / trans_duration)
+        if p <= 1e-4:
+            samples.append(empty_path)
+        elif p >= 1.0 - 1e-4:
+            samples.append(full_rect)
+        else:
+            theta = p * math.pi * 2.0
+            sx = cx + radius * math.cos(start_rad)
+            sy = cy + radius * math.sin(start_rad)
+            ex = cx + radius * math.cos(start_rad + theta)
+            ey = cy + radius * math.sin(start_rad + theta)
+            large_arc = 1 if p > 0.5 else 0
+            samples.append(
+                f"M {cx:.2f} {cy:.2f} L {sx:.2f} {sy:.2f} "
+                f"A {radius:.2f} {radius:.2f} 0 {large_arc} 1 {ex:.2f} {ey:.2f} Z"
+            )
+    return {"kind": "samples", "values": samples}
 
 
 _RGBA_RE = re.compile(r"^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$", re.I)
@@ -405,6 +582,38 @@ def _to_corner_pin(cp: dict[str, Any] | None, duration: int) -> dict[str, Any] |
     return {"src": norm_src, "dst": dst}
 
 
+def _to_motion_path(mp: dict[str, Any] | None, duration: int) -> dict[str, Any] | None:
+    if mp is None:
+        return None
+    rot_off = mp.get("rotation_offset_deg", mp.get("rotation_offset", 0.0))
+    return {
+        "d": _to_anim_str(mp["d"], duration),
+        "progress": _to_anim_num(mp.get("progress", 0.0), 0.0, duration),
+        "auto_rotate": bool(mp.get("auto_rotate", True)),
+        "rotation_offset_deg": float(rot_off),
+    }
+
+
+def _split_radius(val: Any, duration: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    if val is None:
+        return anim.constant(0.0), None
+    if isinstance(val, (list, tuple)):
+        return anim.constant(0.0), {
+            "top_left": _to_anim_num(val[0], 0.0, duration),
+            "top_right": _to_anim_num(val[1], 0.0, duration),
+            "bottom_right": _to_anim_num(val[2], 0.0, duration),
+            "bottom_left": _to_anim_num(val[3], 0.0, duration),
+        }
+    if isinstance(val, dict) and "kind" not in val:
+        return anim.constant(0.0), {
+            "top_left": _to_anim_num(val.get("top_left", 0.0), 0.0, duration),
+            "top_right": _to_anim_num(val.get("top_right", 0.0), 0.0, duration),
+            "bottom_right": _to_anim_num(val.get("bottom_right", 0.0), 0.0, duration),
+            "bottom_left": _to_anim_num(val.get("bottom_left", 0.0), 0.0, duration),
+        }
+    return _to_anim_num(val, 0.0, duration), None
+
+
 def _to_shader_uniform(val: Any, duration: int) -> dict[str, Any]:
     if isinstance(val, (list, tuple)):
         if len(val) == 2:
@@ -477,13 +686,15 @@ def _to_clip(clip: dict[str, Any] | None, duration: int) -> dict[str, Any] | Non
     kind = clip["kind"]
     invert = bool(clip.get("invert", False))
     if kind == "rect":
+        rad, cr = _split_radius(clip.get("radius"), duration)
         return {
             "kind": "rect",
             "x": _to_anim_num(clip.get("x", 0.0), 0.0, duration),
             "y": _to_anim_num(clip.get("y", 0.0), 0.0, duration),
             "width": _to_anim_num(clip["width"], 0.0, duration),
             "height": _to_anim_num(clip["height"], 0.0, duration),
-            "radius": _to_anim_num(clip.get("radius", 0.0), 0.0, duration),
+            "radius": rad,
+            "corner_radii": cr,
             "invert": invert,
         }
     if kind == "circle":
@@ -594,7 +805,8 @@ def _to_stroke(stroke: dict[str, Any] | None, duration: int) -> dict[str, Any] |
     if stroke is None:
         return None
     return {
-        "color": _to_anim_color(stroke["color"], {"r": 255, "g": 255, "b": 255, "a": 255}),
+        "color": _to_anim_color(stroke.get("color"), {"r": 255, "g": 255, "b": 255, "a": 255}),
+        "fill": _to_paint_fill(stroke.get("fill"), duration),
         "width": _to_anim_num(stroke.get("width", 1.0), 1.0, duration),
         "cap": stroke.get("cap", "round"),
         "join": stroke.get("join", "round"),
@@ -718,8 +930,10 @@ class SequenceBuilder:
         receive_light: bool = True,
         layout: dict[str, Any] | None = None,
         corner_pin: dict[str, Any] | None = None,
+        motion_path: dict[str, Any] | None = None,
         blend_mode: str = "src_over",
         blur: NumberOrAnim | None = None,
+        backdrop_blur: NumberOrAnim | None = None,
         shadow: dict[str, Any] | None = None,
         color_adjust: dict[str, Any] | None = None,
         outline: dict[str, Any] | None = None,
@@ -730,9 +944,10 @@ class SequenceBuilder:
         cache_key: str | None = None,
     ) -> dict[str, Any]:
         flt = None
-        if any(v is not None for v in (blur, shadow, color_adjust, outline, shader)):
+        if any(v is not None for v in (blur, backdrop_blur, shadow, color_adjust, outline, shader)):
             flt = {
                 "blur_sigma": _to_anim_num(blur, 0.0, self._duration),
+                "backdrop_blur": _to_anim_num(backdrop_blur, 0.0, self._duration),
                 "shadow": _to_shadow(shadow, self._duration),
                 "color_adjust": _to_color_adjust(color_adjust, self._duration),
                 "outline": _to_outline(outline, self._duration),
@@ -762,6 +977,7 @@ class SequenceBuilder:
                 "opacity": _to_anim_num(opacity, 1.0, self._duration),
                 "backface_culling": bool(backface_culling),
                 "corner_pin": _to_corner_pin(corner_pin, self._duration),
+                "motion_path": _to_motion_path(motion_path, self._duration),
             },
             "blend_mode": blend_mode,
             "filter": flt,
@@ -777,17 +993,19 @@ class SequenceBuilder:
         *,
         width: NumberOrAnim = 0.0,
         height: NumberOrAnim = 0.0,
-        radius: NumberOrAnim = 0.0,
+        radius: Any = 0.0,
         fill: Any = None,
         stroke: dict[str, Any] | None = None,
         **common: Any,
     ) -> SequenceBuilder:
         node = self._common(**common)
+        rad, cr = _split_radius(radius, self._duration)
         node["kind"] = {
             "type": "rect",
             "width": _to_anim_num(width, 0.0, self._duration),
             "height": _to_anim_num(height, 0.0, self._duration),
-            "radius": _to_anim_num(radius, 0.0, self._duration),
+            "radius": rad,
+            "corner_radii": cr,
             "fill": _to_paint_fill(fill, self._duration),
             "stroke": _to_stroke(stroke, self._duration),
         }
@@ -939,21 +1157,29 @@ class SequenceBuilder:
         width: NumberOrAnim = 0.0,
         height: NumberOrAnim = 0.0,
         fit: str = "contain",
-        radius: NumberOrAnim = 0.0,
+        radius: Any = 0.0,
         src_rect: dict[str, Any] | None = None,
         sprite_sheet: dict[str, Any] | None = None,
+        trim_start_sec: float = 0.0,
+        playback_rate: float = 1.0,
+        overflow: str = "loop",
         **common: Any,
     ) -> SequenceBuilder:
         node = self._common(**common)
+        rad, cr = _split_radius(radius, self._duration)
         node["kind"] = {
             "type": "image",
             "asset_id": asset_id,
             "width": _to_anim_num(width, 0.0, self._duration),
             "height": _to_anim_num(height, 0.0, self._duration),
             "fit": fit,
-            "radius": _to_anim_num(radius, 0.0, self._duration),
+            "radius": rad,
+            "corner_radii": cr,
             "src_rect": _to_source_rect(src_rect, self._duration),
             "sprite_sheet": _to_sprite_sheet(sprite_sheet, self._duration),
+            "trim_start_sec": float(trim_start_sec),
+            "playback_rate": float(playback_rate),
+            "overflow": overflow,
         }
         self._layers.append(node)
         return self
@@ -965,7 +1191,7 @@ class SequenceBuilder:
         width: NumberOrAnim = 0.0,
         height: NumberOrAnim = 0.0,
         fit: str = "contain",
-        radius: NumberOrAnim = 0.0,
+        radius: Any = 0.0,
         fps: float | None = None,
         frame_index: NumberOrAnim | None = None,
         overflow: str = "hold",
@@ -973,13 +1199,15 @@ class SequenceBuilder:
         **common: Any,
     ) -> SequenceBuilder:
         node = self._common(**common)
+        rad, cr = _split_radius(radius, self._duration)
         node["kind"] = {
             "type": "image_sequence",
             "asset_id": asset_id,
             "width": _to_anim_num(width, 0.0, self._duration),
             "height": _to_anim_num(height, 0.0, self._duration),
             "fit": fit,
-            "radius": _to_anim_num(radius, 0.0, self._duration),
+            "radius": rad,
+            "corner_radii": cr,
             "fps": float(fps) if fps is not None else None,
             "frame_index": _to_anim_num(frame_index, 0.0, self._duration) if frame_index is not None else None,
             "overflow": overflow,
@@ -995,7 +1223,7 @@ class SequenceBuilder:
         width: NumberOrAnim = 0.0,
         height: NumberOrAnim = 0.0,
         fit: str = "cover",
-        radius: NumberOrAnim = 0.0,
+        radius: Any = 0.0,
         trim_start_sec: float = 0.0,
         playback_rate: float = 1.0,
         overflow: str = "hold",
@@ -1004,13 +1232,15 @@ class SequenceBuilder:
         **common: Any,
     ) -> SequenceBuilder:
         node = self._common(**common)
+        rad, cr = _split_radius(radius, self._duration)
         node["kind"] = {
             "type": "video",
             "asset_id": asset_id,
             "width": _to_anim_num(width, 0.0, self._duration),
             "height": _to_anim_num(height, 0.0, self._duration),
             "fit": fit,
-            "radius": _to_anim_num(radius, 0.0, self._duration),
+            "radius": rad,
+            "corner_radii": cr,
             "trim_start_sec": float(trim_start_sec),
             "playback_rate": float(playback_rate),
             "overflow": overflow,
@@ -1049,7 +1279,7 @@ class SequenceBuilder:
         width: NumberOrAnim = 0.0,
         height: NumberOrAnim = 0.0,
         fit: str = "contain",
-        radius: NumberOrAnim = 0.0,
+        radius: Any = 0.0,
         trim_start_sec: float = 0.0,
         playback_rate: float = 1.0,
         frame: NumberOrAnim | None = None,
@@ -1057,13 +1287,15 @@ class SequenceBuilder:
         **common: Any,
     ) -> SequenceBuilder:
         node = self._common(**common)
+        rad, cr = _split_radius(radius, self._duration)
         node["kind"] = {
             "type": "lottie",
             "asset_id": asset_id,
             "width": _to_anim_num(width, 0.0, self._duration),
             "height": _to_anim_num(height, 0.0, self._duration),
             "fit": fit,
-            "radius": _to_anim_num(radius, 0.0, self._duration),
+            "radius": rad,
+            "corner_radii": cr,
             "trim_start_sec": float(trim_start_sec),
             "playback_rate": float(playback_rate),
             "frame": _to_anim_num(frame, 0.0, self._duration) if frame is not None else None,
@@ -1105,7 +1337,7 @@ class SequenceBuilder:
         justify_content: str = "normal",
         align_items: str = "normal",
         align_content: str = "normal",
-        radius: NumberOrAnim = 0.0,
+        radius: Any = 0.0,
         fill: Any = None,
         stroke: dict[str, Any] | None = None,
         clip_content: bool = False,
@@ -1116,6 +1348,7 @@ class SequenceBuilder:
         node = self._common(**common)
         rg = row_gap if row_gap is not None else (gap if gap is not None else 0.0)
         cg = column_gap if column_gap is not None else (gap if gap is not None else 0.0)
+        rad, cr = _split_radius(radius, self._duration)
         node["kind"] = {
             "type": "layout",
             "display": "flex",
@@ -1132,7 +1365,8 @@ class SequenceBuilder:
             "align_content": align_content,
             "grid_template_columns": [],
             "grid_template_rows": [],
-            "radius": _to_anim_num(radius, 0.0, self._duration),
+            "radius": rad,
+            "corner_radii": cr,
             "fill": _to_paint_fill(fill, self._duration),
             "stroke": _to_stroke(stroke, self._duration),
             "clip_content": bool(clip_content),
@@ -1161,7 +1395,7 @@ class SequenceBuilder:
         align_items: str = "normal",
         justify_items: str = "normal",
         align_content: str = "normal",
-        radius: NumberOrAnim = 0.0,
+        radius: Any = 0.0,
         fill: Any = None,
         stroke: dict[str, Any] | None = None,
         clip_content: bool = False,
@@ -1172,6 +1406,7 @@ class SequenceBuilder:
         node = self._common(**common)
         rg = row_gap if row_gap is not None else (gap if gap is not None else 0.0)
         cg = column_gap if column_gap is not None else (gap if gap is not None else 0.0)
+        rad, cr = _split_radius(radius, self._duration)
         node["kind"] = {
             "type": "layout",
             "display": "grid",
@@ -1188,7 +1423,8 @@ class SequenceBuilder:
             "align_content": align_content,
             "grid_template_columns": _to_layout_tracks(columns),
             "grid_template_rows": _to_layout_tracks(rows),
-            "radius": _to_anim_num(radius, 0.0, self._duration),
+            "radius": rad,
+            "corner_radii": cr,
             "fill": _to_paint_fill(fill, self._duration),
             "stroke": _to_stroke(stroke, self._duration),
             "clip_content": bool(clip_content),
@@ -1425,6 +1661,223 @@ class Composition:
             return f"layer_{self._layer_seq}"
 
         return SequenceBuilder(self._doc["layers"], int(from_frame), int(duration), _next_id)
+
+    def series(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        start_frame: int = 0,
+    ) -> Composition:
+        """Declarative sequential scene timeline (analogous to Remotion `<Series>`)."""
+        cursor = int(start_frame)
+        fps = float(self._doc["fps"])
+        for idx, item in enumerate(items):
+            duration = int(item["duration"])
+            if duration <= 0:
+                raise ValueError(f"series scene[{idx}] duration must be > 0, got {duration}")
+            offset = int(item.get("offset", 0))
+            from_f = max(0, cursor + offset)
+            with self.sequence(from_f, duration) as s:
+                item["build"](s)
+            raw_audio = item.get("audio")
+            if raw_audio is not None:
+                tracks = [raw_audio] if isinstance(raw_audio, dict) else list(raw_audio)
+                for tr in tracks:
+                    kw = dict(tr)
+                    p = kw.pop("path")
+                    kw.setdefault("duration_sec", duration / fps)
+                    self.audio(p, start_frame=from_f, **kw)
+            cursor = from_f + duration
+        return self
+
+    def transition_series(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        start_frame: int = 0,
+        audio_crossfade: bool = True,
+    ) -> Composition:
+        """Declarative overlapping scene transitions with automatic audio crossfade."""
+        w = int(self._doc["width"])
+        h = int(self._doc["height"])
+        fps = float(self._doc["fps"])
+
+        def _build_trans_kwargs(
+            tr: dict[str, Any],
+            role: str,
+            scene_dur: int,
+        ) -> dict[str, Any] | None:
+            kind = str(tr.get("kind", "none"))
+            d = int(tr.get("duration", 0))
+            if kind == "none" or d <= 0:
+                return None
+            rng = [0, d] if role == "enter" else [scene_dur - d, scene_dur]
+            easing = tr.get("easing") or Easing.cubic_in_out
+
+            if kind == "fade":
+                if role == "enter":
+                    return {"opacity": anim.interpolate(rng, [0.0, 1.0], easing=easing)}
+                if tr.get("fade_out_exiting"):
+                    return {"opacity": anim.interpolate(rng, [1.0, 0.0], easing=easing)}
+                return None
+
+            if kind == "slide":
+                direction = str(tr.get("direction", "from_right"))
+                if direction == "from_right":
+                    in_x, in_y, out_x, out_y = float(w), 0.0, float(-w), 0.0
+                elif direction == "from_left":
+                    in_x, in_y, out_x, out_y = float(-w), 0.0, float(w), 0.0
+                elif direction == "from_bottom":
+                    in_x, in_y, out_x, out_y = 0.0, float(h), 0.0, float(-h)
+                else:
+                    in_x, in_y, out_x, out_y = 0.0, float(-h), 0.0, float(h)
+                if role == "enter":
+                    return {
+                        "x": anim.interpolate(rng, [in_x, 0.0], easing=easing) if in_x != 0.0 else 0.0,
+                        "y": anim.interpolate(rng, [in_y, 0.0], easing=easing) if in_y != 0.0 else 0.0,
+                    }
+                return {
+                    "x": anim.interpolate(rng, [0.0, out_x], easing=easing) if out_x != 0.0 else 0.0,
+                    "y": anim.interpolate(rng, [0.0, out_y], easing=easing) if out_y != 0.0 else 0.0,
+                }
+
+            if kind == "wipe":
+                if role == "exit":
+                    return None
+                direction = str(tr.get("direction", "from_left"))
+                if direction == "from_left":
+                    clip = {"kind": "rect", "x": 0.0, "y": 0.0, "width": anim.interpolate(rng, [0.0, float(w)], easing=easing), "height": float(h)}
+                elif direction == "from_right":
+                    clip = {
+                        "kind": "rect",
+                        "x": anim.interpolate(rng, [float(w), 0.0], easing=easing),
+                        "y": 0.0,
+                        "width": anim.interpolate(rng, [0.0, float(w)], easing=easing),
+                        "height": float(h),
+                    }
+                elif direction == "from_top":
+                    clip = {"kind": "rect", "x": 0.0, "y": 0.0, "width": float(w), "height": anim.interpolate(rng, [0.0, float(h)], easing=easing)}
+                else:
+                    clip = {
+                        "kind": "rect",
+                        "x": 0.0,
+                        "y": anim.interpolate(rng, [float(h), 0.0], easing=easing),
+                        "width": float(w),
+                        "height": anim.interpolate(rng, [0.0, float(h)], easing=easing),
+                    }
+                return {"clip": clip}
+
+            if kind == "flip":
+                direction = str(tr.get("direction", "from_right"))
+                persp = tr.get("perspective")
+                persp_val = float(persp) if persp is not None else float(max(w, h)) * 1.25
+                base: dict[str, Any] = {
+                    "anchor_x": w * 0.5,
+                    "anchor_y": h * 0.5,
+                    "perspective": persp_val,
+                    "backface_culling": True,
+                }
+                if direction == "from_right":
+                    base["rotate_y"] = anim.interpolate(rng, [180.0, 0.0] if role == "enter" else [0.0, -180.0], easing=easing)
+                elif direction == "from_left":
+                    base["rotate_y"] = anim.interpolate(rng, [-180.0, 0.0] if role == "enter" else [0.0, 180.0], easing=easing)
+                elif direction == "from_top":
+                    base["rotate_x"] = anim.interpolate(rng, [180.0, 0.0] if role == "enter" else [0.0, -180.0], easing=easing)
+                else:
+                    base["rotate_x"] = anim.interpolate(rng, [-180.0, 0.0] if role == "enter" else [0.0, 180.0], easing=easing)
+                return base
+
+            if kind == "clock_wipe":
+                if role == "exit":
+                    return None
+                return {
+                    "clip": {
+                        "kind": "svg_path",
+                        "d": _build_clock_wipe_paths(
+                            w,
+                            h,
+                            scene_dur,
+                            d,
+                            easing,
+                            float(tr.get("start_angle_deg", -90.0)),
+                        ),
+                    }
+                }
+
+            if kind == "zoom":
+                sc = float(tr.get("scale", 1.15))
+                if role == "enter":
+                    inv = 1.0 / max(0.1, sc)
+                    return {
+                        "anchor_x": w * 0.5,
+                        "anchor_y": h * 0.5,
+                        "scale_x": anim.interpolate(rng, [inv, 1.0], easing=easing),
+                        "scale_y": anim.interpolate(rng, [inv, 1.0], easing=easing),
+                        "opacity": anim.interpolate(rng, [0.0, 1.0], easing=easing),
+                    }
+                return {
+                    "anchor_x": w * 0.5,
+                    "anchor_y": h * 0.5,
+                    "scale_x": anim.interpolate(rng, [1.0, sc], easing=easing),
+                    "scale_y": anim.interpolate(rng, [1.0, sc], easing=easing),
+                }
+
+            raise ValueError(f"Unsupported transition kind: {kind!r}")
+
+        cursor = int(start_frame)
+        n = len(items)
+        for i, item in enumerate(items):
+            dur = int(item["duration"])
+            if dur <= 0:
+                raise ValueError(f"transition_series scene[{i}] duration must be > 0, got {dur}")
+            prev_tr = items[i - 1].get("transition") if i > 0 else None
+            next_tr = item.get("transition") if i + 1 < n else None
+            overlap_in = max(0, int(prev_tr.get("duration", 0))) if prev_tr and prev_tr.get("kind") != "none" else 0
+            overlap_out = max(0, int(next_tr.get("duration", 0))) if next_tr and next_tr.get("kind") != "none" else 0
+            if overlap_in + overlap_out > dur:
+                raise ValueError(
+                    f"transition_series scene[{i}] duration ({dur}) is shorter than combined overlaps ({overlap_in} + {overlap_out})"
+                )
+
+            from_f = max(0, cursor - overlap_in)
+            enter_kw = _build_trans_kwargs(prev_tr, "enter", dur) if prev_tr else None
+            exit_kw = _build_trans_kwargs(next_tr, "exit", dur) if next_tr else None
+            scene_id = item.get("id")
+            build_fn = item["build"]
+
+            with self.sequence(from_f, dur) as s:
+                def _emit_inner(target: SequenceBuilder, _enter: dict[str, Any] | None = enter_kw, _fn: Any = build_fn, _sid: Any = scene_id) -> None:
+                    if _enter is not None:
+                        kw = dict(_enter)
+                        if _sid is not None:
+                            kw["id"] = f"{_sid}_in"
+                        target.group(_fn, **kw)
+                    else:
+                        _fn(target)
+
+                if exit_kw is not None:
+                    kw = dict(exit_kw)
+                    if scene_id is not None:
+                        kw["id"] = f"{scene_id}_out"
+                    s.group(_emit_inner, **kw)
+                else:
+                    _emit_inner(s)
+
+            raw_audio = item.get("audio")
+            if raw_audio is not None:
+                tracks = [raw_audio] if isinstance(raw_audio, dict) else list(raw_audio)
+                auto_fade_in = (overlap_in / fps) if (audio_crossfade and overlap_in > 0) else 0.0
+                auto_fade_out = (overlap_out / fps) if (audio_crossfade and overlap_out > 0) else 0.0
+                for tr in tracks:
+                    kw = dict(tr)
+                    p = kw.pop("path")
+                    kw.setdefault("duration_sec", dur / fps)
+                    kw["fade_in_sec"] = max(float(kw.get("fade_in_sec", 0.0)), auto_fade_in)
+                    kw["fade_out_sec"] = max(float(kw.get("fade_out_sec", 0.0)), auto_fade_out)
+                    self.audio(p, start_frame=from_f, **kw)
+
+            cursor = from_f + dur
+        return self
 
     def to_scene_document(self) -> dict[str, Any]:
         return self._doc
