@@ -77,7 +77,7 @@ function encodeEnvelope(command: Record<string, unknown>): Buffer {
     magic: PROTOCOL_MAGIC,
     version: PROTOCOL_VERSION,
     sdk_name: '@framex/sdk',
-    sdk_version: '0.1.0',
+    sdk_version: '0.2.0',
     command,
   };
   const body = encode(envelope);
