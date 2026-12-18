@@ -795,6 +795,9 @@ where
         let eff_tracks = collect_effective_audio_tracks(scene);
         if !eff_tracks.is_empty() {
             for out in &options.outputs {
+                if !AudioStreamWriter::supports_audio(out.codec) {
+                    continue;
+                }
                 let sr = AudioStreamWriter::effective_sample_rate(out.codec, out.audio_sample_rate);
                 if !mixed_audio_by_rate.contains_key(&sr) {
                     if let Some(mixed) =
@@ -807,29 +810,38 @@ where
         }
     }
 
-    // Determine whether any output uses hardware acceleration
+    // Determine whether any output uses hardware acceleration or non-chunkable animated image formats
     let any_hw_encoder = options.outputs.iter().any(|o| {
         resolve_encoder(o.codec, &o.encoder, o.alpha)
             .map(|r| r.is_hardware)
             .unwrap_or(false)
     });
+    let any_non_chunkable = options
+        .outputs
+        .iter()
+        .any(|o| matches!(o.codec, VideoCodec::Gif | VideoCodec::Webp));
 
     // Decide chunking:
-    // - Explicit chunks >= 2 always honored (clamped to min 15 frames/chunk)
+    // - Disabled when any output is GIF or animated WebP (cannot be packet-concatenated losslessly)
+    // - Explicit chunks >= 2 otherwise honored (clamped to min 15 frames/chunk)
     // - Auto chunks for pure-CPU software encoding on >= 4 cores & >= 60 frames (scales linearly across 720p..4K!)
-    let requested_chunks = match options.chunks {
-        Some(c) => c.max(1),
-        None => {
-            if !any_hw_encoder && frame_count >= 60 && cpu_cores >= 4 {
-                // Avoid chunk/concat overhead on very short low-res clips (< 90 frames at <= 720p)
-                let pixels = (pixel_w as u64) * (pixel_h as u64);
-                if pixels <= 1280 * 720 && frame_count < 90 {
-                    1
+    let requested_chunks = if any_non_chunkable {
+        1
+    } else {
+        match options.chunks {
+            Some(c) => c.max(1),
+            None => {
+                if !any_hw_encoder && frame_count >= 60 && cpu_cores >= 4 {
+                    // Avoid chunk/concat overhead on very short low-res clips (< 90 frames at <= 720p)
+                    let pixels = (pixel_w as u64) * (pixel_h as u64);
+                    if pixels <= 1280 * 720 && frame_count < 90 {
+                        1
+                    } else {
+                        (cpu_cores / 4).min((frame_count as usize) / 30).clamp(2, 8)
+                    }
                 } else {
-                    (cpu_cores / 4).min((frame_count as usize) / 30).clamp(2, 8)
+                    1
                 }
-            } else {
-                1
             }
         }
     };
@@ -1215,7 +1227,8 @@ where
         .iter()
         .map(|spec| {
             let sr = AudioStreamWriter::effective_sample_rate(spec.codec, spec.audio_sample_rate);
-            let has_audio = audio_by_rate.contains_key(&sr);
+            let has_audio =
+                AudioStreamWriter::supports_audio(spec.codec) && audio_by_rate.contains_key(&sr);
             VideoStreamEncoder::open(
                 spec,
                 pixel_w,
@@ -1951,6 +1964,7 @@ mod tests {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(90.0),
                 radius: AnimatedNumber::constant(16.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(56, 189, 248, 255)),
                 }),
@@ -1987,6 +2001,7 @@ mod tests {
                         height: AnimatedNumber::constant(90.0),
                         fit: FitMode::Cover,
                         radius: AnimatedNumber::constant(12.0),
+                        corner_radii: None,
                         trim_start_sec: 0.0,
                         playback_rate: 1.0,
                         overflow: VideoOverflow::Hold,
@@ -2196,6 +2211,7 @@ mod tests {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         fill: Some(PaintFill::Solid {
                             color: AnimatedColor::solid(ColorRgba::new(235, 30, 30, 255)),
                         }),
@@ -2220,6 +2236,7 @@ mod tests {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         fill: Some(PaintFill::Solid {
                             color: AnimatedColor::solid(ColorRgba::new(30, 60, 235, 255)),
                         }),
@@ -2294,6 +2311,7 @@ mod tests {
                         height: AnimatedNumber::constant(180.0),
                         fit: FitMode::Fill,
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         trim_start_sec: 0.05,
                         playback_rate: 1.0,
                         overflow: VideoOverflow::Hold,
@@ -2324,6 +2342,7 @@ mod tests {
                         height: AnimatedNumber::constant(180.0),
                         fit: FitMode::Fill,
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         trim_start_sec: 0.50,
                         playback_rate: 1.0,
                         overflow: VideoOverflow::Hold,
@@ -2450,6 +2469,7 @@ mod tests {
                     width: AnimatedNumber::constant(80.0),
                     height: AnimatedNumber::constant(80.0),
                     radius: AnimatedNumber::constant(8.0),
+                    corner_radii: None,
                     fill: Some(PaintFill::Solid {
                         color: AnimatedColor::solid(ColorRgba::new(56, 189, 248, 255)),
                     }),
@@ -2647,6 +2667,7 @@ mod tests {
                 width: AnimatedNumber::constant(20.0),
                 height: AnimatedNumber::constant(30.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::WHITE),
                 }),
@@ -2753,5 +2774,196 @@ mod tests {
         .unwrap();
         assert_eq!(res.frames_rendered, 10);
         assert!(res.outputs[0].bytes > 1000);
+    }
+
+    #[test]
+    fn m2_multi_output_mp4_gif_webp_and_animated_webp_input_roundtrip() {
+        let dir = tempdir().unwrap();
+        let mp4_path = dir.path().join("combo.mp4");
+        let gif_path = dir.path().join("combo.gif");
+        let webp_path = dir.path().join("combo.webp");
+
+        // Transparent 120x80 scene at 10 fps (6 frames = 0.6s):
+        // frames 0..3 = red center square, frames 3..6 = green center square (with transparent border!).
+        let scene = SceneDocument {
+            id: "m2_combo".into(),
+            width: 120,
+            height: 80,
+            fps: 10.0,
+            total_frames: 6,
+            background: None,
+            layers: vec![
+                LayerNode {
+                    id: "red_half".into(),
+                    from: 0,
+                    duration: 3,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(30.0),
+                        y: AnimatedNumber::constant(20.0),
+                        ..Default::default()
+                    },
+                    kind: LayerKind::Rect {
+                        width: AnimatedNumber::constant(60.0),
+                        height: AnimatedNumber::constant(40.0),
+                        radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
+                        fill: Some(PaintFill::Solid {
+                            color: AnimatedColor::solid(ColorRgba::new(240, 20, 20, 255)),
+                        }),
+                        stroke: None,
+                    },
+                    ..Default::default()
+                },
+                LayerNode {
+                    id: "green_half".into(),
+                    from: 3,
+                    duration: 3,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(30.0),
+                        y: AnimatedNumber::constant(20.0),
+                        ..Default::default()
+                    },
+                    kind: LayerKind::Rect {
+                        width: AnimatedNumber::constant(60.0),
+                        height: AnimatedNumber::constant(40.0),
+                        radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
+                        fill: Some(PaintFill::Solid {
+                            color: AnimatedColor::solid(ColorRgba::new(20, 235, 20, 255)),
+                        }),
+                        stroke: None,
+                    },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Render MP4 + transparent GIF + lossless transparent animated WebP in ONE pass!
+        let res = render_video::<fn(ProgressEvent)>(
+            &scene,
+            &RenderOptions {
+                scale: 1.0,
+                start_frame: None,
+                end_frame: None,
+                backend: BackendPreference::Cpu,
+                workers: Some(2),
+                chunks: Some(2), // must gracefully force single-slice because GIF/WebP cannot concat!
+                muted: true,
+                cache_budget_mb: Some(32),
+                outputs: vec![
+                    OutputSpec {
+                        output_path: mp4_path.to_string_lossy().into(),
+                        codec: VideoCodec::H264,
+                        encoder: EncoderPreference::Software,
+                        alpha: false,
+                        width: None,
+                        height: None,
+                        crop: None,
+                        bitrate: Some(1_000_000),
+                        crf: None,
+                        gop: Some(6),
+                        preset: Some("ultrafast".into()),
+                        audio_bitrate: None,
+                        audio_sample_rate: None,
+                    },
+                    OutputSpec {
+                        output_path: gif_path.to_string_lossy().into(),
+                        codec: VideoCodec::Gif,
+                        encoder: EncoderPreference::Auto,
+                        alpha: true,
+                        width: None,
+                        height: None,
+                        crop: None,
+                        bitrate: None,
+                        crf: None,
+                        gop: None,
+                        preset: None,
+                        audio_bitrate: None,
+                        audio_sample_rate: None,
+                    },
+                    OutputSpec {
+                        output_path: webp_path.to_string_lossy().into(),
+                        codec: VideoCodec::Webp,
+                        encoder: EncoderPreference::Auto,
+                        alpha: true,
+                        width: None,
+                        height: None,
+                        crop: None,
+                        bitrate: None,
+                        crf: Some(0),
+                        gop: None,
+                        preset: None,
+                        audio_bitrate: None,
+                        audio_sample_rate: None,
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(res.chunks, 1, "GIF/WebP output must disable chunk concat");
+        assert_eq!(res.outputs.len(), 3);
+        assert!(res.outputs[0].bytes > 500 && res.outputs[1].bytes > 100 && res.outputs[2].bytes > 100);
+        assert_eq!(res.outputs[1].encoder, "gif");
+        assert_eq!(res.outputs[2].encoder, "webp");
+
+        // 2. Roundtrip: feed the exported animated WebP back as LayerKind::Image and verify
+        //    Skia Codec decodes all frames with transparency + frame timing!
+        let replay_scene = SceneDocument {
+            id: "webp_roundtrip".into(),
+            width: 120,
+            height: 80,
+            fps: 10.0,
+            total_frames: 6,
+            background: None,
+            images: vec![ImageAsset {
+                id: "webp_in".into(),
+                path: webp_path.to_string_lossy().into(),
+            }],
+            layers: vec![LayerNode {
+                id: "webp_layer".into(),
+                from: 0,
+                duration: 6,
+                kind: LayerKind::Image {
+                    asset_id: "webp_in".into(),
+                    width: AnimatedNumber::constant(120.0),
+                    height: AnimatedNumber::constant(80.0),
+                    fit: FitMode::Fill,
+                    radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
+                    src_rect: None,
+                    sprite_sheet: None,
+                    trim_start_sec: 0.0,
+                    playback_rate: 1.0,
+                    overflow: VideoOverflow::Loop,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let replay_assets = AssetPool::load(&replay_scene, 32).unwrap();
+        let mut sess = RenderSession::new(120, 80, 1.0, BackendPreference::Cpu, replay_assets).unwrap();
+        let px0 = sess
+            .render_to_rgba(&evaluate_frame(&replay_scene, 0), &HashMap::new(), true)
+            .unwrap();
+        let px4 = sess
+            .render_to_rgba(&evaluate_frame(&replay_scene, 4), &HashMap::new(), true)
+            .unwrap();
+
+        let center = (40 * 120 + 60) * 4;
+        // Corner (2, 2) must preserve transparency (alpha == 0) from exported animated WebP!
+        assert_eq!(px0[3], 0, "animated WebP roundtrip corner must stay transparent");
+        assert!(
+            px0[center] > 200 && px0[center + 1] < 40 && px0[center + 3] == 255,
+            "animated WebP frame 0 center must be red: {:?}",
+            &px0[center..center + 4]
+        );
+        assert!(
+            px4[center + 1] > 200 && px4[center] < 40 && px4[center + 3] == 255,
+            "animated WebP frame 4 center must be green: {:?}",
+            &px4[center..center + 4]
+        );
     }
 }

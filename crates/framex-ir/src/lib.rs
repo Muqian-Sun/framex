@@ -117,8 +117,12 @@ mod tests {
                         height: AnimatedNumber::constant(100.0),
                         fit: FitMode::Contain,
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         src_rect: None,
                         sprite_sheet: None,
+                        trim_start_sec: 0.0,
+                        playback_rate: 1.0,
+                        overflow: VideoOverflow::Loop,
                     },
                 },
                 LayerNode {
@@ -141,6 +145,7 @@ mod tests {
                         height: AnimatedNumber::constant(100.0),
                         fit: FitMode::Cover,
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         trim_start_sec: 0.0,
                         playback_rate: 1.0,
                         overflow: VideoOverflow::Hold,
@@ -336,6 +341,7 @@ mod tests {
                         height: AnimatedNumber::constant(100.0),
                         fit: FitMode::Contain,
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         trim_start_sec: 0.0,
                         playback_rate: 1.0,
                         frame: None,
@@ -384,6 +390,7 @@ mod tests {
                     grid_template_columns: vec![LayoutTrack::Fr { value: 0.0 }],
                     grid_template_rows: vec![],
                     radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
                     fill: None,
                     stroke: None,
                     clip_content: false,
@@ -404,6 +411,7 @@ mod tests {
                             width: AnimatedNumber::constant(10.0),
                             height: AnimatedNumber::constant(10.0),
                             radius: AnimatedNumber::constant(0.0),
+                            corner_radii: None,
                             fill: None,
                             stroke: None,
                         },
@@ -420,5 +428,161 @@ mod tests {
         assert!(diags.iter().any(|d| d.code == "INVALID_FLEX_VALUE"));
         assert!(diags.iter().any(|d| d.code == "INVALID_ASPECT_RATIO"));
         assert!(diags.iter().any(|d| d.code == "INVALID_GRID_PLACEMENT"));
+    }
+
+    #[test]
+    fn m2_validation_catches_bad_motion_path_backdrop_corner_radii_stroke_fill_and_allows_odd_gif_webp() {
+        let scene = SceneDocument {
+            id: "m2_val".into(),
+            width: 101,
+            height: 75,
+            fps: 24.0,
+            total_frames: 24,
+            background: None,
+            layers: vec![LayerNode {
+                id: "glass_card".into(),
+                from: 0,
+                duration: 24,
+                transform: TransformSpec {
+                    motion_path: Some(MotionPathSpec {
+                        d: AnimatedString::static_str("   "),
+                        progress: AnimatedNumber::constant(f64::NAN),
+                        auto_rotate: true,
+                        rotation_offset_deg: f32::INFINITY,
+                    }),
+                    ..Default::default()
+                },
+                filter: Some(LayerFilter {
+                    backdrop_blur: AnimatedNumber::constant(-5.0),
+                    ..Default::default()
+                }),
+                kind: LayerKind::Rect {
+                    width: AnimatedNumber::constant(80.0),
+                    height: AnimatedNumber::constant(40.0),
+                    radius: AnimatedNumber::constant(0.0),
+                    corner_radii: Some(CornerRadiiSpec {
+                        top_left: AnimatedNumber::constant(-2.0),
+                        top_right: AnimatedNumber::constant(0.0),
+                        bottom_right: AnimatedNumber::constant(8.0),
+                        bottom_left: AnimatedNumber::constant(0.0),
+                    }),
+                    fill: None,
+                    stroke: Some(StrokeSpec {
+                        color: AnimatedColor::solid(ColorRgba::WHITE),
+                        fill: Some(PaintFill::LinearGradient {
+                            x0: AnimatedNumber::constant(0.0),
+                            y0: AnimatedNumber::constant(0.0),
+                            x1: AnimatedNumber::constant(80.0),
+                            y1: AnimatedNumber::constant(0.0),
+                            stops: vec![GradientStop {
+                                offset: AnimatedNumber::constant(0.0),
+                                color: AnimatedColor::solid(ColorRgba::WHITE),
+                            }],
+                        }),
+                        width: AnimatedNumber::constant(3.0),
+                        cap: StrokeCap::Round,
+                        join: StrokeJoin::Round,
+                        dash: vec![],
+                        dash_offset: AnimatedNumber::constant(0.0),
+                    }),
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let diags = validate_scene(&scene, false);
+        assert!(diags.iter().any(|d| d.code == "EMPTY_SVG_PATH"), "diags={diags:?}");
+        assert!(diags.iter().any(|d| d.code == "NON_FINITE_NUMBER"), "diags={diags:?}");
+        assert!(diags.iter().any(|d| d.code == "INVALID_BACKDROP_BLUR"), "diags={diags:?}");
+        assert!(diags.iter().any(|d| d.code == "INVALID_CORNER_RADIUS"), "diags={diags:?}");
+        assert!(diags.iter().any(|d| d.code == "INVALID_GRADIENT_STOPS"), "diags={diags:?}");
+
+        // Odd dimensions & alpha are allowed for GIF and WebP, rejected for bad extensions and H264.
+        let good_opts = RenderOptions {
+            scale: 1.0,
+            start_frame: None,
+            end_frame: None,
+            backend: BackendPreference::Auto,
+            workers: None,
+            chunks: None,
+            muted: false,
+            cache_budget_mb: None,
+            outputs: vec![
+                OutputSpec {
+                    output_path: "/tmp/out.gif".into(),
+                    codec: VideoCodec::Gif,
+                    encoder: EncoderPreference::Auto,
+                    alpha: true,
+                    width: None,
+                    height: None,
+                    crop: None,
+                    bitrate: None,
+                    crf: None,
+                    gop: None,
+                    preset: None,
+                    audio_bitrate: None,
+                    audio_sample_rate: None,
+                },
+                OutputSpec {
+                    output_path: "/tmp/out.webp".into(),
+                    codec: VideoCodec::Webp,
+                    encoder: EncoderPreference::Auto,
+                    alpha: true,
+                    width: None,
+                    height: None,
+                    crop: None,
+                    bitrate: None,
+                    crf: Some(15),
+                    gop: None,
+                    preset: None,
+                    audio_bitrate: None,
+                    audio_sample_rate: None,
+                },
+            ],
+        };
+        let good_diags = validate_render_options(&scene, &good_opts);
+        assert!(good_diags.is_empty(), "expected clean odd-dim alpha gif/webp validation, got {good_diags:?}");
+
+        let bad_ext_opts = RenderOptions {
+            outputs: vec![
+                OutputSpec {
+                    output_path: "/tmp/wrong.mp4".into(),
+                    codec: VideoCodec::Gif,
+                    encoder: EncoderPreference::Auto,
+                    alpha: false,
+                    width: None,
+                    height: None,
+                    crop: None,
+                    bitrate: None,
+                    crf: None,
+                    gop: None,
+                    preset: None,
+                    audio_bitrate: None,
+                    audio_sample_rate: None,
+                },
+                OutputSpec {
+                    output_path: "/tmp/wrong2.mp4".into(),
+                    codec: VideoCodec::Webp,
+                    encoder: EncoderPreference::Auto,
+                    alpha: false,
+                    width: None,
+                    height: None,
+                    crop: None,
+                    bitrate: None,
+                    crf: None,
+                    gop: None,
+                    preset: None,
+                    audio_bitrate: None,
+                    audio_sample_rate: None,
+                },
+            ],
+            ..good_opts
+        };
+        let bad_ext_diags = validate_render_options(&scene, &bad_ext_opts);
+        assert_eq!(
+            bad_ext_diags.iter().filter(|d| d.code == "INVALID_CONTAINER").count(),
+            2,
+            "expected INVALID_CONTAINER for wrong gif/webp extensions, got {bad_ext_diags:?}"
+        );
     }
 }

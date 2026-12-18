@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 import framex
 from framex import (
@@ -591,6 +592,180 @@ class TestFramexPythonSdk(unittest.TestCase):
                 self.assertIn("TEXT_TRUNCATED", codes)
                 self.assertIn("CONTENT_OVERFLOW", codes)
                 self.assertIn("OUT_OF_CANVAS", codes)
+
+    def test_m2_series_transitions_glass_motion_path_and_gif_webp_io(self) -> None:
+        from framex import Transition
+
+        with tempfile.TemporaryDirectory(prefix="framex-py-m2-") as td:
+            tmp = Path(td)
+            wav_path = tmp / "tone.wav"
+            write_sine_wav(wav_path, 1.5)
+
+            with FramexSession() as session:
+                # 1. series cursor accumulation with offsets + per-scene audio
+                ser = Composition("PyM2Series", 160, 100, 10, 30, background="#000", session=session).series(
+                    [
+                        {
+                            "duration": 10,
+                            "audio": {"path": wav_path},
+                            "build": lambda s: s.rect(id="s0", width=40, height=40, fill="#F00"),
+                        },
+                        {
+                            "duration": 10,
+                            "offset": -2,
+                            "audio": {"path": wav_path},
+                            "build": lambda s: s.rect(id="s1", width=40, height=40, fill="#0F0"),
+                        },
+                        {
+                            "duration": 10,
+                            "offset": 2,
+                            "build": lambda s: s.rect(id="s2", width=40, height=40, fill="#00F"),
+                        },
+                    ]
+                )
+                ser_doc = ser.to_scene_document()
+                self.assertEqual(ser_doc["layers"][0]["from"], 0)
+                self.assertEqual(ser_doc["layers"][1]["from"], 8)
+                self.assertEqual(ser_doc["layers"][2]["from"], 20)
+                self.assertEqual(ser_doc["audio_tracks"][1]["start_frame"], 8)
+
+                # 2. transition_series (all 6 transitions + audio crossfade) + backdrop_blur +
+                #    per-corner radius + gradient stroke + motion_path + multi-output MP4/GIF/WebP
+                def _build_sc1(s: Any) -> None:
+                    s.rect(x=10, y=10, width=110, height=140, fill="#EF4444")
+                    s.rect(x=120, y=10, width=110, height=140, fill="#3B82F6")
+                    s.rect(
+                        id="glass_card",
+                        x=60,
+                        y=35,
+                        width=120,
+                        height=90,
+                        radius=(28, 0, 28, 0),
+                        backdrop_blur=12,
+                        fill="rgba(255,255,255,0.22)",
+                        stroke={
+                            "width": 4,
+                            "fill": {
+                                "linear": {
+                                    "x0": 0,
+                                    "y0": 0,
+                                    "x1": 120,
+                                    "y1": 0,
+                                    "stops": [(0, "#FDE047"), (1, "#EC4899")],
+                                }
+                            },
+                        },
+                    )
+
+                def _build_sc2(s: Any) -> None:
+                    s.rect(
+                        x=10,
+                        y=10,
+                        width=220,
+                        height=140,
+                        fill="#10B981",
+                        radius={"top_left": 20, "bottom_right": 20},
+                    )
+                    s.rect(
+                        id="mp_dot",
+                        width=24,
+                        height=10,
+                        anchor_x=12,
+                        anchor_y=5,
+                        motion_path={
+                            "d": "M 30 30 Q 120 140 210 30",
+                            "progress": anim.interpolate([0, 9], [0, 1]),
+                            "auto_rotate": True,
+                        },
+                        fill="#FACC15",
+                    )
+
+                comp = Composition("PyM2Transitions", 240, 160, 10, 46, background=None, session=session).transition_series(
+                    [
+                        {
+                            "id": "sc1",
+                            "duration": 10,
+                            "audio": {"path": wav_path, "volume": 0.5},
+                            "transition": Transition.fade(4),
+                            "build": _build_sc1,
+                        },
+                        {
+                            "id": "sc2",
+                            "duration": 10,
+                            "audio": {"path": wav_path, "volume": 0.5},
+                            "transition": Transition.slide(4, "from_right"),
+                            "build": _build_sc2,
+                        },
+                        {
+                            "id": "sc3",
+                            "duration": 10,
+                            "transition": Transition.wipe(4, "from_left"),
+                            "build": lambda s: s.rect(x=10, y=10, width=220, height=140, fill="#6366F1"),
+                        },
+                        {
+                            "id": "sc4",
+                            "duration": 10,
+                            "transition": Transition.flip(4, "from_right"),
+                            "build": lambda s: s.rect(x=10, y=10, width=220, height=140, fill="#F59E0B"),
+                        },
+                        {
+                            "id": "sc5",
+                            "duration": 10,
+                            "transition": Transition.clock_wipe(4),
+                            "build": lambda s: s.rect(x=10, y=10, width=220, height=140, fill="#EC4899"),
+                        },
+                        {
+                            "id": "sc6",
+                            "duration": 10,
+                            "transition": Transition.zoom(4),
+                            "build": lambda s: s.rect(x=10, y=10, width=220, height=140, fill="#14B8A6"),
+                        },
+                        {
+                            "id": "sc7",
+                            "duration": 10,
+                            "build": lambda s: s.rect(x=10, y=10, width=220, height=140, fill="#8B5CF6"),
+                        },
+                    ]
+                )
+                doc = comp.to_scene_document()
+                self.assertEqual(len(doc["audio_tracks"]), 2)
+                self.assertAlmostEqual(doc["audio_tracks"][0]["fade_out_sec"], 0.4, places=5)
+                self.assertEqual(doc["audio_tracks"][1]["start_frame"], 6)
+                self.assertAlmostEqual(doc["audio_tracks"][1]["fade_in_sec"], 0.4, places=5)
+                self.assertAlmostEqual(doc["audio_tracks"][1]["fade_out_sec"], 0.4, places=5)
+
+                comp.validate()
+                out_mp4 = tmp / "py_m2.mp4"
+                out_gif = tmp / "py_m2.gif"
+                out_webp = tmp / "py_m2.webp"
+                res = comp.render(
+                    [
+                        {"path": out_mp4, "codec": "h264", "encoder": "software", "preset": "ultrafast"},
+                        {"path": out_gif, "codec": "gif", "alpha": True},
+                        {"path": out_webp, "codec": "webp", "alpha": True, "crf": 15},
+                    ],
+                    backend="cpu",
+                )
+                self.assertEqual(res["frames_rendered"], 46)
+                self.assertEqual(len(res["outputs"]), 3)
+                self.assertTrue(out_gif.read_bytes().startswith(b"GIF89a"))
+                wb = out_webp.read_bytes()
+                self.assertTrue(wb[:4] == b"RIFF" and wb[8:12] == b"WEBP")
+                self.assertGreater(out_mp4.stat().st_size, 1000)
+
+                # 3. Roundtrip animated GIF + WebP back as Image layers
+                replay = (
+                    Composition("PyM2Replay", 240, 160, 10, 10, background="#0F172A", session=session)
+                    .image("in_gif", out_gif)
+                    .image("in_webp", out_webp)
+                )
+                with replay.sequence(0, 10) as s:
+                    s.image(asset_id="in_gif", width=120, height=160, trim_start_sec=0.1, playback_rate=1.0, overflow="loop")
+                    s.image(asset_id="in_webp", x=120, width=120, height=160, overflow="loop")
+                replay.validate()
+                st_out = tmp / "py_replay.png"
+                st = replay.still(st_out, frame=5)
+                self.assertTrue(st_out.is_file() and st["bytes"] > 800)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ use taffy::style_helpers;
 use crate::assets::{AssetPool, RenderError, StoredImageAsset};
 use crate::draw::{
     build_paragraph_for_measure, compute_layer_local_bounds, get_or_build_paragraph,
-    ParagraphParams, ThreadDrawState,
+    resolve_motion_path, ParagraphParams, ThreadDrawState,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -499,6 +499,8 @@ fn measure_leaf_layer(
                 (*width, *height)
             } else if let Some(StoredImageAsset::Raster(r)) = assets.images.get(asset_id) {
                 (r.width as f32, r.height as f32)
+            } else if let Some(StoredImageAsset::Animated(a)) = assets.images.get(asset_id) {
+                (a.width as f32, a.height as f32)
             } else {
                 (0.0, 0.0)
             };
@@ -837,8 +839,15 @@ pub fn inspect_scene_layout(
             };
             let active_tree = slot.and_then(|(_, st)| st).or(owned_tree.as_ref());
             let slot_off = slot.map(|(b, _)| (b.x, b.y)).unwrap_or((0.0, 0.0));
-            let abs_x = parent_origin.0 + slot_off.0 + layer.transform.x;
-            let abs_y = parent_origin.1 + slot_off.1 + layer.transform.y;
+            let (mp_dx, mp_dy) = layer
+                .transform
+                .motion_path
+                .as_ref()
+                .and_then(|mp| resolve_motion_path(mp, state))
+                .map(|(px, py, _)| (px - layer.transform.anchor_x, py - layer.transform.anchor_y))
+                .unwrap_or((0.0, 0.0));
+            let abs_x = parent_origin.0 + slot_off.0 + layer.transform.x + mp_dx;
+            let abs_y = parent_origin.1 + slot_off.1 + layer.transform.y + mp_dy;
 
             let (w, h) = match &layer.kind {
                 EvaluatedLayerKind::Layout(_) => {

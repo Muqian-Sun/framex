@@ -21,6 +21,7 @@ import type {
   ColorOrAnim,
   ColorRgba,
   CornerPinSpec,
+  CornerRadiiSpec,
   Diagnostic,
   DropShadowSpec,
   EasingSpec,
@@ -52,6 +53,7 @@ import type {
   MatteSpec,
   MeshWarpMode,
   MotionBlurSpec,
+  MotionPathSpec,
   NumberOrAnim,
   OutlineFilterSpec,
   OutputSpec,
@@ -214,6 +216,134 @@ export interface CornerPinInput {
   dst: [Point2Input, Point2Input, Point2Input, Point2Input];
 }
 
+export interface MotionPathInput {
+  d: StringOrAnim;
+  progress: NumberOrAnim;
+  autoRotate?: boolean;
+  rotationOffset?: number;
+}
+
+export type RadiusInput =
+  | NumberOrAnim
+  | [NumberOrAnim, NumberOrAnim, NumberOrAnim, NumberOrAnim]
+  | {
+      topLeft?: NumberOrAnim;
+      topRight?: NumberOrAnim;
+      bottomRight?: NumberOrAnim;
+      bottomLeft?: NumberOrAnim;
+    };
+
+export type TransitionDirection = 'from_left' | 'from_right' | 'from_top' | 'from_bottom';
+
+export type TransitionSpec =
+  | { kind: 'none'; duration: number }
+  | { kind: 'fade'; duration: number; easing?: EasingSpec; fadeOutExiting?: boolean }
+  | { kind: 'slide'; duration: number; direction: TransitionDirection; easing?: EasingSpec }
+  | { kind: 'wipe'; duration: number; direction: TransitionDirection; easing?: EasingSpec }
+  | {
+      kind: 'flip';
+      duration: number;
+      direction: TransitionDirection;
+      easing?: EasingSpec;
+      perspective?: number;
+    }
+  | { kind: 'clock_wipe'; duration: number; easing?: EasingSpec; startAngleDeg?: number }
+  | { kind: 'zoom'; duration: number; easing?: EasingSpec; scale?: number };
+
+export const Transition = {
+  none: (duration = 0): TransitionSpec => ({ kind: 'none', duration }),
+  fade: (
+    duration: number,
+    opts: { easing?: EasingSpec; fadeOutExiting?: boolean } = {},
+  ): TransitionSpec => ({
+    kind: 'fade',
+    duration,
+    easing: opts.easing ?? Easing.cubicInOut,
+    fadeOutExiting: opts.fadeOutExiting ?? false,
+  }),
+  slide: (
+    duration: number,
+    direction: TransitionDirection = 'from_right',
+    opts: { easing?: EasingSpec } = {},
+  ): TransitionSpec => ({
+    kind: 'slide',
+    duration,
+    direction,
+    easing: opts.easing ?? Easing.cubicInOut,
+  }),
+  wipe: (
+    duration: number,
+    direction: TransitionDirection = 'from_left',
+    opts: { easing?: EasingSpec } = {},
+  ): TransitionSpec => ({
+    kind: 'wipe',
+    duration,
+    direction,
+    easing: opts.easing ?? Easing.cubicInOut,
+  }),
+  flip: (
+    duration: number,
+    direction: TransitionDirection = 'from_right',
+    opts: { easing?: EasingSpec; perspective?: number } = {},
+  ): TransitionSpec => ({
+    kind: 'flip',
+    duration,
+    direction,
+    easing: opts.easing ?? Easing.cubicInOut,
+    perspective: opts.perspective,
+  }),
+  clockWipe: (
+    duration: number,
+    opts: { easing?: EasingSpec; startAngleDeg?: number } = {},
+  ): TransitionSpec => ({
+    kind: 'clock_wipe',
+    duration,
+    easing: opts.easing ?? Easing.cubicInOut,
+    startAngleDeg: opts.startAngleDeg ?? -90,
+  }),
+  zoom: (
+    duration: number,
+    opts: { easing?: EasingSpec; scale?: number } = {},
+  ): TransitionSpec => ({
+    kind: 'zoom',
+    duration,
+    easing: opts.easing ?? Easing.cubicInOut,
+    scale: opts.scale ?? 1.15,
+  }),
+};
+
+export interface SceneAudioInput {
+  path: string;
+  volume?: NumberOrAnim;
+  pan?: NumberOrAnim;
+  lowpassHz?: NumberOrAnim;
+  highpassHz?: NumberOrAnim;
+  filterQ?: number;
+  trimStartSec?: number;
+  durationSec?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
+  playbackRate?: number;
+  loopAudio?: boolean;
+}
+
+export interface SeriesSceneInput {
+  id?: string;
+  duration: number;
+  offset?: number;
+  audio?: SceneAudioInput | SceneAudioInput[];
+  build: (seq: SequenceBuilder) => void;
+}
+
+export interface TransitionSeriesSceneInput {
+  id?: string;
+  duration: number;
+  audio?: SceneAudioInput | SceneAudioInput[];
+  /** Optional transition applied between this scene and the following scene. */
+  transition?: TransitionSpec;
+  build: (seq: SequenceBuilder) => void;
+}
+
 export interface ShadowInput {
   offsetX?: NumberOrAnim;
   offsetY?: NumberOrAnim;
@@ -260,7 +390,7 @@ export type ClipInput =
       y?: NumberOrAnim;
       width: NumberOrAnim;
       height: NumberOrAnim;
-      radius?: NumberOrAnim;
+      radius?: RadiusInput;
       invert?: boolean;
     }
   | {
@@ -420,8 +550,10 @@ export interface CommonLayerProps {
   receiveLight?: boolean;
   layout?: LayoutItemInput;
   cornerPin?: CornerPinInput;
+  motionPath?: MotionPathInput;
   blendMode?: BlendMode;
   blur?: NumberOrAnim;
+  backdropBlur?: NumberOrAnim;
   shadow?: ShadowInput;
   colorAdjust?: ColorAdjustInput;
   outline?: OutlineInput;
@@ -473,7 +605,8 @@ export type FillInput =
   | { sksl: SkslShaderInput };
 
 export interface StrokeInput {
-  color: ColorOrAnim;
+  color?: ColorOrAnim;
+  fill?: FillInput;
   width: NumberOrAnim;
   cap?: StrokeCap;
   join?: StrokeJoin;
@@ -521,6 +654,137 @@ function toCornerPin(cp: CornerPinInput | undefined, duration: number): CornerPi
       toAnimPoint(cp.dst[3], duration),
     ],
   };
+}
+
+function toMotionPath(mp: MotionPathInput | undefined, duration: number): MotionPathSpec | null {
+  if (!mp) return null;
+  return {
+    d: toAnimStr(mp.d, duration),
+    progress: toAnimNum(mp.progress, 0, duration),
+    auto_rotate: mp.autoRotate ?? true,
+    rotation_offset_deg: mp.rotationOffset ?? 0,
+  };
+}
+
+function splitRadius(
+  val: RadiusInput | undefined,
+  duration: number,
+): { radius: AnimatedNumber; corner_radii: CornerRadiiSpec | null } {
+  if (val === undefined) {
+    return { radius: anim.constant(0), corner_radii: null };
+  }
+  if (Array.isArray(val)) {
+    return {
+      radius: anim.constant(0),
+      corner_radii: {
+        top_left: toAnimNum(val[0], 0, duration),
+        top_right: toAnimNum(val[1], 0, duration),
+        bottom_right: toAnimNum(val[2], 0, duration),
+        bottom_left: toAnimNum(val[3], 0, duration),
+      },
+    };
+  }
+  if (typeof val === 'object' && val !== null && !('kind' in val)) {
+    const obj = val as {
+      topLeft?: NumberOrAnim;
+      topRight?: NumberOrAnim;
+      bottomRight?: NumberOrAnim;
+      bottomLeft?: NumberOrAnim;
+    };
+    return {
+      radius: anim.constant(0),
+      corner_radii: {
+        top_left: toAnimNum(obj.topLeft, 0, duration),
+        top_right: toAnimNum(obj.topRight, 0, duration),
+        bottom_right: toAnimNum(obj.bottomRight, 0, duration),
+        bottom_left: toAnimNum(obj.bottomLeft, 0, duration),
+      },
+    };
+  }
+  return { radius: toAnimNum(val as NumberOrAnim, 0, duration), corner_radii: null };
+}
+
+function evalEasingLocal(easing: EasingSpec | undefined, rawT: number): number {
+  const t = Math.max(0, Math.min(1, rawT));
+  const e = easing ?? Easing.linear;
+  switch (e.type) {
+    case 'linear':
+      return t;
+    case 'quad_in':
+      return t * t;
+    case 'quad_out':
+      return 1 - (1 - t) * (1 - t);
+    case 'quad_in_out':
+      return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    case 'cubic_in':
+      return t * t * t;
+    case 'cubic_out':
+      return 1 - Math.pow(1 - t, 3);
+    case 'cubic_in_out':
+      return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    case 'expo_out':
+      return t >= 1 ? 1 : 1 - Math.pow(2, -10 * t);
+    case 'back_out': {
+      const c1 = 1.70158;
+      const c3 = c1 + 1;
+      return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+    }
+    case 'cubic_bezier': {
+      const sampleX = (u: number) =>
+        3 * (1 - u) * (1 - u) * u * e.x1 + 3 * (1 - u) * u * u * e.x2 + u * u * u;
+      const sampleY = (u: number) =>
+        3 * (1 - u) * (1 - u) * u * e.y1 + 3 * (1 - u) * u * u * e.y2 + u * u * u;
+      let lo = 0;
+      let hi = 1;
+      for (let i = 0; i < 20; i++) {
+        const mid = 0.5 * (lo + hi);
+        if (sampleX(mid) < t) lo = mid;
+        else hi = mid;
+      }
+      return sampleY(0.5 * (lo + hi));
+    }
+  }
+}
+
+function buildClockWipePaths(
+  width: number,
+  height: number,
+  sceneDuration: number,
+  transDuration: number,
+  easing: EasingSpec | undefined,
+  startAngleDeg: number,
+): AnimatedString {
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const radius = Math.hypot(width, height);
+  const startRad = (startAngleDeg * Math.PI) / 180;
+  const fullRect = `M 0 0 L ${width} 0 L ${width} ${height} L 0 ${height} Z`;
+  const emptyPath = `M ${cx.toFixed(2)} ${cy.toFixed(2)} Z`;
+  const samples = new Array<string>(sceneDuration);
+  for (let f = 0; f < sceneDuration; f++) {
+    if (f >= transDuration || transDuration <= 0) {
+      samples[f] = fullRect;
+      continue;
+    }
+    const p = evalEasingLocal(easing, f / transDuration);
+    if (p <= 1e-4) {
+      samples[f] = emptyPath;
+    } else if (p >= 1 - 1e-4) {
+      samples[f] = fullRect;
+    } else {
+      const theta = p * Math.PI * 2;
+      const sx = cx + radius * Math.cos(startRad);
+      const sy = cy + radius * Math.sin(startRad);
+      const ex = cx + radius * Math.cos(startRad + theta);
+      const ey = cy + radius * Math.sin(startRad + theta);
+      const largeArc = p > 0.5 ? 1 : 0;
+      samples[f] =
+        `M ${cx.toFixed(2)} ${cy.toFixed(2)} ` +
+        `L ${sx.toFixed(2)} ${sy.toFixed(2)} ` +
+        `A ${radius.toFixed(2)} ${radius.toFixed(2)} 0 ${largeArc} 1 ${ex.toFixed(2)} ${ey.toFixed(2)} Z`;
+    }
+  }
+  return { kind: 'samples', values: samples };
 }
 
 function toShaderUniform(val: ShaderUniformInput, duration: number): ShaderUniformValue {
@@ -600,13 +864,15 @@ function toOutline(ol: OutlineInput | undefined, duration: number): OutlineFilte
 function toClip(clip: ClipInput | undefined, duration: number): ClipSpec | null {
   if (!clip) return null;
   if (clip.kind === 'rect') {
+    const r = splitRadius(clip.radius, duration);
     return {
       kind: 'rect',
       x: toAnimNum(clip.x, 0, duration),
       y: toAnimNum(clip.y, 0, duration),
       width: toAnimNum(clip.width, 0, duration),
       height: toAnimNum(clip.height, 0, duration),
-      radius: toAnimNum(clip.radius, 0, duration),
+      radius: r.radius,
+      corner_radii: r.corner_radii,
       invert: clip.invert ?? false,
     };
   }
@@ -713,6 +979,7 @@ function toStroke(s: StrokeInput | undefined, duration: number): StrokeSpec | nu
   if (!s) return null;
   return {
     color: toAnimColor(s.color, { r: 255, g: 255, b: 255, a: 255 }),
+    fill: toPaintFill(s.fill, duration),
     width: toAnimNum(s.width, 1, duration),
     cap: s.cap ?? 'round',
     join: s.join ?? 'round',
@@ -1031,15 +1298,18 @@ export class SequenceBuilder {
       opacity: toAnimNum(props.opacity, 1, this.duration),
       backface_culling: props.backfaceCulling ?? false,
       corner_pin: toCornerPin(props.cornerPin, this.duration),
+      motion_path: toMotionPath(props.motionPath, this.duration),
     };
     const filter: LayerFilter | null =
       props.blur !== undefined ||
+      props.backdropBlur !== undefined ||
       props.shadow !== undefined ||
       props.colorAdjust !== undefined ||
       props.outline !== undefined ||
       props.shader !== undefined
         ? {
             blur_sigma: toAnimNum(props.blur, 0, this.duration),
+            backdrop_blur: toAnimNum(props.backdropBlur, 0, this.duration),
             shadow: toShadow(props.shadow, this.duration),
             color_adjust: toColorAdjust(props.colorAdjust, this.duration),
             outline: toOutline(props.outline, this.duration),
@@ -1067,18 +1337,20 @@ export class SequenceBuilder {
     props: CommonLayerProps & {
       width?: NumberOrAnim;
       height?: NumberOrAnim;
-      radius?: NumberOrAnim;
+      radius?: RadiusInput;
       fill?: FillInput;
       stroke?: StrokeInput;
     },
   ): this {
+    const r = splitRadius(props.radius, this.duration);
     this.layers.push({
       ...this.buildCommon(props),
       kind: {
         type: 'rect',
         width: toAnimNum(props.width, 0, this.duration),
         height: toAnimNum(props.height, 0, this.duration),
-        radius: toAnimNum(props.radius, 0, this.duration),
+        radius: r.radius,
+        corner_radii: r.corner_radii,
         fill: toPaintFill(props.fill, this.duration),
         stroke: toStroke(props.stroke, this.duration),
       },
@@ -1233,11 +1505,15 @@ export class SequenceBuilder {
       width?: NumberOrAnim;
       height?: NumberOrAnim;
       fit?: FitMode;
-      radius?: NumberOrAnim;
+      radius?: RadiusInput;
       srcRect?: SourceRectInput;
       spriteSheet?: SpriteSheetInput;
+      trimStartSec?: number;
+      playbackRate?: number;
+      overflow?: VideoOverflow;
     },
   ): this {
+    const r = splitRadius(props.radius, this.duration);
     this.layers.push({
       ...this.buildCommon(props),
       kind: {
@@ -1246,9 +1522,13 @@ export class SequenceBuilder {
         width: toAnimNum(props.width, 0, this.duration),
         height: toAnimNum(props.height, 0, this.duration),
         fit: props.fit ?? 'contain',
-        radius: toAnimNum(props.radius, 0, this.duration),
+        radius: r.radius,
+        corner_radii: r.corner_radii,
         src_rect: toSourceRect(props.srcRect, this.duration),
         sprite_sheet: toSpriteSheet(props.spriteSheet, this.duration),
+        trim_start_sec: props.trimStartSec ?? 0,
+        playback_rate: props.playbackRate ?? 1,
+        overflow: props.overflow ?? 'loop',
       },
     });
     return this;
@@ -1260,13 +1540,14 @@ export class SequenceBuilder {
       width?: NumberOrAnim;
       height?: NumberOrAnim;
       fit?: FitMode;
-      radius?: NumberOrAnim;
+      radius?: RadiusInput;
       fps?: number;
       frameIndex?: NumberOrAnim;
       overflow?: VideoOverflow;
       srcRect?: SourceRectInput;
     },
   ): this {
+    const r = splitRadius(props.radius, this.duration);
     this.layers.push({
       ...this.buildCommon(props),
       kind: {
@@ -1275,7 +1556,8 @@ export class SequenceBuilder {
         width: toAnimNum(props.width, 0, this.duration),
         height: toAnimNum(props.height, 0, this.duration),
         fit: props.fit ?? 'contain',
-        radius: toAnimNum(props.radius, 0, this.duration),
+        radius: r.radius,
+        corner_radii: r.corner_radii,
         fps: props.fps ?? null,
         frame_index: props.frameIndex !== undefined ? toAnimNum(props.frameIndex, 0, this.duration) : null,
         overflow: props.overflow ?? 'hold',
@@ -1291,7 +1573,7 @@ export class SequenceBuilder {
       width?: NumberOrAnim;
       height?: NumberOrAnim;
       fit?: FitMode;
-      radius?: NumberOrAnim;
+      radius?: RadiusInput;
       trimStartSec?: number;
       playbackRate?: number;
       overflow?: VideoOverflow;
@@ -1299,6 +1581,7 @@ export class SequenceBuilder {
       audioVolume?: number;
     },
   ): this {
+    const r = splitRadius(props.radius, this.duration);
     this.layers.push({
       ...this.buildCommon(props),
       kind: {
@@ -1307,7 +1590,8 @@ export class SequenceBuilder {
         width: toAnimNum(props.width, 0, this.duration),
         height: toAnimNum(props.height, 0, this.duration),
         fit: props.fit ?? 'cover',
-        radius: toAnimNum(props.radius, 0, this.duration),
+        radius: r.radius,
+        corner_radii: r.corner_radii,
         trim_start_sec: props.trimStartSec ?? 0,
         playback_rate: props.playbackRate ?? 1,
         overflow: props.overflow ?? 'hold',
@@ -1347,13 +1631,14 @@ export class SequenceBuilder {
       width?: NumberOrAnim;
       height?: NumberOrAnim;
       fit?: FitMode;
-      radius?: NumberOrAnim;
+      radius?: RadiusInput;
       trimStartSec?: number;
       playbackRate?: number;
       frame?: NumberOrAnim;
       overflow?: VideoOverflow;
     },
   ): this {
+    const r = splitRadius(props.radius, this.duration);
     this.layers.push({
       ...this.buildCommon(props),
       kind: {
@@ -1362,7 +1647,8 @@ export class SequenceBuilder {
         width: toAnimNum(props.width, 0, this.duration),
         height: toAnimNum(props.height, 0, this.duration),
         fit: props.fit ?? 'contain',
-        radius: toAnimNum(props.radius, 0, this.duration),
+        radius: r.radius,
+        corner_radii: r.corner_radii,
         trim_start_sec: props.trimStartSec ?? 0,
         playback_rate: props.playbackRate ?? 1,
         frame: props.frame !== undefined ? toAnimNum(props.frame, 0, this.duration) : null,
@@ -1399,7 +1685,7 @@ export class SequenceBuilder {
       justifyContent?: LayoutAlignContent;
       alignItems?: LayoutAlignItems;
       alignContent?: LayoutAlignContent;
-      radius?: NumberOrAnim;
+      radius?: RadiusInput;
       fill?: FillInput;
       stroke?: StrokeInput;
       clipContent?: boolean;
@@ -1410,6 +1696,7 @@ export class SequenceBuilder {
     buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId));
     const rowGap = props.rowGap ?? props.gap;
     const colGap = props.columnGap ?? props.gap;
+    const r = splitRadius(props.radius, this.duration);
     this.layers.push({
       ...this.buildCommon(props),
       kind: {
@@ -1428,7 +1715,8 @@ export class SequenceBuilder {
         align_content: props.alignContent ?? 'normal',
         grid_template_columns: [],
         grid_template_rows: [],
-        radius: toAnimNum(props.radius, 0, this.duration),
+        radius: r.radius,
+        corner_radii: r.corner_radii,
         fill: toPaintFill(props.fill, this.duration),
         stroke: toStroke(props.stroke, this.duration),
         clip_content: props.clipContent ?? false,
@@ -1453,7 +1741,7 @@ export class SequenceBuilder {
       alignItems?: LayoutAlignItems;
       justifyItems?: LayoutAlignItems;
       alignContent?: LayoutAlignContent;
-      radius?: NumberOrAnim;
+      radius?: RadiusInput;
       fill?: FillInput;
       stroke?: StrokeInput;
       clipContent?: boolean;
@@ -1464,6 +1752,7 @@ export class SequenceBuilder {
     buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId));
     const rowGap = props.rowGap ?? props.gap;
     const colGap = props.columnGap ?? props.gap;
+    const r = splitRadius(props.radius, this.duration);
     this.layers.push({
       ...this.buildCommon(props),
       kind: {
@@ -1482,7 +1771,8 @@ export class SequenceBuilder {
         align_content: props.alignContent ?? 'normal',
         grid_template_columns: toLayoutTracks(props.columns),
         grid_template_rows: toLayoutTracks(props.rows),
-        radius: toAnimNum(props.radius, 0, this.duration),
+        radius: r.radius,
+        corner_radii: r.corner_radii,
         fill: toPaintFill(props.fill, this.duration),
         stroke: toStroke(props.stroke, this.duration),
         clip_content: props.clipContent ?? false,
@@ -1682,6 +1972,280 @@ export class Composition {
   sequence(from: number, duration: number, build: (seq: SequenceBuilder) => void): this {
     const seq = new SequenceBuilder(this.doc.layers, from, duration, () => `layer_${++this.layerSeq}`);
     build(seq);
+    return this;
+  }
+
+  /**
+   * Declarative sequential scene timeline (analogous to Remotion `<Series>`), auto-accumulating
+   * start frames with optional per-scene `offset` and attached scene `audio` tracks.
+   */
+  series(items: SeriesSceneInput[], opts: { startFrame?: number } = {}): this {
+    let cursor = opts.startFrame ?? 0;
+    for (const item of items) {
+      if (item.duration <= 0) {
+        throw new Error(`series scene duration must be > 0, got ${item.duration}`);
+      }
+      const from = Math.max(0, cursor + (item.offset ?? 0));
+      this.sequence(from, item.duration, item.build);
+      if (item.audio) {
+        const tracks = Array.isArray(item.audio) ? item.audio : [item.audio];
+        for (const t of tracks) {
+          this.audio({
+            ...t,
+            startFrame: from,
+            durationSec: t.durationSec ?? item.duration / this.doc.fps,
+          });
+        }
+      }
+      cursor = from + item.duration;
+    }
+    return this;
+  }
+
+  /**
+   * Declarative overlapping scene transition timeline (analogous to Remotion `<TransitionSeries>`),
+   * supporting `Transition.fade`, `slide`, `wipe`, `flip`, `clockWipe`, `zoom`, and `none`
+   * with automatic audio crossfade across transition overlaps.
+   */
+  transitionSeries(
+    items: TransitionSeriesSceneInput[],
+    opts: { startFrame?: number; audioCrossfade?: boolean } = {},
+  ): this {
+    const w = this.doc.width;
+    const h = this.doc.height;
+    const fps = this.doc.fps;
+    const audioCrossfade = opts.audioCrossfade ?? true;
+
+    const buildTransitionProps = (
+      t: TransitionSpec,
+      role: 'enter' | 'exit',
+      sceneDuration: number,
+    ): CommonLayerProps | null => {
+      const d = t.duration;
+      if (t.kind === 'none' || d <= 0) return null;
+      const start = role === 'enter' ? 0 : sceneDuration - d;
+      const end = role === 'enter' ? d : sceneDuration;
+      const range = [start, end];
+
+      switch (t.kind) {
+        case 'fade': {
+          const easing = t.easing ?? Easing.cubicInOut;
+          if (role === 'enter') {
+            return { opacity: anim.interpolate(range, [0, 1], { easing }) };
+          }
+          if (t.fadeOutExiting) {
+            return { opacity: anim.interpolate(range, [1, 0], { easing }) };
+          }
+          return null;
+        }
+        case 'slide': {
+          const easing = t.easing ?? Easing.cubicInOut;
+          const [inX, inY, outX, outY]: [number, number, number, number] =
+            t.direction === 'from_right'
+              ? [w, 0, -w, 0]
+              : t.direction === 'from_left'
+                ? [-w, 0, w, 0]
+                : t.direction === 'from_bottom'
+                  ? [0, h, 0, -h]
+                  : [0, -h, 0, h];
+          if (role === 'enter') {
+            return {
+              x: inX !== 0 ? anim.interpolate(range, [inX, 0], { easing }) : 0,
+              y: inY !== 0 ? anim.interpolate(range, [inY, 0], { easing }) : 0,
+            };
+          }
+          return {
+            x: outX !== 0 ? anim.interpolate(range, [0, outX], { easing }) : 0,
+            y: outY !== 0 ? anim.interpolate(range, [0, outY], { easing }) : 0,
+          };
+        }
+        case 'wipe': {
+          if (role === 'exit') return null;
+          const easing = t.easing ?? Easing.cubicInOut;
+          if (t.direction === 'from_left') {
+            return {
+              clip: {
+                kind: 'rect',
+                x: 0,
+                y: 0,
+                width: anim.interpolate(range, [0, w], { easing }),
+                height: h,
+              },
+            };
+          }
+          if (t.direction === 'from_right') {
+            return {
+              clip: {
+                kind: 'rect',
+                x: anim.interpolate(range, [w, 0], { easing }),
+                y: 0,
+                width: anim.interpolate(range, [0, w], { easing }),
+                height: h,
+              },
+            };
+          }
+          if (t.direction === 'from_top') {
+            return {
+              clip: {
+                kind: 'rect',
+                x: 0,
+                y: 0,
+                width: w,
+                height: anim.interpolate(range, [0, h], { easing }),
+              },
+            };
+          }
+          return {
+            clip: {
+              kind: 'rect',
+              x: 0,
+              y: anim.interpolate(range, [h, 0], { easing }),
+              width: w,
+              height: anim.interpolate(range, [0, h], { easing }),
+            },
+          };
+        }
+        case 'flip': {
+          const easing = t.easing ?? Easing.cubicInOut;
+          const perspective = t.perspective ?? Math.max(w, h) * 1.25;
+          const base: CommonLayerProps = {
+            anchorX: w * 0.5,
+            anchorY: h * 0.5,
+            perspective,
+            backfaceCulling: true,
+          };
+          if (t.direction === 'from_right') {
+            return {
+              ...base,
+              rotateY:
+                role === 'enter'
+                  ? anim.interpolate(range, [180, 0], { easing })
+                  : anim.interpolate(range, [0, -180], { easing }),
+            };
+          }
+          if (t.direction === 'from_left') {
+            return {
+              ...base,
+              rotateY:
+                role === 'enter'
+                  ? anim.interpolate(range, [-180, 0], { easing })
+                  : anim.interpolate(range, [0, 180], { easing }),
+            };
+          }
+          if (t.direction === 'from_top') {
+            return {
+              ...base,
+              rotateX:
+                role === 'enter'
+                  ? anim.interpolate(range, [180, 0], { easing })
+                  : anim.interpolate(range, [0, -180], { easing }),
+            };
+          }
+          return {
+            ...base,
+            rotateX:
+              role === 'enter'
+                ? anim.interpolate(range, [-180, 0], { easing })
+                : anim.interpolate(range, [0, 180], { easing }),
+          };
+        }
+        case 'clock_wipe': {
+          if (role === 'exit') return null;
+          return {
+            clip: {
+              kind: 'svg_path',
+              d: buildClockWipePaths(
+                w,
+                h,
+                sceneDuration,
+                d,
+                t.easing,
+                t.startAngleDeg ?? -90,
+              ),
+            },
+          };
+        }
+        case 'zoom': {
+          const easing = t.easing ?? Easing.cubicInOut;
+          const sc = t.scale ?? 1.15;
+          if (role === 'enter') {
+            const inv = 1 / Math.max(0.1, sc);
+            return {
+              anchorX: w * 0.5,
+              anchorY: h * 0.5,
+              scaleX: anim.interpolate(range, [inv, 1], { easing }),
+              scaleY: anim.interpolate(range, [inv, 1], { easing }),
+              opacity: anim.interpolate(range, [0, 1], { easing }),
+            };
+          }
+          return {
+            anchorX: w * 0.5,
+            anchorY: h * 0.5,
+            scaleX: anim.interpolate(range, [1, sc], { easing }),
+            scaleY: anim.interpolate(range, [1, sc], { easing }),
+          };
+        }
+      }
+    };
+
+    let cursor = opts.startFrame ?? 0;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
+      if (item.duration <= 0) {
+        throw new Error(`transitionSeries scene[${i}] duration must be > 0, got ${item.duration}`);
+      }
+      const prevTrans = i > 0 ? items[i - 1]!.transition : undefined;
+      const nextTrans = i + 1 < items.length ? item.transition : undefined;
+      const overlapIn = prevTrans && prevTrans.kind !== 'none' ? Math.max(0, prevTrans.duration) : 0;
+      const overlapOut = nextTrans && nextTrans.kind !== 'none' ? Math.max(0, nextTrans.duration) : 0;
+      if (overlapIn + overlapOut > item.duration) {
+        throw new Error(
+          `transitionSeries scene[${i}] duration (${item.duration}) is shorter than combined transition overlaps (${overlapIn} + ${overlapOut})`,
+        );
+      }
+
+      const from = Math.max(0, cursor - overlapIn);
+      const enterProps = prevTrans ? buildTransitionProps(prevTrans, 'enter', item.duration) : null;
+      const exitProps = nextTrans ? buildTransitionProps(nextTrans, 'exit', item.duration) : null;
+
+      this.sequence(from, item.duration, (s) => {
+        const emitInner = (target: SequenceBuilder) => {
+          if (enterProps) {
+            target.group(
+              { id: item.id ? `${item.id}_in` : undefined, ...enterProps },
+              item.build,
+            );
+          } else {
+            item.build(target);
+          }
+        };
+        if (exitProps) {
+          s.group(
+            { id: item.id ? `${item.id}_out` : undefined, ...exitProps },
+            emitInner,
+          );
+        } else {
+          emitInner(s);
+        }
+      });
+
+      if (item.audio) {
+        const tracks = Array.isArray(item.audio) ? item.audio : [item.audio];
+        const autoFadeIn = audioCrossfade && overlapIn > 0 ? overlapIn / fps : 0;
+        const autoFadeOut = audioCrossfade && overlapOut > 0 ? overlapOut / fps : 0;
+        for (const t of tracks) {
+          this.audio({
+            ...t,
+            startFrame: from,
+            durationSec: t.durationSec ?? item.duration / fps,
+            fadeInSec: Math.max(t.fadeInSec ?? 0, autoFadeIn),
+            fadeOutSec: Math.max(t.fadeOutSec ?? 0, autoFadeOut),
+          });
+        }
+      }
+
+      cursor = from + item.duration;
+    }
     return this;
   }
 

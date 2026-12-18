@@ -194,6 +194,7 @@ mod tests {
                         width: AnimatedNumber::constant(280.0),
                         height: AnimatedNumber::constant(140.0),
                         radius: AnimatedNumber::constant(16.0),
+                        corner_radii: None,
                         fill: Some(PaintFill::LinearGradient {
                             x0: AnimatedNumber::constant(0.0),
                             y0: AnimatedNumber::constant(0.0),
@@ -346,6 +347,7 @@ mod tests {
                             width: AnimatedNumber::constant(40.0),
                             height: AnimatedNumber::constant(30.0),
                             radius: AnimatedNumber::constant(0.0),
+                            corner_radii: None,
                             fill: Some(PaintFill::Solid {
                                 color: AnimatedColor::solid(ColorRgba::new(255, 0, 0, 255)),
                             }),
@@ -465,6 +467,7 @@ mod tests {
                 width: AnimatedNumber::constant(100.0),
                 height: AnimatedNumber::constant(100.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(240, 20, 20, 255)),
                 }),
@@ -509,6 +512,7 @@ mod tests {
                 width: AnimatedNumber::constant(200.0),
                 height: AnimatedNumber::constant(100.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(0, 220, 0, 255)),
                 }),
@@ -572,6 +576,7 @@ mod tests {
                 width: AnimatedNumber::constant(320.0),
                 height: AnimatedNumber::constant(180.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(230, 30, 30, 255)),
                 }),
@@ -628,6 +633,7 @@ mod tests {
                                 width: AnimatedNumber::constant(160.0),
                                 height: AnimatedNumber::constant(180.0),
                                 radius: AnimatedNumber::constant(0.0),
+                                corner_radii: None,
                                 fill: Some(PaintFill::Solid {
                                     color: AnimatedColor::solid(ColorRgba::WHITE),
                                 }),
@@ -655,6 +661,7 @@ mod tests {
                                 width: AnimatedNumber::constant(160.0),
                                 height: AnimatedNumber::constant(180.0),
                                 radius: AnimatedNumber::constant(0.0),
+                                corner_radii: None,
                                 fill: Some(PaintFill::Solid {
                                     color: AnimatedColor::solid(ColorRgba::BLACK),
                                 }),
@@ -689,6 +696,7 @@ mod tests {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         fill: Some(PaintFill::Solid {
                             color: AnimatedColor::solid(ColorRgba::new(20, 60, 240, 255)),
                         }),
@@ -774,6 +782,10 @@ mod tests {
                         height: AnimatedNumber::constant(80.0),
                         fit: FitMode::Fill,
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
+                        trim_start_sec: 0.0,
+                        playback_rate: 1.0,
+                        overflow: VideoOverflow::Loop,
                         src_rect: None,
                         sprite_sheet: Some(SpriteSheetSpec {
                             cols: 2,
@@ -807,6 +819,7 @@ mod tests {
                         height: AnimatedNumber::constant(80.0),
                         fit: FitMode::Fill,
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         fps: None,
                         frame_index: None,
                         overflow: VideoOverflow::Loop,
@@ -887,6 +900,7 @@ mod tests {
                 width: AnimatedNumber::constant(40.0),
                 height: AnimatedNumber::constant(40.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(235, 25, 25, 255)),
                 }),
@@ -939,6 +953,7 @@ mod tests {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(120.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(240, 10, 10, 255)),
                 }),
@@ -972,6 +987,7 @@ mod tests {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(120.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(240, 20, 20, 255)),
                 }),
@@ -1024,6 +1040,7 @@ mod tests {
                     width: AnimatedNumber::constant(50.0),
                     height: AnimatedNumber::constant(50.0),
                     radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
                     fill: Some(PaintFill::Solid {
                         color: AnimatedColor::solid(ColorRgba::WHITE),
                     }),
@@ -1065,6 +1082,7 @@ mod tests {
                 fill: None,
                 stroke: Some(StrokeSpec {
                     color: AnimatedColor::solid(ColorRgba::new(255, 255, 255, 255)),
+                    fill: None,
                     width: AnimatedNumber::constant(10.0),
                     cap: StrokeCap::Butt,
                     join: StrokeJoin::Miter,
@@ -1098,6 +1116,7 @@ mod tests {
                 fill: None,
                 stroke: Some(StrokeSpec {
                     color: AnimatedColor::solid(ColorRgba::new(0, 240, 255, 255)),
+                    fill: None,
                     width: AnimatedNumber::constant(10.0),
                     cap: StrokeCap::Butt,
                     join: StrokeJoin::Miter,
@@ -1360,6 +1379,7 @@ mod tests {
                     height: AnimatedNumber::constant(200.0),
                     fit: FitMode::Contain,
                     radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
                     trim_start_sec: 0.0,
                     playback_rate: 1.0,
                     frame: None,
@@ -1425,6 +1445,7 @@ mod tests {
                 width: AnimatedNumber::constant(40.0),
                 height: AnimatedNumber::constant(40.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(20, 235, 40, 255)),
                 }),
@@ -1528,6 +1549,7 @@ mod tests {
                         width: AnimatedNumber::constant(48.0),
                         height: AnimatedNumber::constant(80.0),
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         fill: Some(PaintFill::Solid {
                             color: AnimatedColor::solid(ColorRgba::new(240, 140, 40, 220)),
                         }),
@@ -1615,6 +1637,7 @@ mod tests {
                 width: AnimatedNumber::constant(20.0),
                 height: AnimatedNumber::constant(20.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(color),
                 }),
@@ -1682,6 +1705,7 @@ mod tests {
                 width: AnimatedNumber::constant(100.0),
                 height: AnimatedNumber::constant(100.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(235, 25, 25, 255)),
                 }),
@@ -1702,6 +1726,7 @@ mod tests {
                 width: AnimatedNumber::constant(100.0),
                 height: AnimatedNumber::constant(100.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(25, 60, 240, 255)),
                 }),
@@ -1741,6 +1766,7 @@ mod tests {
                 width: AnimatedNumber::constant(100.0),
                 height: AnimatedNumber::constant(100.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(20, 230, 50, 255)),
                 }),
@@ -1766,6 +1792,7 @@ mod tests {
                 width: AnimatedNumber::constant(100.0),
                 height: AnimatedNumber::constant(100.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(235, 25, 220, 255)),
                 }),
@@ -1798,6 +1825,7 @@ mod tests {
                 width: AnimatedNumber::constant(40.0),
                 height: AnimatedNumber::constant(80.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid { color: AnimatedColor::solid(ColorRgba::WHITE) }),
                 stroke: None,
             },
@@ -1816,6 +1844,7 @@ mod tests {
                 width: AnimatedNumber::constant(40.0),
                 height: AnimatedNumber::constant(80.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid { color: AnimatedColor::solid(ColorRgba::WHITE) }),
                 stroke: None,
             },
@@ -1853,6 +1882,7 @@ mod tests {
                 width: AnimatedNumber::constant(80.0),
                 height: AnimatedNumber::constant(80.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(160, 160, 160, 255)),
                 }),
@@ -1906,6 +1936,7 @@ mod tests {
                 grid_template_columns: vec![],
                 grid_template_rows: vec![],
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(30, 41, 59, 255)),
                 }),
@@ -1947,6 +1978,7 @@ mod tests {
                             width: AnimatedNumber::constant(120.0),
                             height: AnimatedNumber::constant(28.0),
                             radius: AnimatedNumber::constant(0.0),
+                            corner_radii: None,
                             fill: Some(PaintFill::Solid {
                                 color: AnimatedColor::solid(ColorRgba::new(34, 197, 94, 255)),
                             }),
@@ -2024,6 +2056,7 @@ mod tests {
                 width: AnimatedNumber::constant(0.0),
                 height: AnimatedNumber::constant(0.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(color),
                 }),
@@ -2049,6 +2082,7 @@ mod tests {
                 width: AnimatedNumber::constant(60.0),
                 height: AnimatedNumber::constant(40.0),
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(255, 255, 255, 255)),
                 }),
@@ -2082,6 +2116,7 @@ mod tests {
                 grid_template_columns: vec![LayoutTrack::Fr { value: 1.0 }, LayoutTrack::Fr { value: 1.0 }],
                 grid_template_rows: vec![LayoutTrack::Fr { value: 1.0 }, LayoutTrack::Fr { value: 1.0 }],
                 radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
                 fill: Some(PaintFill::Solid {
                     color: AnimatedColor::solid(ColorRgba::new(15, 23, 42, 255)),
                 }),
@@ -2149,6 +2184,7 @@ mod tests {
                     grid_template_columns: vec![],
                     grid_template_rows: vec![],
                     radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
                     fill: Some(PaintFill::Sksl(SkslShaderSpec {
                         sksl: "not valid sksl syntax !!!".into(),
                         child_name: "image".into(),
@@ -2423,6 +2459,7 @@ mod tests {
                         grid_template_columns: vec![],
                         grid_template_rows: vec![],
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         fill: None,
                         stroke: None,
                         clip_content: false,
@@ -2438,6 +2475,7 @@ mod tests {
                                 width: AnimatedNumber::constant(140.0),
                                 height: AnimatedNumber::constant(80.0),
                                 radius: AnimatedNumber::constant(0.0),
+                                corner_radii: None,
                                 fill: Some(PaintFill::Solid {
                                     color: AnimatedColor::solid(ColorRgba::WHITE),
                                 }),
@@ -2461,6 +2499,7 @@ mod tests {
                         width: AnimatedNumber::constant(80.0),
                         height: AnimatedNumber::constant(40.0),
                         radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
                         fill: Some(PaintFill::Solid {
                             color: AnimatedColor::solid(ColorRgba::WHITE),
                         }),
@@ -2485,5 +2524,357 @@ mod tests {
             ws.iter().any(|w| w.code == "OUT_OF_CANVAS" && w.layer_id == "offscreen_rect"),
             "must report OUT_OF_CANVAS: {ws:?}"
         );
+    }
+
+    #[test]
+    fn m2_backdrop_blur_glassmorphism_and_per_corner_radii() {
+        // Split high-contrast background: left half bright red (x < 160), right half bright blue (x >= 160).
+        // Frosted glass card straddles the seam at (100, 30) size 120x120 with backdrop_blur=14 and
+        // asymmetric corner_radii=[40, 0, 40, 0] (rounded TL/BR, sharp TR/BL).
+        let scene = empty_scene(
+            320,
+            180,
+            4,
+            vec![
+                LayerNode {
+                    id: "bg_left".into(),
+                    from: 0,
+                    duration: 4,
+                    kind: LayerKind::Rect {
+                        width: AnimatedNumber::constant(160.0),
+                        height: AnimatedNumber::constant(180.0),
+                        radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
+                        fill: Some(PaintFill::Solid {
+                            color: AnimatedColor::solid(ColorRgba::new(240, 20, 20, 255)),
+                        }),
+                        stroke: None,
+                    },
+                    ..Default::default()
+                },
+                LayerNode {
+                    id: "bg_right".into(),
+                    from: 0,
+                    duration: 4,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(160.0),
+                        ..Default::default()
+                    },
+                    kind: LayerKind::Rect {
+                        width: AnimatedNumber::constant(160.0),
+                        height: AnimatedNumber::constant(180.0),
+                        radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
+                        fill: Some(PaintFill::Solid {
+                            color: AnimatedColor::solid(ColorRgba::new(20, 20, 240, 255)),
+                        }),
+                        stroke: None,
+                    },
+                    ..Default::default()
+                },
+                LayerNode {
+                    id: "glass_card".into(),
+                    from: 0,
+                    duration: 4,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(100.0),
+                        y: AnimatedNumber::constant(30.0),
+                        ..Default::default()
+                    },
+                    filter: Some(LayerFilter {
+                        backdrop_blur: AnimatedNumber::constant(14.0),
+                        ..Default::default()
+                    }),
+                    kind: LayerKind::Rect {
+                        width: AnimatedNumber::constant(120.0),
+                        height: AnimatedNumber::constant(120.0),
+                        radius: AnimatedNumber::constant(0.0),
+                        corner_radii: Some(CornerRadiiSpec {
+                            top_left: AnimatedNumber::constant(40.0),
+                            top_right: AnimatedNumber::constant(0.0),
+                            bottom_right: AnimatedNumber::constant(40.0),
+                            bottom_left: AnimatedNumber::constant(0.0),
+                        }),
+                        fill: Some(PaintFill::Solid {
+                            color: AnimatedColor::solid(ColorRgba::new(255, 255, 255, 50)),
+                        }),
+                        stroke: None,
+                    },
+                    ..Default::default()
+                },
+            ],
+        );
+
+        let assets = AssetPool::load(&scene, 32).unwrap();
+        let mut session = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, assets).unwrap();
+        let rgba = session
+            .render_to_rgba(&evaluate_frame(&scene, 0), &HashMap::new(), false)
+            .unwrap();
+
+        // 1. Backdrop blur across the x=160 seam: pixels 4px left/right of seam MUST blend red & blue!
+        let seam_left = px_at(&rgba, 320, 156, 90);
+        let seam_right = px_at(&rgba, 320, 164, 90);
+        assert!(
+            seam_left[2] > 90 && seam_right[0] > 90,
+            "backdrop_blur must bleed red & blue across seam inside glass card: left={seam_left:?}, right={seam_right:?}"
+        );
+
+        // 2. Above the glass card (y=10), the seam stays completely crisp and unblurred.
+        let top_left_seam = px_at(&rgba, 320, 156, 10);
+        let top_right_seam = px_at(&rgba, 320, 164, 10);
+        assert!(top_left_seam[0] > 220 && top_left_seam[2] < 30, "top_left_seam={top_left_seam:?}");
+        assert!(top_right_seam[2] > 220 && top_right_seam[0] < 30, "top_right_seam={top_right_seam:?}");
+
+        // 3. Asymmetric per-corner radii [40, 0, 40, 0]:
+        // TL (104, 34) is clipped outside 40px arc -> crisp red (low green);
+        // TR (216, 34) is inside sharp 0px corner -> frosted over blue (elevated green from white tint);
+        // BR (216, 146) is clipped outside 40px arc -> crisp blue (low green);
+        // BL (104, 146) is inside sharp 0px corner -> frosted over red (elevated green from white tint).
+        let tl = px_at(&rgba, 320, 104, 34);
+        let tr = px_at(&rgba, 320, 216, 34);
+        let br = px_at(&rgba, 320, 216, 146);
+        let bl = px_at(&rgba, 320, 104, 146);
+        assert!(tl[0] > 220 && tl[1] < 35, "TL 40px rounded corner must stay unclipped red: {tl:?}");
+        assert!(tr[1] > 45 && tr[2] > 180, "TR 0px sharp corner must be frosted: {tr:?}");
+        assert!(br[2] > 220 && br[1] < 35, "BR 40px rounded corner must stay unclipped blue: {br:?}");
+        assert!(bl[1] > 45 && bl[0] > 180, "BL 0px sharp corner must be frosted: {bl:?}");
+    }
+
+    #[test]
+    fn m2_gradient_stroke_motion_path_auto_rotate_and_sksl_stroke_validation() {
+        // 1. Hollow Rect with horizontal LinearGradient stroke (red -> blue)
+        let grad_rect = LayerNode {
+            id: "grad_stroke".into(),
+            from: 0,
+            duration: 10,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(20.0),
+                y: AnimatedNumber::constant(20.0),
+                ..Default::default()
+            },
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(120.0),
+                height: AnimatedNumber::constant(60.0),
+                radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
+                fill: None,
+                stroke: Some(StrokeSpec {
+                    color: AnimatedColor::solid(ColorRgba::WHITE),
+                    fill: Some(PaintFill::LinearGradient {
+                        x0: AnimatedNumber::constant(0.0),
+                        y0: AnimatedNumber::constant(0.0),
+                        x1: AnimatedNumber::constant(120.0),
+                        y1: AnimatedNumber::constant(0.0),
+                        stops: vec![
+                            GradientStop {
+                                offset: AnimatedNumber::constant(0.0),
+                                color: AnimatedColor::solid(ColorRgba::new(250, 15, 15, 255)),
+                            },
+                            GradientStop {
+                                offset: AnimatedNumber::constant(1.0),
+                                color: AnimatedColor::solid(ColorRgba::new(15, 15, 250, 255)),
+                            },
+                        ],
+                    }),
+                    width: AnimatedNumber::constant(12.0),
+                    cap: StrokeCap::Butt,
+                    join: StrokeJoin::Miter,
+                    dash: vec![],
+                    dash_offset: AnimatedNumber::constant(0.0),
+                }),
+            },
+            ..Default::default()
+        };
+
+        // 2. 60x10 green bar anchored at its center (30, 5) moving along diagonal path
+        //    "M 160 40 L 280 160" (45 deg diagonal!) at progress=0.5 -> lands at (220, 100) rotated +45 deg!
+        let mover = LayerNode {
+            id: "path_mover".into(),
+            from: 0,
+            duration: 10,
+            transform: TransformSpec {
+                anchor_x: AnimatedNumber::constant(30.0),
+                anchor_y: AnimatedNumber::constant(5.0),
+                motion_path: Some(MotionPathSpec {
+                    d: AnimatedString::static_str("M 160 40 L 280 160"),
+                    progress: AnimatedNumber::Interpolate {
+                        input_range: vec![0.0, 2.0],
+                        output_range: vec![0.0, 1.0],
+                        easing: Easing::Linear,
+                        extrapolate_left: Extrapolation::Clamp,
+                        extrapolate_right: Extrapolation::Clamp,
+                    },
+                    auto_rotate: true,
+                    rotation_offset_deg: 0.0,
+                }),
+                ..Default::default()
+            },
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(60.0),
+                height: AnimatedNumber::constant(10.0),
+                radius: AnimatedNumber::constant(0.0),
+                corner_radii: None,
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(ColorRgba::new(20, 240, 20, 255)),
+                }),
+                stroke: None,
+            },
+            ..Default::default()
+        };
+
+        let scene = empty_scene(320, 180, 10, vec![grad_rect, mover]);
+        let assets = AssetPool::load(&scene, 32).unwrap();
+        let mut session = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, assets.clone()).unwrap();
+
+        // Frame 1: progress = 0.5 -> midpoint (220, 100), tangent = +45 deg
+        let f1 = session
+            .render_to_rgba(&evaluate_frame(&scene, 1), &HashMap::new(), false)
+            .unwrap();
+
+        // Gradient stroke left edge (20, 50) must be red; right edge (140, 50) must be blue; interior (80, 50) black
+        let left_s = px_at(&f1, 320, 20, 50);
+        let right_s = px_at(&f1, 320, 140, 50);
+        let center_s = px_at(&f1, 320, 80, 50);
+        assert!(left_s[0] > 210 && left_s[2] < 40, "left gradient stroke must be red: {left_s:?}");
+        assert!(right_s[2] > 210 && right_s[0] < 40, "right gradient stroke must be blue: {right_s:?}");
+        assert_eq!(center_s[0], 0, "hollow rect interior must remain black: {center_s:?}");
+
+        // MotionPath center (220, 100) AND +45 deg diagonal arm (235, 115) must be green;
+        // unrotated horizontal point (242, 100) must be black!
+        let mp_center = px_at(&f1, 320, 220, 100);
+        let mp_diag = px_at(&f1, 320, 235, 115);
+        let mp_horiz = px_at(&f1, 320, 242, 100);
+        assert!(mp_center[1] > 200, "motion path center (220,100) must be green: {mp_center:?}");
+        assert!(mp_diag[1] > 200, "motion path auto_rotate +45deg arm (235,115) must be green: {mp_diag:?}");
+        assert!(mp_horiz[1] < 20, "unrotated horizontal point (242,100) must be black: {mp_horiz:?}");
+
+        // Frame 2: progress = 1.0 -> endpoint (280, 160) must be green, midpoint (220, 100) now black
+        let f2 = session
+            .render_to_rgba(&evaluate_frame(&scene, 2), &HashMap::new(), false)
+            .unwrap();
+        assert!(px_at(&f2, 320, 280, 160)[1] > 200, "progress=1.0 endpoint must be green");
+        assert!(px_at(&f2, 320, 220, 100)[1] < 20, "old midpoint must be black at progress=1.0");
+
+        // inspect_scene_layout reflects MotionPath offset at frame 1 (x = 220 - 30 = 190, y = 100 - 5 = 95)
+        let rep = inspect_scene_layout(&scene, &[1], &assets);
+        let node = rep.frames[0].nodes.iter().find(|n| n.id == "path_mover").unwrap();
+        assert!((node.x - 190.0).abs() < 1.0 && (node.y - 95.0).abs() < 1.0, "node={node:?}");
+
+        // validate_scene_sksl catches invalid SkSL inside stroke.fill
+        let bad_sksl_scene = empty_scene(
+            128,
+            128,
+            2,
+            vec![LayerNode {
+                id: "bad_stroke_sksl".into(),
+                from: 0,
+                duration: 2,
+                kind: LayerKind::Rect {
+                    width: AnimatedNumber::constant(50.0),
+                    height: AnimatedNumber::constant(50.0),
+                    radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
+                    fill: None,
+                    stroke: Some(StrokeSpec {
+                        color: AnimatedColor::solid(ColorRgba::WHITE),
+                        fill: Some(PaintFill::Sksl(SkslShaderSpec {
+                            sksl: "not valid sksl syntax ???".into(),
+                            child_name: "image".into(),
+                            sample_radius: 0.0,
+                            uniforms: HashMap::new(),
+                            image_uniforms: HashMap::new(),
+                        })),
+                        width: AnimatedNumber::constant(4.0),
+                        cap: StrokeCap::Round,
+                        join: StrokeJoin::Round,
+                        dash: vec![],
+                        dash_offset: AnimatedNumber::constant(0.0),
+                    }),
+                },
+                ..Default::default()
+            }],
+        );
+        let sksl_diags = validate_scene_sksl(&bad_sksl_scene);
+        assert!(
+            sksl_diags.iter().any(|d| d.code == "SKSL_COMPILE_ERROR"),
+            "invalid SkSL inside stroke.fill must fail validation: {sksl_diags:?}"
+        );
+    }
+
+    #[test]
+    fn m2_animated_gif_input_decoding_and_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let gif_path = dir.path().join("anim.gif");
+        {
+            let file = std::fs::File::create(&gif_path).unwrap();
+            let mut enc = gif::Encoder::new(file, 32, 32, &[]).unwrap();
+            enc.set_repeat(gif::Repeat::Infinite).unwrap();
+
+            // Frame 0: solid red for 100ms (delay=10 centiseconds)
+            let mut red = vec![0u8; 32 * 32 * 4];
+            for px in red.chunks_exact_mut(4) {
+                px.copy_from_slice(&[240, 20, 20, 255]);
+            }
+            let mut f0 = gif::Frame::from_rgba_speed(32, 32, &mut red, 10);
+            f0.delay = 10;
+            enc.write_frame(&f0).unwrap();
+
+            // Frame 1: solid green for 100ms (delay=10 centiseconds)
+            let mut green = vec![0u8; 32 * 32 * 4];
+            for px in green.chunks_exact_mut(4) {
+                px.copy_from_slice(&[20, 240, 20, 255]);
+            }
+            let mut f1 = gif::Frame::from_rgba_speed(32, 32, &mut green, 10);
+            f1.delay = 10;
+            enc.write_frame(&f1).unwrap();
+        }
+
+        // Scene at 20 fps -> frame 0 = 0.00s (red), frame 2 = 0.10s (green), frame 4 = 0.20s (loops back to red!)
+        let mut scene = empty_scene(
+            64,
+            64,
+            6,
+            vec![LayerNode {
+                id: "gif_layer".into(),
+                from: 0,
+                duration: 6,
+                kind: LayerKind::Image {
+                    asset_id: "anim_gif".into(),
+                    width: AnimatedNumber::constant(64.0),
+                    height: AnimatedNumber::constant(64.0),
+                    fit: FitMode::Fill,
+                    radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
+                    src_rect: None,
+                    sprite_sheet: None,
+                    trim_start_sec: 0.0,
+                    playback_rate: 1.0,
+                    overflow: VideoOverflow::Loop,
+                },
+                ..Default::default()
+            }],
+        );
+        scene.fps = 20.0;
+        scene.images.push(ImageAsset {
+            id: "anim_gif".into(),
+            path: gif_path.to_string_lossy().into(),
+        });
+
+        let assets = AssetPool::load(&scene, 32).unwrap();
+        assert!(
+            matches!(assets.images.get("anim_gif"), Some(assets::StoredImageAsset::Animated(_))),
+            "multi-frame GIF must decode into StoredImageAsset::Animated"
+        );
+        let mut session = RenderSession::new(64, 64, 1.0, BackendPreference::Cpu, assets).unwrap();
+        let px0 = session.render_to_rgba(&evaluate_frame(&scene, 0), &HashMap::new(), false).unwrap();
+        let px2 = session.render_to_rgba(&evaluate_frame(&scene, 2), &HashMap::new(), false).unwrap();
+        let px4 = session.render_to_rgba(&evaluate_frame(&scene, 4), &HashMap::new(), false).unwrap();
+
+        let c0 = px_at(&px0, 64, 32, 32);
+        let c2 = px_at(&px2, 64, 32, 32);
+        let c4 = px_at(&px4, 64, 32, 32);
+        assert!(c0[0] > 200 && c0[1] < 40, "GIF frame 0 (0.00s) must be red: {c0:?}");
+        assert!(c2[1] > 200 && c2[0] < 40, "GIF frame 2 (0.10s) must be green: {c2:?}");
+        assert!(c4[0] > 200 && c4[1] < 40, "GIF frame 4 (0.20s) must loop back to red: {c4:?}");
     }
 }

@@ -502,6 +502,33 @@ pub struct CornerPinSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MotionPathSpec {
+    /// SVG path string along which the layer travels (evaluated via Skia `PathMeasure::pos_tan`).
+    pub d: AnimatedString,
+    /// Normalized progress along total path arc-length in `[0.0, 1.0]`.
+    #[serde(default = "anim_zero")]
+    pub progress: AnimatedNumber,
+    /// When true, aligns layer rotation to the path tangent (`atan2(ty, tx)`).
+    #[serde(default = "default_true")]
+    pub auto_rotate: bool,
+    /// Constant angle offset in degrees added when `auto_rotate` is enabled.
+    #[serde(default)]
+    pub rotation_offset_deg: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CornerRadiiSpec {
+    #[serde(default = "anim_zero")]
+    pub top_left: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub top_right: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub bottom_right: AnimatedNumber,
+    #[serde(default = "anim_zero")]
+    pub bottom_left: AnimatedNumber,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransformSpec {
     #[serde(default = "anim_zero")]
     pub x: AnimatedNumber,
@@ -540,6 +567,9 @@ pub struct TransformSpec {
     /// Optional 4-point projective homography (Corner Pin).
     #[serde(default)]
     pub corner_pin: Option<CornerPinSpec>,
+    /// Optional SVG motion path offset + tangent auto-rotation.
+    #[serde(default)]
+    pub motion_path: Option<MotionPathSpec>,
 }
 
 fn anim_zero() -> AnimatedNumber {
@@ -569,6 +599,7 @@ impl Default for TransformSpec {
             opacity: anim_one(),
             backface_culling: false,
             corner_pin: None,
+            motion_path: None,
         }
     }
 }
@@ -696,6 +727,9 @@ pub struct SkslShaderSpec {
 pub struct LayerFilter {
     #[serde(default = "anim_zero")]
     pub blur_sigma: AnimatedNumber,
+    /// CSS `backdrop-filter: blur(...)` glassmorphism blur applied to pixels behind this layer.
+    #[serde(default = "anim_zero")]
+    pub backdrop_blur: AnimatedNumber,
     #[serde(default)]
     pub shadow: Option<DropShadowSpec>,
     #[serde(default)]
@@ -718,6 +752,8 @@ pub enum ClipSpec {
         height: AnimatedNumber,
         #[serde(default = "anim_zero")]
         radius: AnimatedNumber,
+        #[serde(default)]
+        corner_radii: Option<CornerRadiiSpec>,
         #[serde(default)]
         invert: bool,
     },
@@ -833,7 +869,11 @@ pub enum StrokeJoin {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrokeSpec {
+    #[serde(default = "default_white_color")]
     pub color: AnimatedColor,
+    /// Optional gradient, image pattern, or SkSL shader fill for the stroke (overrides `color` when set).
+    #[serde(default)]
+    pub fill: Option<PaintFill>,
     pub width: AnimatedNumber,
     #[serde(default)]
     pub cap: StrokeCap,
@@ -1213,6 +1253,8 @@ pub enum LayerKind {
         height: AnimatedNumber,
         #[serde(default = "anim_zero")]
         radius: AnimatedNumber,
+        #[serde(default)]
+        corner_radii: Option<CornerRadiiSpec>,
         fill: Option<PaintFill>,
         stroke: Option<StrokeSpec>,
     },
@@ -1286,12 +1328,23 @@ pub enum LayerKind {
         fit: FitMode,
         #[serde(default = "anim_zero")]
         radius: AnimatedNumber,
+        #[serde(default)]
+        corner_radii: Option<CornerRadiiSpec>,
         /// Optional explicit source pixel crop rectangle (takes precedence over sprite_sheet).
         #[serde(default)]
         src_rect: Option<SourceRectSpec>,
         /// Optional uniform grid sprite-sheet selector (`cols x rows` + animatable `cell_index`).
         #[serde(default)]
         sprite_sheet: Option<SpriteSheetSpec>,
+        /// Optional start time offset in seconds for animated GIF / WebP assets.
+        #[serde(default)]
+        trim_start_sec: f64,
+        /// Optional playback speed multiplier (> 0.0) for animated GIF / WebP assets.
+        #[serde(default = "default_one")]
+        playback_rate: f64,
+        /// Overflow policy for animated GIF / WebP assets (default: `Loop`).
+        #[serde(default = "default_loop_overflow")]
+        overflow: VideoOverflow,
     },
     ImageSequence {
         asset_id: String,
@@ -1301,6 +1354,8 @@ pub enum LayerKind {
         fit: FitMode,
         #[serde(default = "anim_zero")]
         radius: AnimatedNumber,
+        #[serde(default)]
+        corner_radii: Option<CornerRadiiSpec>,
         /// Optional sequence playback FPS (defaults to scene fps).
         #[serde(default)]
         fps: Option<f64>,
@@ -1320,6 +1375,8 @@ pub enum LayerKind {
         fit: FitMode,
         #[serde(default = "anim_zero")]
         radius: AnimatedNumber,
+        #[serde(default)]
+        corner_radii: Option<CornerRadiiSpec>,
         #[serde(default)]
         trim_start_sec: f64,
         #[serde(default = "default_one")]
@@ -1357,6 +1414,8 @@ pub enum LayerKind {
         fit: FitMode,
         #[serde(default = "anim_zero")]
         radius: AnimatedNumber,
+        #[serde(default)]
+        corner_radii: Option<CornerRadiiSpec>,
         #[serde(default)]
         trim_start_sec: f64,
         #[serde(default = "default_one")]
@@ -1400,6 +1459,8 @@ pub enum LayerKind {
         #[serde(default = "anim_zero")]
         radius: AnimatedNumber,
         #[serde(default)]
+        corner_radii: Option<CornerRadiiSpec>,
+        #[serde(default)]
         fill: Option<PaintFill>,
         #[serde(default)]
         stroke: Option<StrokeSpec>,
@@ -1408,6 +1469,10 @@ pub enum LayerKind {
         #[serde(default)]
         children: Vec<LayerNode>,
     },
+}
+
+fn default_loop_overflow() -> VideoOverflow {
+    VideoOverflow::Loop
 }
 
 fn empty_anim_str() -> AnimatedString {
@@ -1553,6 +1618,8 @@ pub enum VideoCodec {
     H265,
     Vp9,
     Prores4444,
+    Gif,
+    Webp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

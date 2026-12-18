@@ -12,6 +12,7 @@ import {
   FramexError,
   FramexSession,
   probe,
+  Transition,
   type ProgressEvent,
 } from '../src/index.js';
 import { _resolveEngineBinary } from '../src/runtime.js';
@@ -817,6 +818,190 @@ test('TypeScript SDK M1: Taffy Flexbox & CSS Grid auto-layout, text extras, meas
     assert.ok(codes.has('TEXT_TRUNCATED'));
     assert.ok(codes.has('CONTENT_OVERFLOW'));
     assert.ok(codes.has('OUT_OF_CANVAS'));
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('TypeScript SDK M2: series, transitionSeries (audio crossfade), backdropBlur, per-corner radius, gradient stroke, motionPath, GIF/WebP I/O', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-m2-'));
+  const session = new FramexSession();
+  try {
+    const wavPath = path.join(tmp, 'tone.wav');
+    writeWav(wavPath, 1.5);
+
+    // 1. Verify `series` cursor accumulation with positive/negative offset & scene audio
+    const serComp = new Composition({
+      id: 'TsM2Series',
+      width: 160,
+      height: 100,
+      fps: 10,
+      totalFrames: 30,
+      background: '#000',
+      session,
+    }).series([
+      { duration: 10, audio: { path: wavPath }, build: (s) => s.rect({ id: 's0', width: 40, height: 40, fill: '#F00' }) },
+      { duration: 10, offset: -2, audio: { path: wavPath }, build: (s) => s.rect({ id: 's1', width: 40, height: 40, fill: '#0F0' }) },
+      { duration: 10, offset: 2, build: (s) => s.rect({ id: 's2', width: 40, height: 40, fill: '#00F' }) },
+    ]);
+    const serDoc = serComp.toSceneDocument();
+    assert.equal(serDoc.layers[0]!.from, 0);
+    assert.equal(serDoc.layers[1]!.from, 8);
+    assert.equal(serDoc.layers[2]!.from, 20);
+    assert.equal(serDoc.audio_tracks.length, 2);
+    assert.equal(serDoc.audio_tracks[1]!.start_frame, 8);
+
+    // 2. Full M2 transitionSeries (fade, slide, wipe, flip, clockWipe, zoom) + automatic audio crossfade
+    //    + backdropBlur glass card + asymmetric corner_radii + gradient stroke + motionPath
+    //    + simultaneous multi-output MP4 + transparent GIF + transparent WebP!
+    // 7 scenes * 10 frames - 6 transitions * 4 frames = 70 - 24 = 46 frames!
+    const comp = new Composition({
+      id: 'TsM2TransitionSuite',
+      width: 240,
+      height: 160,
+      fps: 10,
+      totalFrames: 46,
+      background: null,
+      session,
+    }).transitionSeries([
+      {
+        id: 'sc1',
+        duration: 10,
+        audio: { path: wavPath, volume: 0.5 },
+        transition: Transition.fade(4),
+        build: (s) => {
+          s.rect({ x: 10, y: 10, width: 110, height: 140, fill: '#EF4444' });
+          s.rect({ x: 120, y: 10, width: 110, height: 140, fill: '#3B82F6' });
+          // Frosted glass card with asymmetric corners [28, 0, 28, 0] + gradient stroke
+          s.rect({
+            id: 'glass_card',
+            x: 60,
+            y: 35,
+            width: 120,
+            height: 90,
+            radius: [28, 0, 28, 0],
+            backdropBlur: 12,
+            fill: 'rgba(255,255,255,0.22)',
+            stroke: {
+              width: 4,
+              fill: {
+                linear: {
+                  x0: 0,
+                  y0: 0,
+                  x1: 120,
+                  y1: 0,
+                  stops: [
+                    [0, '#FDE047'],
+                    [1, '#EC4899'],
+                  ],
+                },
+              },
+            },
+          });
+        },
+      },
+      {
+        id: 'sc2',
+        duration: 10,
+        audio: { path: wavPath, volume: 0.5 },
+        transition: Transition.slide(4, 'from_right'),
+        build: (s) => {
+          s.rect({ x: 10, y: 10, width: 220, height: 140, fill: '#10B981', radius: { topLeft: 20, bottomRight: 20 } });
+          s.rect({
+            id: 'mp_dot',
+            width: 24,
+            height: 10,
+            anchorX: 12,
+            anchorY: 5,
+            motionPath: {
+              d: 'M 30 30 Q 120 140 210 30',
+              progress: anim.interpolate([0, 9], [0, 1]),
+              autoRotate: true,
+            },
+            fill: '#FACC15',
+          });
+        },
+      },
+      {
+        id: 'sc3',
+        duration: 10,
+        transition: Transition.wipe(4, 'from_left'),
+        build: (s) => s.rect({ x: 10, y: 10, width: 220, height: 140, fill: '#6366F1' }),
+      },
+      {
+        id: 'sc4',
+        duration: 10,
+        transition: Transition.flip(4, 'from_right'),
+        build: (s) => s.rect({ x: 10, y: 10, width: 220, height: 140, fill: '#F59E0B' }),
+      },
+      {
+        id: 'sc5',
+        duration: 10,
+        transition: Transition.clockWipe(4),
+        build: (s) => s.rect({ x: 10, y: 10, width: 220, height: 140, fill: '#EC4899' }),
+      },
+      {
+        id: 'sc6',
+        duration: 10,
+        transition: Transition.zoom(4),
+        build: (s) => s.rect({ x: 10, y: 10, width: 220, height: 140, fill: '#14B8A6' }),
+      },
+      {
+        id: 'sc7',
+        duration: 10,
+        build: (s) => s.rect({ x: 10, y: 10, width: 220, height: 140, fill: '#8B5CF6' }),
+      },
+    ]);
+
+    const doc = comp.toSceneDocument();
+    // Automatic audio crossfade check: sc1 fadeOut = 4/10 = 0.4s; sc2 starts at frame 6 with fadeIn=0.4s & fadeOut=0.4s!
+    assert.equal(doc.audio_tracks.length, 2);
+    assert.ok(Math.abs((doc.audio_tracks[0]!.fade_out_sec ?? 0) - 0.4) < 1e-6);
+    assert.equal(doc.audio_tracks[1]!.start_frame, 6);
+    assert.ok(Math.abs((doc.audio_tracks[1]!.fade_in_sec ?? 0) - 0.4) < 1e-6);
+    assert.ok(Math.abs((doc.audio_tracks[1]!.fade_out_sec ?? 0) - 0.4) < 1e-6);
+
+    await comp.validate();
+
+    const outMp4 = path.join(tmp, 'm2.mp4');
+    const outGif = path.join(tmp, 'm2.gif');
+    const outWebp = path.join(tmp, 'm2.webp');
+    const res = await comp.render({
+      backend: 'cpu',
+      outputs: [
+        { path: outMp4, codec: 'h264', encoder: { mode: 'software' }, preset: 'ultrafast' },
+        { path: outGif, codec: 'gif', alpha: true },
+        { path: outWebp, codec: 'webp', alpha: true, crf: 15 },
+      ],
+    });
+    assert.equal(res.frames_rendered, 46);
+    assert.equal(res.outputs.length, 3);
+    assert.ok(fs.readFileSync(outGif).subarray(0, 6).equals(Buffer.from('GIF89a')));
+    const webpBuf = fs.readFileSync(outWebp);
+    assert.ok(webpBuf.subarray(0, 4).equals(Buffer.from('RIFF')) && webpBuf.subarray(8, 12).equals(Buffer.from('WEBP')));
+    assert.ok(fs.statSync(outMp4).size > 1000);
+
+    // 3. Roundtrip animated GIF & animated WebP back as Image inputs!
+    const replay = new Composition({
+      id: 'TsM2Replay',
+      width: 240,
+      height: 160,
+      fps: 10,
+      totalFrames: 10,
+      background: '#0F172A',
+      session,
+    })
+      .image('in_gif', outGif)
+      .image('in_webp', outWebp)
+      .sequence(0, 10, (s) => {
+        s.image({ assetId: 'in_gif', width: 120, height: 160, trimStartSec: 0.1, playbackRate: 1.0, overflow: 'loop' });
+        s.image({ assetId: 'in_webp', x: 120, width: 120, height: 160, overflow: 'loop' });
+      });
+    await replay.validate();
+    const replayStill = path.join(tmp, 'replay.png');
+    const st = await replay.still(replayStill, { frame: 5 });
+    assert.ok(fs.existsSync(replayStill) && st.bytes > 800);
   } finally {
     await session.close();
     fs.rmSync(tmp, { recursive: true, force: true });

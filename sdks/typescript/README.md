@@ -50,7 +50,7 @@ try {
 
 ## Public API
 
-- `Composition`, `SequenceBuilder` — declarative scenes, pure-Rust W3C Flexbox (`flex`) & CSS Grid (`grid`) auto-layout (`taffy`) with Skia-measured text wrapping, CSS text decorations (`italic`, `decoration`, `backgroundColor`, `ellipsis`), true 2.5D multiplane (`preserve3d`, `camera` `lookAt`/`fov`/`focusZ`/`aperture` DoF, `anchorZ`, `backfaceCulling`, `light25d`), Corner Pin, Mattes, SkSL shaders, Mesh Warp, ThorVG Lottie, Motion Blur, and multi-track Audio DSP
+- `Composition`, `SequenceBuilder`, `Transition` — declarative scenes, `series` & `transitionSeries` (built-in `fade`/`slide`/`wipe`/`flip`/`clockWipe`/`zoom` with automatic audio crossfade), pure-Rust W3C Flexbox (`flex`) & CSS Grid (`grid`) auto-layout (`taffy`) with Skia-measured text wrapping, CSS text decorations (`italic`, `decoration`, `backgroundColor`, `ellipsis`), `backdropBlur` glassmorphism, per-corner `radius: [tl, tr, br, bl]`, gradient/SkSL `stroke.fill`, SVG `motionPath` with tangent `autoRotate`, animated GIF / WebP input & transparent export, true 2.5D multiplane (`preserve3d`, `camera` `lookAt`/`fov`/`focusZ`/`aperture` DoF, `anchorZ`, `backfaceCulling`, `light25d`), Corner Pin, Mattes, SkSL shaders, Mesh Warp, ThorVG Lottie, Motion Blur, and multi-track Audio DSP
 - `measureText`, `fitText`, `comp.inspectLayout` — exact Skia text shaping metrics, single/multi-line auto-fit font sizing, and sub-millisecond layout overflow/truncation diagnostics (`TEXT_TRUNCATED`, `CONTENT_OVERFLOW`, `OUT_OF_CANVAS`)
 - `FramexSession` — warm persistent rendering session for fast `probe -> validate -> still -> grid -> render` loops
 - `anim`, `Easing`, `parseColor` — deterministic interpolation, analytical spring curves, color keyframes, and per-frame callbacks

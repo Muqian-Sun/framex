@@ -1,7 +1,8 @@
 //! In-process video + audio encoder via rsmpeg (hardware acceleration + auto software fallback + alpha formats + true frameKey dedup).
 
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use framex_ir::{OutputSpec, VideoCodec};
@@ -34,6 +35,16 @@ pub struct VideoStreamEncoder {
     width: u32,
     height: u32,
     alpha: bool,
+    backend: EncoderBackend,
+}
+
+enum EncoderBackend {
+    Ffmpeg(Box<FfmpegEncoderState>),
+    Gif(Box<GifEncoderState>),
+    Webp(Box<WebpEncoderState>),
+}
+
+struct FfmpegEncoderState {
     pix_fmt: ffi::AVPixelFormat,
     has_crop: bool,
     octx: AVFormatContextOutput,
@@ -43,6 +54,336 @@ pub struct VideoStreamEncoder {
     converter: FrameConverter,
     audio_writer: Option<AudioStreamWriter>,
     has_encoded_frame: bool,
+}
+
+struct GifEncoderState {
+    width: u32,
+    height: u32,
+    alpha: bool,
+    has_crop: bool,
+    delay_cs: u16,
+    speed: i32,
+    encoder: gif::Encoder<BufWriter<File>>,
+    pending_frame: Option<gif::Frame<'static>>,
+    converter: FrameConverter,
+    rgba_frame: Option<AVFrame>,
+    scratch_rgba: Vec<u8>,
+}
+
+impl GifEncoderState {
+    fn open(spec: &OutputSpec, target_w: u32, target_h: u32, fps: f64) -> Result<Self, MediaError> {
+        let w16 = u16::try_from(target_w).map_err(|_| {
+            MediaError::Convert(format!("GIF width exceeds 65535px: {target_w}"))
+        })?;
+        let h16 = u16::try_from(target_h).map_err(|_| {
+            MediaError::Convert(format!("GIF height exceeds 65535px: {target_h}"))
+        })?;
+        let file = File::create(&spec.output_path)?;
+        let bw = BufWriter::new(file);
+        let mut encoder = gif::Encoder::new(bw, w16, h16, &[]).map_err(|e| MediaError::Ffmpeg {
+            context: "gif::Encoder::new",
+            detail: e.to_string(),
+        })?;
+        encoder
+            .set_repeat(gif::Repeat::Infinite)
+            .map_err(|e| MediaError::Ffmpeg {
+                context: "gif::Encoder::set_repeat",
+                detail: e.to_string(),
+            })?;
+
+        let delay_cs = (100.0 / fps.max(0.1)).round().clamp(1.0, 65535.0) as u16;
+        let speed = match spec.crf {
+            Some(c) if c <= 12 => 5,
+            Some(c) if c >= 30 => 20,
+            _ => 10,
+        };
+        let converter = FrameConverter::new(target_w, target_h, ffi::AV_PIX_FMT_RGBA, spec.crop);
+        Ok(Self {
+            width: target_w,
+            height: target_h,
+            alpha: spec.alpha,
+            has_crop: spec.crop.is_some(),
+            delay_cs,
+            speed,
+            encoder,
+            pending_frame: None,
+            converter,
+            rgba_frame: None,
+            scratch_rgba: vec![0u8; (target_w as usize) * (target_h as usize) * 4],
+        })
+    }
+
+    fn flush_pending(&mut self) -> Result<(), MediaError> {
+        if let Some(frame) = self.pending_frame.take() {
+            self.encoder
+                .write_frame(&frame)
+                .map_err(|e| MediaError::Ffmpeg {
+                    context: "gif::Encoder::write_frame",
+                    detail: e.to_string(),
+                })?;
+        }
+        Ok(())
+    }
+
+    fn encode_rgba(&mut self, rgba: &[u8], src_w: u32, src_h: u32) -> Result<(), MediaError> {
+        self.flush_pending()?;
+
+        copy_or_scale_rgba(
+            rgba,
+            src_w,
+            src_h,
+            self.width,
+            self.height,
+            self.has_crop,
+            &mut self.converter,
+            &mut self.rgba_frame,
+            &mut self.scratch_rgba,
+        )?;
+
+        if !self.alpha {
+            for px in self.scratch_rgba.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+
+        let mut gframe = gif::Frame::from_rgba_speed(
+            self.width as u16,
+            self.height as u16,
+            &mut self.scratch_rgba,
+            self.speed,
+        );
+        gframe.delay = self.delay_cs;
+        gframe.dispose = if self.alpha {
+            gif::DisposalMethod::Background
+        } else {
+            gif::DisposalMethod::Any
+        };
+        self.pending_frame = Some(gframe);
+        Ok(())
+    }
+
+    fn repeat_last_frame(&mut self) -> Result<(), MediaError> {
+        let Some(pending) = &mut self.pending_frame else {
+            return Err(MediaError::Ffmpeg {
+                context: "gif repeat_last_frame",
+                detail: "no preceding frame available to repeat".into(),
+            });
+        };
+        if pending.delay.saturating_add(self.delay_cs) <= 60_000 {
+            pending.delay += self.delay_cs;
+            return Ok(());
+        }
+        // Delay approaching u16 limit: emit current frame and start a fresh hold interval
+        let next_delay = self.delay_cs;
+        self.encoder
+            .write_frame(pending)
+            .map_err(|e| MediaError::Ffmpeg {
+                context: "gif::Encoder::write_frame (repeat)",
+                detail: e.to_string(),
+            })?;
+        pending.delay = next_delay;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), MediaError> {
+        self.flush_pending()?;
+        let mut bw = self.encoder.into_inner().map_err(|e| MediaError::Ffmpeg {
+            context: "gif::Encoder::into_inner",
+            detail: e.to_string(),
+        })?;
+        bw.flush()?;
+        Ok(())
+    }
+}
+
+fn copy_or_scale_rgba(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    has_crop: bool,
+    converter: &mut FrameConverter,
+    rgba_frame: &mut Option<AVFrame>,
+    scratch_rgba: &mut Vec<u8>,
+) -> Result<(), MediaError> {
+    let needed = (dst_w as usize) * (dst_h as usize) * 4;
+    if scratch_rgba.len() != needed {
+        scratch_rgba.resize(needed, 0);
+    }
+
+    if !has_crop && src_w == dst_w && src_h == dst_h {
+        if rgba.len() < needed {
+            return Err(MediaError::Convert(format!(
+                "RGBA input too small: got {}, need {needed}",
+                rgba.len()
+            )));
+        }
+        scratch_rgba.copy_from_slice(&rgba[..needed]);
+        return Ok(());
+    }
+
+    if rgba_frame.is_none() {
+        let mut f = AVFrame::new();
+        f.set_width(dst_w as i32);
+        f.set_height(dst_h as i32);
+        f.set_format(ffi::AV_PIX_FMT_RGBA);
+        f.alloc_buffer().map_err(|e| MediaError::Ffmpeg {
+            context: "rgba_frame.alloc_buffer",
+            detail: e.to_string(),
+        })?;
+        *rgba_frame = Some(f);
+    }
+    let frame = rgba_frame.as_mut().unwrap();
+    frame.make_writable().map_err(|e| MediaError::Ffmpeg {
+        context: "rgba_frame.make_writable",
+        detail: e.to_string(),
+    })?;
+    converter.convert_into(rgba, src_w, src_h, frame)?;
+    let row_bytes = (dst_w as usize) * 4;
+    unsafe {
+        let ptr = frame.as_ptr();
+        let stride = (*ptr).linesize[0] as usize;
+        let data = (*ptr).data[0];
+        for row in 0..(dst_h as usize) {
+            let src_row = std::slice::from_raw_parts(data.add(row * stride), row_bytes);
+            scratch_rgba[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(src_row);
+        }
+    }
+    Ok(())
+}
+
+struct WebpEncoderState {
+    output_path: String,
+    width: u32,
+    height: u32,
+    fps: f64,
+    alpha: bool,
+    has_crop: bool,
+    encoder: webp_lossy::AnimationEncoder,
+    frame_count: u64,
+    last_ts_ms: u32,
+    converter: FrameConverter,
+    rgba_frame: Option<AVFrame>,
+    scratch_rgba: Vec<u8>,
+}
+
+impl WebpEncoderState {
+    fn open(spec: &OutputSpec, target_w: u32, target_h: u32, fps: f64) -> Result<Self, MediaError> {
+        let lossless = spec.crf == Some(0);
+        let quality = match spec.crf {
+            Some(crf) => (100.0 - (crf.min(51) as f32) * (100.0 / 51.0)).clamp(1.0, 100.0),
+            None => 80.0,
+        };
+        let method = match spec.preset.as_deref() {
+            Some("ultrafast" | "superfast" | "veryfast") => 1,
+            Some("slow" | "slower" | "veryslow") => 4,
+            _ => 2,
+        };
+        let cfg = webp_lossy::Config::new(quality).with_method(method);
+        let mut anim_cfg = webp_lossy::AnimationConfig::default();
+        anim_cfg.loop_count = 0;
+        anim_cfg.frames = if lossless {
+            webp_lossy::FrameKind::Lossless
+        } else {
+            webp_lossy::FrameKind::Lossy
+        };
+        let encoder =
+            webp_lossy::AnimationEncoder::new(target_w, target_h, cfg, anim_cfg).map_err(|e| {
+                MediaError::Ffmpeg {
+                    context: "webp_lossy::AnimationEncoder::new",
+                    detail: e.to_string(),
+                }
+            })?;
+        let converter = FrameConverter::new(target_w, target_h, ffi::AV_PIX_FMT_RGBA, spec.crop);
+        Ok(Self {
+            output_path: spec.output_path.clone(),
+            width: target_w,
+            height: target_h,
+            fps: fps.max(0.1),
+            alpha: spec.alpha,
+            has_crop: spec.crop.is_some(),
+            encoder,
+            frame_count: 0,
+            last_ts_ms: 0,
+            converter,
+            rgba_frame: None,
+            scratch_rgba: vec![0u8; (target_w as usize) * (target_h as usize) * 4],
+        })
+    }
+
+    fn encode_rgba(&mut self, rgba: &[u8], src_w: u32, src_h: u32) -> Result<(), MediaError> {
+        copy_or_scale_rgba(
+            rgba,
+            src_w,
+            src_h,
+            self.width,
+            self.height,
+            self.has_crop,
+            &mut self.converter,
+            &mut self.rgba_frame,
+            &mut self.scratch_rgba,
+        )?;
+
+        if !self.alpha {
+            for px in self.scratch_rgba.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        } else {
+            // Skia outputs premultiplied RGBA8888; webp-lossy expects straight non-premultiplied RGBA.
+            for px in self.scratch_rgba.chunks_exact_mut(4) {
+                let a = px[3];
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else if a < 255 {
+                    let a16 = a as u16;
+                    let half = a16 / 2;
+                    px[0] = (((px[0] as u16) * 255 + half) / a16).min(255) as u8;
+                    px[1] = (((px[1] as u16) * 255 + half) / a16).min(255) as u8;
+                    px[2] = (((px[2] as u16) * 255 + half) / a16).min(255) as u8;
+                }
+            }
+        }
+
+        let mut ts_ms = ((self.frame_count as f64) * 1000.0 / self.fps).round() as u32;
+        if self.frame_count > 0 {
+            ts_ms = ts_ms.max(self.last_ts_ms.saturating_add(1));
+        }
+        self.encoder
+            .add_frame(&self.scratch_rgba, ts_ms)
+            .map_err(|e| MediaError::Ffmpeg {
+                context: "webp_lossy::AnimationEncoder::add_frame",
+                detail: e.to_string(),
+            })?;
+        self.last_ts_ms = ts_ms;
+        self.frame_count += 1;
+        Ok(())
+    }
+
+    fn repeat_last_frame(&mut self) -> Result<(), MediaError> {
+        if self.frame_count == 0 {
+            return Err(MediaError::Ffmpeg {
+                context: "webp repeat_last_frame",
+                detail: "no preceding frame available to repeat".into(),
+            });
+        }
+        // Advancing frame_count automatically extends the previous ANMF frame's duration on next add_frame / finish_at.
+        self.frame_count += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), MediaError> {
+        let end_ms = (((self.frame_count as f64) * 1000.0 / self.fps).round() as u32)
+            .max(self.last_ts_ms.saturating_add(1));
+        let bytes = self.encoder.finish_at(end_ms).map_err(|e| MediaError::Ffmpeg {
+            context: "webp_lossy::AnimationEncoder::finish_at",
+            detail: e.to_string(),
+        })?;
+        fs::write(&self.output_path, &bytes)?;
+        Ok(())
+    }
 }
 
 impl VideoStreamEncoder {
@@ -69,6 +410,31 @@ impl VideoStreamEncoder {
         let target_h = spec
             .height
             .unwrap_or_else(|| spec.crop.map(|c| c.height).unwrap_or(src_height));
+
+        if spec.codec == VideoCodec::Gif {
+            let gif_state = GifEncoderState::open(spec, target_w, target_h, fps)?;
+            return Ok(Self {
+                output_path: spec.output_path.clone(),
+                encoder_name: "gif".to_string(),
+                is_hardware: false,
+                width: target_w,
+                height: target_h,
+                alpha: spec.alpha,
+                backend: EncoderBackend::Gif(Box::new(gif_state)),
+            });
+        }
+        if spec.codec == VideoCodec::Webp {
+            let webp_state = WebpEncoderState::open(spec, target_w, target_h, fps)?;
+            return Ok(Self {
+                output_path: spec.output_path.clone(),
+                encoder_name: "webp".to_string(),
+                is_hardware: false,
+                width: target_w,
+                height: target_h,
+                alpha: spec.alpha,
+                backend: EncoderBackend::Webp(Box::new(webp_state)),
+            });
+        }
 
         let resolved = resolve_encoder(spec.codec, &spec.encoder, spec.alpha)?;
         let cpath = CString::new(spec.output_path.as_str()).map_err(|_| MediaError::Ffmpeg {
@@ -110,7 +476,7 @@ impl VideoStreamEncoder {
             vstream.index as usize
         };
 
-        let audio_writer = if with_audio {
+        let audio_writer = if with_audio && AudioStreamWriter::supports_audio(spec.codec) {
             Some(AudioStreamWriter::add_to_output(
                 &mut octx,
                 spec.codec,
@@ -131,16 +497,27 @@ impl VideoStreamEncoder {
                 detail: e.to_string(),
             })?;
 
+        let is_rgb_fmt = matches!(
+            used_pix_fmt,
+            ffi::AV_PIX_FMT_RGBA | ffi::AV_PIX_FMT_BGRA | ffi::AV_PIX_FMT_RGB24 | ffi::AV_PIX_FMT_BGR24
+        );
         let mut video_frame = AVFrame::new();
         video_frame.set_width(target_w as i32);
         video_frame.set_height(target_h as i32);
         video_frame.set_format(used_pix_fmt);
         unsafe {
             let f = video_frame.as_mut_ptr();
-            (*f).colorspace = ffi::AVCOL_SPC_BT709;
-            (*f).color_primaries = ffi::AVCOL_PRI_BT709;
-            (*f).color_trc = ffi::AVCOL_TRC_BT709;
-            (*f).color_range = ffi::AVCOL_RANGE_MPEG;
+            if is_rgb_fmt {
+                (*f).colorspace = ffi::AVCOL_SPC_RGB;
+                (*f).color_primaries = ffi::AVCOL_PRI_BT709;
+                (*f).color_trc = ffi::AVCOL_TRC_IEC61966_2_1;
+                (*f).color_range = ffi::AVCOL_RANGE_JPEG;
+            } else {
+                (*f).colorspace = ffi::AVCOL_SPC_BT709;
+                (*f).color_primaries = ffi::AVCOL_PRI_BT709;
+                (*f).color_trc = ffi::AVCOL_TRC_BT709;
+                (*f).color_range = ffi::AVCOL_RANGE_MPEG;
+            }
         }
         video_frame.alloc_buffer().map_err(|e| MediaError::Ffmpeg {
             context: "video_frame.alloc_buffer",
@@ -156,15 +533,17 @@ impl VideoStreamEncoder {
             width: target_w,
             height: target_h,
             alpha: spec.alpha,
-            pix_fmt: used_pix_fmt,
-            has_crop: spec.crop.is_some(),
-            octx,
-            video_stream_index,
-            video_ctx,
-            video_frame,
-            converter,
-            audio_writer,
-            has_encoded_frame: false,
+            backend: EncoderBackend::Ffmpeg(Box::new(FfmpegEncoderState {
+                pix_fmt: used_pix_fmt,
+                has_crop: spec.crop.is_some(),
+                octx,
+                video_stream_index,
+                video_ctx,
+                video_frame,
+                converter,
+                audio_writer,
+                has_encoded_frame: false,
+            })),
         })
     }
 
@@ -178,7 +557,10 @@ impl VideoStreamEncoder {
 
     /// Returns the `DirectYuvFormat` accepted directly from render worker threads when no crop/scale/alpha is required.
     pub fn direct_yuv_format(&self, src_w: u32, src_h: u32) -> Option<DirectYuvFormat> {
-        if self.has_crop
+        let EncoderBackend::Ffmpeg(ff) = &self.backend else {
+            return None;
+        };
+        if ff.has_crop
             || self.alpha
             || self.width != src_w
             || self.height != src_h
@@ -187,7 +569,7 @@ impl VideoStreamEncoder {
         {
             return None;
         }
-        DirectYuvFormat::from_pix_fmt(self.pix_fmt)
+        DirectYuvFormat::from_pix_fmt(ff.pix_fmt)
     }
 
     /// Zero-copy fast path: submits a worker-populated `DirectYuvFrame` directly to `avcodec_send_frame`
@@ -197,31 +579,36 @@ impl VideoStreamEncoder {
         pts: i64,
         frame: &mut DirectYuvFrame,
     ) -> Result<(), MediaError> {
+        let EncoderBackend::Ffmpeg(ff) = &mut self.backend else {
+            return Err(MediaError::Convert(
+                "GIF/WebP encoder does not accept DirectYuvFrame".into(),
+            ));
+        };
         if frame.width() != self.width
             || frame.height() != self.height
-            || frame.format().to_pix_fmt() != self.pix_fmt
+            || frame.format().to_pix_fmt() != ff.pix_fmt
         {
             return Err(MediaError::Convert(format!(
                 "DirectYuvFrame mismatch: encoder expects {}x{} fmt={}, got {}x{} fmt={}",
                 self.width,
                 self.height,
-                self.pix_fmt,
+                ff.pix_fmt,
                 frame.width(),
                 frame.height(),
                 frame.format().to_pix_fmt()
             )));
         }
         frame.inner.set_pts(pts);
-        self.video_ctx
+        ff.video_ctx
             .send_frame(Some(&frame.inner))
             .map_err(|e| MediaError::Ffmpeg {
                 context: "video send_frame (zero-copy AVFrame)",
                 detail: e.to_string(),
             })?;
-        // Retain a zero-copy atomic AVBufferRef in `self.video_frame` so `repeat_last_frame` works seamlessly.
+        // Retain a zero-copy atomic AVBufferRef in `ff.video_frame` so `repeat_last_frame` works seamlessly.
         unsafe {
-            ffi::av_frame_unref(self.video_frame.as_mut_ptr());
-            let rc = ffi::av_frame_ref(self.video_frame.as_mut_ptr(), frame.inner.as_ptr());
+            ffi::av_frame_unref(ff.video_frame.as_mut_ptr());
+            let rc = ffi::av_frame_ref(ff.video_frame.as_mut_ptr(), frame.inner.as_ptr());
             if rc < 0 {
                 return Err(MediaError::Ffmpeg {
                     context: "av_frame_ref (retain last frame)",
@@ -229,34 +616,39 @@ impl VideoStreamEncoder {
                 });
             }
         }
-        self.has_encoded_frame = true;
-        self.drain_video_packets()
+        ff.has_encoded_frame = true;
+        ff.drain_video_packets()
     }
 
     /// Fast path: encodes a tightly packed NV12 or YUV420P buffer already converted via SIMD on a worker thread.
     pub fn encode_prebuilt_yuv(&mut self, pts: i64, packed_yuv: &[u8]) -> Result<(), MediaError> {
-        let fmt = DirectYuvFormat::from_pix_fmt(self.pix_fmt).ok_or_else(|| {
+        let EncoderBackend::Ffmpeg(ff) = &mut self.backend else {
+            return Err(MediaError::Convert(
+                "GIF/WebP encoder does not accept prebuilt YUV".into(),
+            ));
+        };
+        let fmt = DirectYuvFormat::from_pix_fmt(ff.pix_fmt).ok_or_else(|| {
             MediaError::Convert("encoder pixel format does not support direct prebuilt YUV".into())
         })?;
-        self.video_frame
+        ff.video_frame
             .make_writable()
             .map_err(|e| MediaError::Ffmpeg {
                 context: "video_frame.make_writable",
                 detail: e.to_string(),
             })?;
-        copy_packed_yuv_to_frame(packed_yuv, self.width, self.height, fmt, &mut self.video_frame)?;
-        self.video_frame.set_pts(pts);
-        self.video_ctx
-            .send_frame(Some(&self.video_frame))
+        copy_packed_yuv_to_frame(packed_yuv, self.width, self.height, fmt, &mut ff.video_frame)?;
+        ff.video_frame.set_pts(pts);
+        ff.video_ctx
+            .send_frame(Some(&ff.video_frame))
             .map_err(|e| MediaError::Ffmpeg {
                 context: "video send_frame (direct yuv)",
                 detail: e.to_string(),
             })?;
-        self.has_encoded_frame = true;
-        self.drain_video_packets()
+        ff.has_encoded_frame = true;
+        ff.drain_video_packets()
     }
 
-    /// Converts RGBA directly into the encoder's YUV/YUVA AVFrame and encodes it in-process.
+    /// Converts RGBA directly into the encoder's pixel format (YUV/YUVA/BGRA/GIF) and encodes it in-process.
     pub fn encode_rgba(
         &mut self,
         pts: i64,
@@ -264,43 +656,99 @@ impl VideoStreamEncoder {
         src_w: u32,
         src_h: u32,
     ) -> Result<(), MediaError> {
-        self.video_frame
-            .make_writable()
-            .map_err(|e| MediaError::Ffmpeg {
-                context: "video_frame.make_writable",
-                detail: e.to_string(),
-            })?;
-        self.converter
-            .convert_into(rgba, src_w, src_h, &mut self.video_frame)?;
-        self.video_frame.set_pts(pts);
-        self.video_ctx
-            .send_frame(Some(&self.video_frame))
-            .map_err(|e| MediaError::Ffmpeg {
-                context: "video send_frame",
-                detail: e.to_string(),
-            })?;
-        self.has_encoded_frame = true;
-        self.drain_video_packets()
-    }
-
-    /// True `frameKey` dedup: skips BOTH Skia rasterization AND SIMD RGBA->YUV conversion by resending the already-populated YUV AVFrame with a new PTS!
-    pub fn repeat_last_frame(&mut self, pts: i64) -> Result<(), MediaError> {
-        if !self.has_encoded_frame {
-            return Err(MediaError::Ffmpeg {
-                context: "repeat_last_frame",
-                detail: "no preceding frame available to repeat".into(),
-            });
+        match &mut self.backend {
+            EncoderBackend::Gif(gif_state) => gif_state.encode_rgba(rgba, src_w, src_h),
+            EncoderBackend::Webp(webp_state) => webp_state.encode_rgba(rgba, src_w, src_h),
+            EncoderBackend::Ffmpeg(ff) => {
+                ff.video_frame
+                    .make_writable()
+                    .map_err(|e| MediaError::Ffmpeg {
+                        context: "video_frame.make_writable",
+                        detail: e.to_string(),
+                    })?;
+                ff.converter
+                    .convert_into(rgba, src_w, src_h, &mut ff.video_frame)?;
+                ff.video_frame.set_pts(pts);
+                ff.video_ctx
+                    .send_frame(Some(&ff.video_frame))
+                    .map_err(|e| MediaError::Ffmpeg {
+                        context: "video send_frame",
+                        detail: e.to_string(),
+                    })?;
+                ff.has_encoded_frame = true;
+                ff.drain_video_packets()
+            }
         }
-        self.video_frame.set_pts(pts);
-        self.video_ctx
-            .send_frame(Some(&self.video_frame))
-            .map_err(|e| MediaError::Ffmpeg {
-                context: "video repeat send_frame",
-                detail: e.to_string(),
-            })?;
-        self.drain_video_packets()
     }
 
+    /// True `frameKey` dedup: skips BOTH Skia rasterization AND pixel conversion by resending the
+    /// already-populated frame (or extending GIF frame delay with zero extra bytes!).
+    pub fn repeat_last_frame(&mut self, pts: i64) -> Result<(), MediaError> {
+        match &mut self.backend {
+            EncoderBackend::Gif(gif_state) => gif_state.repeat_last_frame(),
+            EncoderBackend::Webp(webp_state) => webp_state.repeat_last_frame(),
+            EncoderBackend::Ffmpeg(ff) => {
+                if !ff.has_encoded_frame {
+                    return Err(MediaError::Ffmpeg {
+                        context: "repeat_last_frame",
+                        detail: "no preceding frame available to repeat".into(),
+                    });
+                }
+                ff.video_frame.set_pts(pts);
+                ff.video_ctx
+                    .send_frame(Some(&ff.video_frame))
+                    .map_err(|e| MediaError::Ffmpeg {
+                        context: "video repeat send_frame",
+                        detail: e.to_string(),
+                    })?;
+                ff.drain_video_packets()
+            }
+        }
+    }
+
+    pub fn finish(self, audio: Option<&MixedAudio>) -> Result<EncodedOutputInfo, MediaError> {
+        match self.backend {
+            EncoderBackend::Gif(gif_state) => {
+                gif_state.finish()?;
+            }
+            EncoderBackend::Webp(webp_state) => {
+                webp_state.finish()?;
+            }
+            EncoderBackend::Ffmpeg(mut ff) => {
+                ff.video_ctx
+                    .send_frame(None)
+                    .map_err(|e| MediaError::Ffmpeg {
+                        context: "video flush",
+                        detail: e.to_string(),
+                    })?;
+                ff.drain_video_packets()?;
+
+                if let (Some(mut aw), Some(mixed)) = (ff.audio_writer.take(), audio) {
+                    aw.write_all(&mut ff.octx, mixed)?;
+                }
+
+                ff.octx.write_trailer().map_err(|e| MediaError::Ffmpeg {
+                    context: "write_trailer",
+                    detail: e.to_string(),
+                })?;
+                drop(ff.octx);
+            }
+        }
+
+        let bytes = fs::metadata(&self.output_path)?.len();
+        Ok(EncodedOutputInfo {
+            output_path: self.output_path,
+            encoder: self.encoder_name,
+            is_hardware: self.is_hardware,
+            width: self.width,
+            height: self.height,
+            bytes,
+            alpha: self.alpha,
+        })
+    }
+}
+
+impl FfmpegEncoderState {
     fn drain_video_packets(&mut self) -> Result<(), MediaError> {
         let enc_tb = self.video_ctx.time_base;
         let st_tb = self.octx.streams()[self.video_stream_index].time_base;
@@ -326,37 +774,6 @@ impl VideoStreamEncoder {
             }
         }
         Ok(())
-    }
-
-    pub fn finish(mut self, audio: Option<&MixedAudio>) -> Result<EncodedOutputInfo, MediaError> {
-        self.video_ctx
-            .send_frame(None)
-            .map_err(|e| MediaError::Ffmpeg {
-                context: "video flush",
-                detail: e.to_string(),
-            })?;
-        self.drain_video_packets()?;
-
-        if let (Some(mut aw), Some(mixed)) = (self.audio_writer.take(), audio) {
-            aw.write_all(&mut self.octx, mixed)?;
-        }
-
-        self.octx.write_trailer().map_err(|e| MediaError::Ffmpeg {
-            context: "write_trailer",
-            detail: e.to_string(),
-        })?;
-        drop(self.octx);
-
-        let bytes = fs::metadata(&self.output_path)?.len();
-        Ok(EncodedOutputInfo {
-            output_path: self.output_path,
-            encoder: self.encoder_name,
-            is_hardware: self.is_hardware,
-            width: self.width,
-            height: self.height,
-            bytes,
-            alpha: self.alpha,
-        })
     }
 }
 
@@ -540,13 +957,24 @@ fn try_open_video_codec_inner(
     ctx.set_framerate(AVRational { num: tb.den, den: tb.num });
     ctx.set_gop_size(spec.gop.unwrap_or(30) as i32);
 
+    let is_rgb_fmt = matches!(
+        pix_fmt,
+        ffi::AV_PIX_FMT_RGBA | ffi::AV_PIX_FMT_BGRA | ffi::AV_PIX_FMT_RGB24 | ffi::AV_PIX_FMT_BGR24
+    );
     unsafe {
         let p = ctx.as_mut_ptr();
         (*p).thread_count = threads;
-        (*p).colorspace = ffi::AVCOL_SPC_BT709;
-        (*p).color_primaries = ffi::AVCOL_PRI_BT709;
-        (*p).color_trc = ffi::AVCOL_TRC_BT709;
-        (*p).color_range = ffi::AVCOL_RANGE_MPEG;
+        if is_rgb_fmt {
+            (*p).colorspace = ffi::AVCOL_SPC_RGB;
+            (*p).color_primaries = ffi::AVCOL_PRI_BT709;
+            (*p).color_trc = ffi::AVCOL_TRC_IEC61966_2_1;
+            (*p).color_range = ffi::AVCOL_RANGE_JPEG;
+        } else {
+            (*p).colorspace = ffi::AVCOL_SPC_BT709;
+            (*p).color_primaries = ffi::AVCOL_PRI_BT709;
+            (*p).color_trc = ffi::AVCOL_TRC_BT709;
+            (*p).color_range = ffi::AVCOL_RANGE_MPEG;
+        }
     }
 
     if global_hdr {
