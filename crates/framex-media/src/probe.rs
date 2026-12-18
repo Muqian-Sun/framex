@@ -55,7 +55,6 @@ const KNOWN_SW_ENCODERS: &[&str] = &[
     "libx265",
     "libvpx-vp9",
     "prores_ks",
-    "libwebp_anim",
 ];
 const KNOWN_AUDIO_ENCODERS: &[&str] = &["aac", "libopus", "pcm_s16le"];
 
@@ -175,8 +174,9 @@ pub fn probe_media_capabilities() -> HostMediaCapabilities {
             available_video_encoders.push((*sw).to_string());
         }
     }
-    // Pure-Rust animated GIF encoder (`gif` crate) is always available on every OS.
+    // Pure-Rust animated GIF (`gif`) and animated WebP (`webp-lossy`) encoders are always available on every OS.
     available_video_encoders.push("gif".to_string());
+    available_video_encoders.push("webp".to_string());
 
     let available_audio_encoders: Vec<String> = KNOWN_AUDIO_ENCODERS
         .iter()
@@ -233,15 +233,12 @@ pub fn resolve_encoder(
             });
         }
         VideoCodec::Webp => {
-            if has_encoder("libwebp_anim") {
-                return Ok(ResolvedEncoder {
-                    name: "libwebp_anim".to_string(),
-                    pix_fmt: ffi::AV_PIX_FMT_BGRA,
-                    is_hardware: false,
-                    fallback_software: None,
-                });
-            }
-            return Err(MediaError::CodecUnavailable("libwebp_anim".into()));
+            return Ok(ResolvedEncoder {
+                name: "webp".to_string(),
+                pix_fmt: ffi::AV_PIX_FMT_RGBA,
+                is_hardware: false,
+                fallback_software: None,
+            });
         }
         _ => {}
     }

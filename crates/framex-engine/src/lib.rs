@@ -2907,7 +2907,7 @@ mod tests {
         assert_eq!(res.outputs.len(), 3);
         assert!(res.outputs[0].bytes > 500 && res.outputs[1].bytes > 100 && res.outputs[2].bytes > 100);
         assert_eq!(res.outputs[1].encoder, "gif");
-        assert_eq!(res.outputs[2].encoder, "libwebp_anim");
+        assert_eq!(res.outputs[2].encoder, "webp");
 
         // 2. Roundtrip: feed the exported animated WebP back as LayerKind::Image and verify
         //    Skia Codec decodes all frames with transparency + frame timing!

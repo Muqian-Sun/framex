@@ -10,6 +10,7 @@ serde.workspace = true
 thiserror.workspace = true
 yuvutils-rs.workspace = true
 gif.workspace = true
+webp-lossy.workspace = true
 biquad = "0.6.0"
 
 [dev-dependencies]

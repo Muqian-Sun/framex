@@ -41,6 +41,7 @@ pub struct VideoStreamEncoder {
 enum EncoderBackend {
     Ffmpeg(Box<FfmpegEncoderState>),
     Gif(Box<GifEncoderState>),
+    Webp(Box<WebpEncoderState>),
 }
 
 struct FfmpegEncoderState {
@@ -127,49 +128,17 @@ impl GifEncoderState {
     fn encode_rgba(&mut self, rgba: &[u8], src_w: u32, src_h: u32) -> Result<(), MediaError> {
         self.flush_pending()?;
 
-        let needed = (self.width as usize) * (self.height as usize) * 4;
-        if self.scratch_rgba.len() != needed {
-            self.scratch_rgba.resize(needed, 0);
-        }
-
-        if !self.has_crop && src_w == self.width && src_h == self.height {
-            if rgba.len() < needed {
-                return Err(MediaError::Convert(format!(
-                    "GIF RGBA input too small: got {}, need {needed}",
-                    rgba.len()
-                )));
-            }
-            self.scratch_rgba.copy_from_slice(&rgba[..needed]);
-        } else {
-            if self.rgba_frame.is_none() {
-                let mut f = AVFrame::new();
-                f.set_width(self.width as i32);
-                f.set_height(self.height as i32);
-                f.set_format(ffi::AV_PIX_FMT_RGBA);
-                f.alloc_buffer().map_err(|e| MediaError::Ffmpeg {
-                    context: "gif rgba_frame.alloc_buffer",
-                    detail: e.to_string(),
-                })?;
-                self.rgba_frame = Some(f);
-            }
-            let frame = self.rgba_frame.as_mut().unwrap();
-            frame.make_writable().map_err(|e| MediaError::Ffmpeg {
-                context: "gif rgba_frame.make_writable",
-                detail: e.to_string(),
-            })?;
-            self.converter.convert_into(rgba, src_w, src_h, frame)?;
-            let row_bytes = (self.width as usize) * 4;
-            unsafe {
-                let ptr = frame.as_ptr();
-                let stride = (*ptr).linesize[0] as usize;
-                let data = (*ptr).data[0];
-                for row in 0..(self.height as usize) {
-                    let src_row = std::slice::from_raw_parts(data.add(row * stride), row_bytes);
-                    self.scratch_rgba[row * row_bytes..(row + 1) * row_bytes]
-                        .copy_from_slice(src_row);
-                }
-            }
-        }
+        copy_or_scale_rgba(
+            rgba,
+            src_w,
+            src_h,
+            self.width,
+            self.height,
+            self.has_crop,
+            &mut self.converter,
+            &mut self.rgba_frame,
+            &mut self.scratch_rgba,
+        )?;
 
         if !self.alpha {
             for px in self.scratch_rgba.chunks_exact_mut(4) {
@@ -227,6 +196,196 @@ impl GifEncoderState {
     }
 }
 
+fn copy_or_scale_rgba(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    has_crop: bool,
+    converter: &mut FrameConverter,
+    rgba_frame: &mut Option<AVFrame>,
+    scratch_rgba: &mut Vec<u8>,
+) -> Result<(), MediaError> {
+    let needed = (dst_w as usize) * (dst_h as usize) * 4;
+    if scratch_rgba.len() != needed {
+        scratch_rgba.resize(needed, 0);
+    }
+
+    if !has_crop && src_w == dst_w && src_h == dst_h {
+        if rgba.len() < needed {
+            return Err(MediaError::Convert(format!(
+                "RGBA input too small: got {}, need {needed}",
+                rgba.len()
+            )));
+        }
+        scratch_rgba.copy_from_slice(&rgba[..needed]);
+        return Ok(());
+    }
+
+    if rgba_frame.is_none() {
+        let mut f = AVFrame::new();
+        f.set_width(dst_w as i32);
+        f.set_height(dst_h as i32);
+        f.set_format(ffi::AV_PIX_FMT_RGBA);
+        f.alloc_buffer().map_err(|e| MediaError::Ffmpeg {
+            context: "rgba_frame.alloc_buffer",
+            detail: e.to_string(),
+        })?;
+        *rgba_frame = Some(f);
+    }
+    let frame = rgba_frame.as_mut().unwrap();
+    frame.make_writable().map_err(|e| MediaError::Ffmpeg {
+        context: "rgba_frame.make_writable",
+        detail: e.to_string(),
+    })?;
+    converter.convert_into(rgba, src_w, src_h, frame)?;
+    let row_bytes = (dst_w as usize) * 4;
+    unsafe {
+        let ptr = frame.as_ptr();
+        let stride = (*ptr).linesize[0] as usize;
+        let data = (*ptr).data[0];
+        for row in 0..(dst_h as usize) {
+            let src_row = std::slice::from_raw_parts(data.add(row * stride), row_bytes);
+            scratch_rgba[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(src_row);
+        }
+    }
+    Ok(())
+}
+
+struct WebpEncoderState {
+    output_path: String,
+    width: u32,
+    height: u32,
+    fps: f64,
+    alpha: bool,
+    has_crop: bool,
+    encoder: webp_lossy::AnimationEncoder,
+    frame_count: u64,
+    last_ts_ms: u32,
+    converter: FrameConverter,
+    rgba_frame: Option<AVFrame>,
+    scratch_rgba: Vec<u8>,
+}
+
+impl WebpEncoderState {
+    fn open(spec: &OutputSpec, target_w: u32, target_h: u32, fps: f64) -> Result<Self, MediaError> {
+        let lossless = spec.crf == Some(0);
+        let quality = match spec.crf {
+            Some(crf) => (100.0 - (crf.min(51) as f32) * (100.0 / 51.0)).clamp(1.0, 100.0),
+            None => 80.0,
+        };
+        let method = match spec.preset.as_deref() {
+            Some("ultrafast" | "superfast" | "veryfast") => 1,
+            Some("slow" | "slower" | "veryslow") => 4,
+            _ => 2,
+        };
+        let cfg = webp_lossy::Config::new(quality).with_method(method);
+        let mut anim_cfg = webp_lossy::AnimationConfig::default();
+        anim_cfg.loop_count = 0;
+        anim_cfg.frames = if lossless {
+            webp_lossy::FrameKind::Lossless
+        } else {
+            webp_lossy::FrameKind::Lossy
+        };
+        let encoder =
+            webp_lossy::AnimationEncoder::new(target_w, target_h, cfg, anim_cfg).map_err(|e| {
+                MediaError::Ffmpeg {
+                    context: "webp_lossy::AnimationEncoder::new",
+                    detail: e.to_string(),
+                }
+            })?;
+        let converter = FrameConverter::new(target_w, target_h, ffi::AV_PIX_FMT_RGBA, spec.crop);
+        Ok(Self {
+            output_path: spec.output_path.clone(),
+            width: target_w,
+            height: target_h,
+            fps: fps.max(0.1),
+            alpha: spec.alpha,
+            has_crop: spec.crop.is_some(),
+            encoder,
+            frame_count: 0,
+            last_ts_ms: 0,
+            converter,
+            rgba_frame: None,
+            scratch_rgba: vec![0u8; (target_w as usize) * (target_h as usize) * 4],
+        })
+    }
+
+    fn encode_rgba(&mut self, rgba: &[u8], src_w: u32, src_h: u32) -> Result<(), MediaError> {
+        copy_or_scale_rgba(
+            rgba,
+            src_w,
+            src_h,
+            self.width,
+            self.height,
+            self.has_crop,
+            &mut self.converter,
+            &mut self.rgba_frame,
+            &mut self.scratch_rgba,
+        )?;
+
+        if !self.alpha {
+            for px in self.scratch_rgba.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        } else {
+            // Skia outputs premultiplied RGBA8888; webp-lossy expects straight non-premultiplied RGBA.
+            for px in self.scratch_rgba.chunks_exact_mut(4) {
+                let a = px[3];
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else if a < 255 {
+                    let a16 = a as u16;
+                    let half = a16 / 2;
+                    px[0] = (((px[0] as u16) * 255 + half) / a16).min(255) as u8;
+                    px[1] = (((px[1] as u16) * 255 + half) / a16).min(255) as u8;
+                    px[2] = (((px[2] as u16) * 255 + half) / a16).min(255) as u8;
+                }
+            }
+        }
+
+        let mut ts_ms = ((self.frame_count as f64) * 1000.0 / self.fps).round() as u32;
+        if self.frame_count > 0 {
+            ts_ms = ts_ms.max(self.last_ts_ms.saturating_add(1));
+        }
+        self.encoder
+            .add_frame(&self.scratch_rgba, ts_ms)
+            .map_err(|e| MediaError::Ffmpeg {
+                context: "webp_lossy::AnimationEncoder::add_frame",
+                detail: e.to_string(),
+            })?;
+        self.last_ts_ms = ts_ms;
+        self.frame_count += 1;
+        Ok(())
+    }
+
+    fn repeat_last_frame(&mut self) -> Result<(), MediaError> {
+        if self.frame_count == 0 {
+            return Err(MediaError::Ffmpeg {
+                context: "webp repeat_last_frame",
+                detail: "no preceding frame available to repeat".into(),
+            });
+        }
+        // Advancing frame_count automatically extends the previous ANMF frame's duration on next add_frame / finish_at.
+        self.frame_count += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), MediaError> {
+        let end_ms = (((self.frame_count as f64) * 1000.0 / self.fps).round() as u32)
+            .max(self.last_ts_ms.saturating_add(1));
+        let bytes = self.encoder.finish_at(end_ms).map_err(|e| MediaError::Ffmpeg {
+            context: "webp_lossy::AnimationEncoder::finish_at",
+            detail: e.to_string(),
+        })?;
+        fs::write(&self.output_path, &bytes)?;
+        Ok(())
+    }
+}
+
 impl VideoStreamEncoder {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
@@ -262,6 +421,18 @@ impl VideoStreamEncoder {
                 height: target_h,
                 alpha: spec.alpha,
                 backend: EncoderBackend::Gif(Box::new(gif_state)),
+            });
+        }
+        if spec.codec == VideoCodec::Webp {
+            let webp_state = WebpEncoderState::open(spec, target_w, target_h, fps)?;
+            return Ok(Self {
+                output_path: spec.output_path.clone(),
+                encoder_name: "webp".to_string(),
+                is_hardware: false,
+                width: target_w,
+                height: target_h,
+                alpha: spec.alpha,
+                backend: EncoderBackend::Webp(Box::new(webp_state)),
             });
         }
 
@@ -317,9 +488,7 @@ impl VideoStreamEncoder {
         };
 
         let mut mux_opts: Option<AVDictionary> = None;
-        if spec.codec == VideoCodec::Webp {
-            mux_opts = Some(AVDictionary::new(c"loop", c"0", 0));
-        } else if faststart && spec.output_path.to_ascii_lowercase().ends_with(".mp4") {
+        if faststart && spec.output_path.to_ascii_lowercase().ends_with(".mp4") {
             mux_opts = Some(AVDictionary::new(c"movflags", c"+faststart", 0));
         }
         octx.write_header(&mut mux_opts)
@@ -412,7 +581,7 @@ impl VideoStreamEncoder {
     ) -> Result<(), MediaError> {
         let EncoderBackend::Ffmpeg(ff) = &mut self.backend else {
             return Err(MediaError::Convert(
-                "GIF encoder does not accept DirectYuvFrame".into(),
+                "GIF/WebP encoder does not accept DirectYuvFrame".into(),
             ));
         };
         if frame.width() != self.width
@@ -455,7 +624,7 @@ impl VideoStreamEncoder {
     pub fn encode_prebuilt_yuv(&mut self, pts: i64, packed_yuv: &[u8]) -> Result<(), MediaError> {
         let EncoderBackend::Ffmpeg(ff) = &mut self.backend else {
             return Err(MediaError::Convert(
-                "GIF encoder does not accept prebuilt YUV".into(),
+                "GIF/WebP encoder does not accept prebuilt YUV".into(),
             ));
         };
         let fmt = DirectYuvFormat::from_pix_fmt(ff.pix_fmt).ok_or_else(|| {
@@ -489,6 +658,7 @@ impl VideoStreamEncoder {
     ) -> Result<(), MediaError> {
         match &mut self.backend {
             EncoderBackend::Gif(gif_state) => gif_state.encode_rgba(rgba, src_w, src_h),
+            EncoderBackend::Webp(webp_state) => webp_state.encode_rgba(rgba, src_w, src_h),
             EncoderBackend::Ffmpeg(ff) => {
                 ff.video_frame
                     .make_writable()
@@ -498,21 +668,6 @@ impl VideoStreamEncoder {
                     })?;
                 ff.converter
                     .convert_into(rgba, src_w, src_h, &mut ff.video_frame)?;
-                // When alpha is disabled on BGRA (opaque WebP), guarantee fully opaque alpha channel.
-                if !self.alpha && ff.pix_fmt == ffi::AV_PIX_FMT_BGRA {
-                    unsafe {
-                        let ptr = ff.video_frame.as_mut_ptr();
-                        let stride = (*ptr).linesize[0] as usize;
-                        let data = (*ptr).data[0];
-                        let row_bytes = (self.width as usize) * 4;
-                        for row in 0..(self.height as usize) {
-                            let row_slice = std::slice::from_raw_parts_mut(data.add(row * stride), row_bytes);
-                            for px in row_slice.chunks_exact_mut(4) {
-                                px[3] = 255;
-                            }
-                        }
-                    }
-                }
                 ff.video_frame.set_pts(pts);
                 ff.video_ctx
                     .send_frame(Some(&ff.video_frame))
@@ -531,6 +686,7 @@ impl VideoStreamEncoder {
     pub fn repeat_last_frame(&mut self, pts: i64) -> Result<(), MediaError> {
         match &mut self.backend {
             EncoderBackend::Gif(gif_state) => gif_state.repeat_last_frame(),
+            EncoderBackend::Webp(webp_state) => webp_state.repeat_last_frame(),
             EncoderBackend::Ffmpeg(ff) => {
                 if !ff.has_encoded_frame {
                     return Err(MediaError::Ffmpeg {
@@ -554,6 +710,9 @@ impl VideoStreamEncoder {
         match self.backend {
             EncoderBackend::Gif(gif_state) => {
                 gif_state.finish()?;
+            }
+            EncoderBackend::Webp(webp_state) => {
+                webp_state.finish()?;
             }
             EncoderBackend::Ffmpeg(mut ff) => {
                 ff.video_ctx
@@ -910,24 +1069,6 @@ fn try_open_video_codec_inner(
             set_opt("alpha_bits", "16");
         }
         set_opt("qscale", "4");
-    } else if name == "libwebp_anim" {
-        if spec.crf == Some(0) {
-            set_opt("lossless", "1");
-            set_opt("quality", "100");
-        } else {
-            let quality = match spec.crf {
-                Some(crf) => (100 - crf.min(51) * 100 / 51).clamp(1, 100),
-                None => 80,
-            };
-            set_opt("lossless", "0");
-            set_opt("quality", &quality.to_string());
-        }
-        if let Some(preset) = spec.preset.as_deref() {
-            set_opt("preset", preset);
-        }
-        unsafe {
-            (*ctx.as_mut_ptr()).compression_level = 4;
-        }
     } else if name.ends_with("_nvenc") {
         set_opt("preset", spec.preset.as_deref().unwrap_or("p4"));
         if let Some(crf) = spec.crf {

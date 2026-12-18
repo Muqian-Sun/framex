@@ -614,7 +614,7 @@ mod tests {
     fn m2_gif_and_webp_export_opaque_alpha_odd_dims_and_dedup() {
         let caps = probe_media_capabilities();
         assert!(caps.available_video_encoders.iter().any(|e| e == "gif"));
-        assert!(caps.available_video_encoders.iter().any(|e| e == "libwebp_anim"));
+        assert!(caps.available_video_encoders.iter().any(|e| e == "webp"));
 
         let dir = tempdir().unwrap();
 
@@ -684,8 +684,8 @@ mod tests {
         assert_eq!(gf1.buffer[3], 0, "GIF f1 alpha corner must be transparent");
         assert!(gf1.buffer[mid + 1] > 200 && gf1.buffer[mid + 3] == 255, "GIF f1 center must be green");
 
-        // 2. Transparent & opaque odd-dim animated WebP via FFmpeg libwebp_anim
-        for (tag, alpha) in [("alpha", true), ("opaque", false)] {
+        // 2. Transparent & opaque odd-dim animated WebP via pure-Rust `webp-lossy` (lossless + lossy + repeat_last_frame dedup)
+        for (tag, alpha, crf) in [("alpha_lossless", true, Some(0)), ("opaque_lossy", false, Some(15))] {
             let webp_path = dir.path().join(format!("anim_{tag}.webp"));
             let webp_spec = OutputSpec {
                 output_path: webp_path.to_string_lossy().into(),
@@ -696,28 +696,46 @@ mod tests {
                 height: None,
                 crop: None,
                 bitrate: None,
-                crf: Some(0), // lossless!
+                crf,
                 gop: None,
                 preset: None,
                 audio_bitrate: None,
                 audio_sample_rate: None,
             };
             let mut wenc = VideoStreamEncoder::open(&webp_spec, 95, 63, 10.0, 2, false, true, false).unwrap();
-            assert_eq!(wenc.encoder_name(), "libwebp_anim");
+            assert_eq!(wenc.encoder_name(), "webp");
             wenc.encode_rgba(0, &frame_red, 95, 63).unwrap();
-            wenc.repeat_last_frame(1).unwrap();
+            wenc.repeat_last_frame(1).unwrap(); // merges 100ms + 100ms = 200ms into frame 0!
             wenc.encode_rgba(2, &frame_green, 95, 63).unwrap();
             let winfo = wenc.finish(None).unwrap();
             assert_eq!((winfo.width, winfo.height, winfo.alpha), (95, 63, alpha));
             assert!(winfo.bytes > 100, "{tag} webp bytes={}", winfo.bytes);
             let webp_bytes = fs::read(&webp_path).unwrap();
             assert!(
-                webp_bytes.len() > 16 && &webp_bytes[0..4] == b"RIFF" && &webp_bytes[8..12] == b"WEBP",
+                webp_bytes.len() > 24 && &webp_bytes[0..4] == b"RIFF" && &webp_bytes[8..12] == b"WEBP",
                 "expected valid RIFF....WEBP header for {tag}"
             );
-            assert!(
-                webp_bytes.windows(4).any(|w| w == b"ANIM") && webp_bytes.windows(4).any(|w| w == b"ANMF"),
-                "animated WebP must contain ANIM and ANMF chunks for {tag}"
+            // Parse RIFF chunks to assert ANIM + exact 2 ANMF chunks with merged durations [200ms, 100ms]
+            let mut pos = 12usize;
+            let mut saw_anim = false;
+            let mut anmf_durations = Vec::new();
+            while pos + 8 <= webp_bytes.len() {
+                let tag4 = &webp_bytes[pos..pos + 4];
+                let clen = u32::from_le_bytes(webp_bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+                if tag4 == b"ANIM" {
+                    saw_anim = true;
+                } else if tag4 == b"ANMF" && pos + 8 + 15 <= webp_bytes.len() {
+                    let p = &webp_bytes[pos + 8..];
+                    let dur_ms = u32::from_le_bytes([p[12], p[13], p[14], 0]);
+                    anmf_durations.push(dur_ms);
+                }
+                pos += 8 + clen + (clen & 1);
+            }
+            assert!(saw_anim, "animated WebP must contain ANIM chunk for {tag}");
+            assert_eq!(
+                anmf_durations,
+                vec![200, 100],
+                "repeat_last_frame must extend WebP ANMF frame 0 duration to 200ms for {tag}"
             );
         }
     }
