@@ -17,12 +17,15 @@ jobs:
       matrix:
         include:
           - target: macos-arm64
+            py_plat: macosx_11_0_arm64
             os: macos-15
             ext: ""
           - target: linux-x86_64
+            py_plat: manylinux_2_28_x86_64
             os: ubuntu-24.04
             ext: ""
           - target: windows-x86_64
+            py_plat: win_amd64
             os: windows-latest
             ext: ".exe"
 
@@ -112,8 +115,10 @@ jobs:
           npm run build
           npm test
           mkdir -p ../../release-artifacts
-          PKG=$(npm pack --pack-destination ../../release-artifacts)
-          mv "../../release-artifacts/$PKG" "../../release-artifacts/framex-sdk-0.1.0-${{ matrix.target }}.tgz"
+          VER=$(node -p "require('./package.json').version")
+          PKG=$(npm pack --pack-destination ../../release-artifacts | tail -n 1)
+          mv "../../release-artifacts/$PKG" "../../release-artifacts/framex-sdk-${VER}-${{ matrix.target }}.tgz"
+          tar -tzf "../../release-artifacts/framex-sdk-${VER}-${{ matrix.target }}.tgz" | grep -q "package/bin/framex-runtime"
 
       - name: Test & pack @framex/sdk (Windows)
         if: runner.os == 'Windows'
@@ -125,8 +130,10 @@ jobs:
           npm run build
           npm test
           New-Item -ItemType Directory -Force -Path ..\..\release-artifacts | Out-Null
+          $ver = (node -p "require('./package.json').version").Trim()
           $pkg = (npm pack --pack-destination ..\..\release-artifacts | Select-Object -Last 1).Trim()
-          Move-Item -Force "..\..\release-artifacts\$pkg" "..\..\release-artifacts\framex-sdk-0.1.0-${{ matrix.target }}.tgz"
+          Move-Item -Force "..\..\release-artifacts\$pkg" "..\..\release-artifacts\framex-sdk-$ver-${{ matrix.target }}.tgz"
+          if (-not (tar -tzf "..\..\release-artifacts\framex-sdk-$ver-${{ matrix.target }}.tgz" | Select-String -Quiet "package/bin/framex-runtime.exe")) { throw "Missing embedded framex-runtime.exe in tarball" }
 
       - name: Setup Python & build self-contained framex wheel
         uses: actions/setup-python@v5
@@ -139,7 +146,8 @@ jobs:
           python -m pip install --upgrade pip build wheel
           python -m pip install -e .
           python -W error -m unittest discover -s tests -v
-          python -m build --wheel --outdir ../../release-artifacts
+          python -m build --wheel -C--build-option=--plat-name=${{ matrix.py_plat }} --outdir ../../release-artifacts
+          python -c "import glob, zipfile, sys; whls = glob.glob('../../release-artifacts/*.whl'); assert len(whls) == 1, whls; z = zipfile.ZipFile(whls[0]); assert any(n.startswith('framex/bin/framex-runtime') for n in z.namelist()), z.namelist(); print('Verified embedded runtime in', whls[0])"
 
       - name: Verify zero standalone binary leak & list packaged SDKs
         run: ls -lh release-artifacts/
@@ -163,9 +171,11 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate combined SHA256SUMS
+      - name: Verify all 6 platform SDK packages & generate combined SHA256SUMS
         working-directory: release-assets
         run: |
+          test "$(ls -1 *.whl | wc -l)" -eq 3
+          test "$(ls -1 *.tgz | wc -l)" -eq 3
           sha256sum *.whl *.tgz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 

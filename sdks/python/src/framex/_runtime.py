@@ -84,7 +84,7 @@ def _encode_envelope(command: dict[str, Any]) -> bytes:
         "magic": "FRMX",
         "version": _PROTOCOL_VERSION,
         "sdk_name": "framex-py",
-        "sdk_version": "0.1.0",
+        "sdk_version": "0.2.0",
         "command": command,
     }
     packed = msgpack.packb(envelope, use_bin_type=True)
