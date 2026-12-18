@@ -227,9 +227,73 @@ pub struct EvaluatedTextRun {
     pub font_family: String,
     pub font_size: f32,
     pub font_weight: i32,
+    pub italic: bool,
     pub color: ColorRgba,
+    pub background_color: Option<ColorRgba>,
+    pub decoration: TextDecoration,
     pub letter_spacing: f32,
     pub stroke: Option<EvaluatedStroke>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub enum EvaluatedLayoutLength {
+    #[default]
+    Auto,
+    Px(f32),
+    /// Percentage in `[0.0, 100.0]`.
+    Percent(f32),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EvaluatedLayoutEdges {
+    pub top: EvaluatedLayoutLength,
+    pub right: EvaluatedLayoutLength,
+    pub bottom: EvaluatedLayoutLength,
+    pub left: EvaluatedLayoutLength,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EvaluatedLayoutItem {
+    pub width: EvaluatedLayoutLength,
+    pub height: EvaluatedLayoutLength,
+    pub min_width: EvaluatedLayoutLength,
+    pub max_width: EvaluatedLayoutLength,
+    pub min_height: EvaluatedLayoutLength,
+    pub max_height: EvaluatedLayoutLength,
+    pub margin: EvaluatedLayoutEdges,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: EvaluatedLayoutLength,
+    pub align_self: Option<LayoutAlignItems>,
+    pub justify_self: Option<LayoutAlignItems>,
+    pub position: LayoutPosition,
+    pub inset: EvaluatedLayoutEdges,
+    pub aspect_ratio: Option<f32>,
+    pub grid_column: GridLineSpec,
+    pub grid_row: GridLineSpec,
+}
+
+#[derive(Debug, Clone)]
+pub struct EvaluatedLayoutContainer {
+    pub display: LayoutDisplay,
+    pub width: EvaluatedLayoutLength,
+    pub height: EvaluatedLayoutLength,
+    pub padding: EvaluatedLayoutEdges,
+    pub row_gap: f32,
+    pub column_gap: f32,
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    pub justify_content: LayoutAlignContent,
+    pub align_items: LayoutAlignItems,
+    pub justify_items: LayoutAlignItems,
+    pub align_content: LayoutAlignContent,
+    pub grid_template_columns: Vec<LayoutTrack>,
+    pub grid_template_rows: Vec<LayoutTrack>,
+    pub radius: f32,
+    pub fill: Option<EvaluatedFill>,
+    pub stroke: Option<EvaluatedStroke>,
+    pub clip_content: bool,
+    pub children: Vec<EvaluatedLayer>,
 }
 
 #[derive(Debug, Clone)]
@@ -275,12 +339,16 @@ pub enum EvaluatedLayerKind {
         font_family: String,
         font_size: f32,
         font_weight: i32,
+        italic: bool,
         color: ColorRgba,
+        background_color: Option<ColorRgba>,
+        decoration: TextDecoration,
         align: TextAlign,
         letter_spacing: f32,
         stroke: Option<EvaluatedStroke>,
         shadow: Option<EvaluatedShadow>,
         max_lines: Option<usize>,
+        ellipsis: Option<String>,
     },
     Image {
         asset_id: String,
@@ -326,6 +394,7 @@ pub enum EvaluatedLayerKind {
         explicit_frame: Option<f32>,
         overflow: VideoOverflow,
     },
+    Layout(Box<EvaluatedLayoutContainer>),
 }
 
 #[derive(Debug, Clone)]
@@ -342,6 +411,7 @@ pub struct EvaluatedLayer {
     pub clip: Option<EvaluatedClip>,
     pub matte: Option<EvaluatedMatte>,
     pub receive_light: bool,
+    pub layout: Option<EvaluatedLayoutItem>,
     pub kind: EvaluatedLayerKind,
 }
 
@@ -815,6 +885,47 @@ fn eval_light_25d(light: &Light25dSpec, t: f64, fps: f64) -> EvaluatedLight25d {
     }
 }
 
+fn eval_layout_len(len: &LayoutLength, lf: f64, fps: f64) -> EvaluatedLayoutLength {
+    match len {
+        LayoutLength::Auto => EvaluatedLayoutLength::Auto,
+        LayoutLength::Px { value } => EvaluatedLayoutLength::Px(eval_number_at(value, lf, fps) as f32),
+        LayoutLength::Percent { value } => {
+            EvaluatedLayoutLength::Percent(eval_number_at(value, lf, fps) as f32)
+        }
+    }
+}
+
+fn eval_layout_edges(edges: &LayoutEdges, lf: f64, fps: f64) -> EvaluatedLayoutEdges {
+    EvaluatedLayoutEdges {
+        top: eval_layout_len(&edges.top, lf, fps),
+        right: eval_layout_len(&edges.right, lf, fps),
+        bottom: eval_layout_len(&edges.bottom, lf, fps),
+        left: eval_layout_len(&edges.left, lf, fps),
+    }
+}
+
+fn eval_layout_item(item: &LayoutItemSpec, lf: f64, fps: f64) -> EvaluatedLayoutItem {
+    EvaluatedLayoutItem {
+        width: eval_layout_len(&item.width, lf, fps),
+        height: eval_layout_len(&item.height, lf, fps),
+        min_width: eval_layout_len(&item.min_width, lf, fps),
+        max_width: eval_layout_len(&item.max_width, lf, fps),
+        min_height: eval_layout_len(&item.min_height, lf, fps),
+        max_height: eval_layout_len(&item.max_height, lf, fps),
+        margin: eval_layout_edges(&item.margin, lf, fps),
+        flex_grow: item.flex_grow.max(0.0),
+        flex_shrink: item.flex_shrink.max(0.0),
+        flex_basis: eval_layout_len(&item.flex_basis, lf, fps),
+        align_self: item.align_self,
+        justify_self: item.justify_self,
+        position: item.position,
+        inset: eval_layout_edges(&item.inset, lf, fps),
+        aspect_ratio: item.aspect_ratio.filter(|v| v.is_finite() && *v > 0.0),
+        grid_column: item.grid_column,
+        grid_row: item.grid_row,
+    }
+}
+
 fn eval_layer(
     layer: &LayerNode,
     ctx: EvalTimeCtx,
@@ -996,12 +1107,16 @@ fn eval_layer(
             font_family,
             font_size,
             font_weight,
+            italic,
             color,
+            background_color,
+            decoration,
             align,
             letter_spacing,
             stroke,
             shadow,
             max_lines,
+            ellipsis,
         } => EvaluatedLayerKind::Text {
             text: eval_string_at(text, lf),
             runs: runs
@@ -1011,7 +1126,10 @@ fn eval_layer(
                     font_family: r.font_family.clone(),
                     font_size: r.font_size,
                     font_weight: r.font_weight,
+                    italic: r.italic,
                     color: eval_color_at(&r.color, lf),
+                    background_color: r.background_color.as_ref().map(|c| eval_color_at(c, lf)),
+                    decoration: r.decoration,
                     letter_spacing: r.letter_spacing,
                     stroke: eval_stroke(&r.stroke, lf, fps),
                 })
@@ -1021,12 +1139,16 @@ fn eval_layer(
             font_family: font_family.clone(),
             font_size: *font_size,
             font_weight: *font_weight,
+            italic: *italic,
             color: eval_color_at(color, lf),
+            background_color: background_color.as_ref().map(|c| eval_color_at(c, lf)),
+            decoration: *decoration,
             align: *align,
             letter_spacing: *letter_spacing,
             stroke: eval_stroke(stroke, lf, fps),
             shadow: eval_shadow(shadow, lf, fps),
             max_lines: *max_lines,
+            ellipsis: ellipsis.clone(),
         },
         LayerKind::Image {
             asset_id,
@@ -1184,6 +1306,50 @@ fn eval_layer(
                 .map(|ef| eval_number_at(ef, lf, fps) as f32),
             overflow: *overflow,
         },
+        LayerKind::Layout {
+            display,
+            width,
+            height,
+            padding,
+            row_gap,
+            column_gap,
+            flex_direction,
+            flex_wrap,
+            justify_content,
+            align_items,
+            justify_items,
+            align_content,
+            grid_template_columns,
+            grid_template_rows,
+            radius,
+            fill,
+            stroke,
+            clip_content,
+            children,
+        } => EvaluatedLayerKind::Layout(Box::new(EvaluatedLayoutContainer {
+            display: *display,
+            width: eval_layout_len(width, lf, fps),
+            height: eval_layout_len(height, lf, fps),
+            padding: eval_layout_edges(padding, lf, fps),
+            row_gap: eval_number_at(row_gap, lf, fps).max(0.0) as f32,
+            column_gap: eval_number_at(column_gap, lf, fps).max(0.0) as f32,
+            flex_direction: *flex_direction,
+            flex_wrap: *flex_wrap,
+            justify_content: *justify_content,
+            align_items: *align_items,
+            justify_items: *justify_items,
+            align_content: *align_content,
+            grid_template_columns: grid_template_columns.clone(),
+            grid_template_rows: grid_template_rows.clone(),
+            radius: eval_number_at(radius, lf, fps).max(0.0) as f32,
+            fill: eval_fill(fill, lf, fps),
+            stroke: eval_stroke(stroke, lf, fps),
+            clip_content: *clip_content,
+            children: children
+                .iter()
+                .filter_map(|ch| eval_layer(ch, child_ctx, sequences))
+                .collect(),
+        })),
     };
 
     Some(EvaluatedLayer {
@@ -1199,6 +1365,7 @@ fn eval_layer(
         clip: eval_clip(&layer.clip, lf, fps),
         matte,
         receive_light: layer.receive_light,
+        layout: layer.layout.as_ref().map(|li| eval_layout_item(li, lf, fps)),
         kind,
     })
 }
@@ -1298,6 +1465,7 @@ pub fn collect_video_requests(eval: &EvaluatedFrame) -> Vec<VideoFrameRequest> {
                     source_time_sec: *source_time_sec,
                 }),
                 EvaluatedLayerKind::Group { children, .. } => walk(children, out),
+                EvaluatedLayerKind::Layout(layout) => walk(&layout.children, out),
                 _ => {}
             }
         }
@@ -1354,7 +1522,8 @@ pub fn collect_effective_audio_tracks(scene: &SceneDocument) -> Vec<AudioTrack> 
                         });
                     }
                 }
-                LayerKind::Group { children, .. } => walk(children, fps, video_paths, out),
+                LayerKind::Group { children, .. }
+                | LayerKind::Layout { children, .. } => walk(children, fps, video_paths, out),
                 _ => {}
             }
         }

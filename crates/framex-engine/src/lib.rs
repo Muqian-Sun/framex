@@ -18,8 +18,9 @@ use framex_media::{
     MediaError, MixedAudio, VideoDecoderPool, VideoStreamEncoder,
 };
 use framex_render::{
-    compose_grid_png, encode_rgba_png, probe_gpu, validate_scene_lotties, validate_scene_sksl,
-    ActiveBackend, AssetPool, DecodedVideoFrame, RenderError, RenderSession,
+    compose_grid_png, encode_rgba_png, fit_text_size, inspect_scene_layout, measure_text_metrics,
+    probe_gpu, validate_scene_lotties, validate_scene_sksl, ActiveBackend, AssetPool,
+    DecodedVideoFrame, RenderError, RenderSession,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -201,6 +202,172 @@ pub fn validate_document(scene: &SceneDocument, check_files: bool) -> Vec<Diagno
         diags.extend(validate_scene_lotties(scene));
     }
     diags
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn measure_text(
+    fonts: &[FontAsset],
+    text: &str,
+    runs: &[TextRunSpec],
+    max_width: Option<f32>,
+    line_height: Option<f32>,
+    font_family: &str,
+    font_size: f32,
+    font_weight: i32,
+    italic: bool,
+    letter_spacing: f32,
+    max_lines: Option<usize>,
+    ellipsis: Option<&str>,
+) -> Result<TextMetrics, EngineError> {
+    let mut diags = Vec::new();
+    if !font_size.is_finite() || font_size <= 0.0 {
+        diags.push(Diagnostic::new(
+            "measure_text.font_size",
+            "INVALID_FONT_SIZE",
+            "font_size must be finite and > 0",
+        ));
+    }
+    if let Some(mw) = max_width {
+        if !mw.is_finite() || mw <= 0.0 {
+            diags.push(Diagnostic::new(
+                "measure_text.max_width",
+                "INVALID_MAX_WIDTH",
+                "max_width must be finite and > 0",
+            ));
+        }
+    }
+    if let Some(lh) = line_height {
+        if !lh.is_finite() || lh <= 0.0 {
+            diags.push(Diagnostic::new(
+                "measure_text.line_height",
+                "INVALID_LINE_HEIGHT",
+                "line_height must be finite and > 0",
+            ));
+        }
+    }
+    for (i, font) in fonts.iter().enumerate() {
+        if !Path::new(&font.path).exists() {
+            diags.push(Diagnostic::new(
+                format!("measure_text.fonts[{i}]"),
+                "MISSING_ASSET_FILE",
+                format!("font file does not exist: {}", font.path),
+            ));
+        }
+    }
+    if !diags.is_empty() {
+        return Err(EngineError::Validation(diags));
+    }
+    Ok(measure_text_metrics(
+        fonts,
+        text,
+        runs,
+        max_width,
+        line_height,
+        font_family,
+        font_size,
+        font_weight,
+        italic,
+        letter_spacing,
+        max_lines,
+        ellipsis,
+    )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fit_text(
+    fonts: &[FontAsset],
+    text: &str,
+    target_width: f32,
+    target_height: Option<f32>,
+    min_font_size: f32,
+    max_font_size: f32,
+    font_family: &str,
+    font_weight: i32,
+    italic: bool,
+    letter_spacing: f32,
+    line_height_ratio: Option<f32>,
+    max_lines: Option<usize>,
+    ellipsis: Option<&str>,
+) -> Result<FitTextResult, EngineError> {
+    let mut diags = Vec::new();
+    if !target_width.is_finite() || target_width <= 0.0 {
+        diags.push(Diagnostic::new(
+            "fit_text.target_width",
+            "INVALID_TARGET_SIZE",
+            "target_width must be finite and > 0",
+        ));
+    }
+    if let Some(th) = target_height {
+        if !th.is_finite() || th <= 0.0 {
+            diags.push(Diagnostic::new(
+                "fit_text.target_height",
+                "INVALID_TARGET_SIZE",
+                "target_height must be finite and > 0",
+            ));
+        }
+    }
+    if !min_font_size.is_finite()
+        || !max_font_size.is_finite()
+        || min_font_size <= 0.0
+        || max_font_size < min_font_size
+    {
+        diags.push(Diagnostic::new(
+            "fit_text.font_size_range",
+            "INVALID_FONT_SIZE",
+            "require 0 < min_font_size <= max_font_size",
+        ));
+    }
+    for (i, font) in fonts.iter().enumerate() {
+        if !Path::new(&font.path).exists() {
+            diags.push(Diagnostic::new(
+                format!("fit_text.fonts[{i}]"),
+                "MISSING_ASSET_FILE",
+                format!("font file does not exist: {}", font.path),
+            ));
+        }
+    }
+    if !diags.is_empty() {
+        return Err(EngineError::Validation(diags));
+    }
+    Ok(fit_text_size(
+        fonts,
+        text,
+        target_width,
+        target_height,
+        min_font_size,
+        max_font_size,
+        font_family,
+        font_weight,
+        italic,
+        letter_spacing,
+        line_height_ratio,
+        max_lines,
+        ellipsis,
+    )?)
+}
+
+pub fn inspect_layout_with_cache(
+    scene: &SceneDocument,
+    frames: &[u32],
+    asset_cache: Option<&mut SessionAssetCache>,
+) -> Result<LayoutInspectResult, EngineError> {
+    let diags = validate_document(scene, true);
+    if !diags.is_empty() {
+        return Err(EngineError::Validation(diags));
+    }
+    for &f in frames {
+        if f >= scene.total_frames {
+            return Err(EngineError::Other(format!(
+                "frame {f} out of bounds [0, {})",
+                scene.total_frames
+            )));
+        }
+    }
+    let assets = match asset_cache {
+        Some(cache) => cache.get_or_load(scene, 64)?,
+        None => AssetPool::load(scene, 64)?,
+    };
+    Ok(inspect_scene_layout(scene, frames, &assets))
 }
 
 type FrameSamples = Vec<(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)>;
@@ -1779,6 +1946,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(90.0),
@@ -1812,6 +1980,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Video {
                         asset_id: va.id,
                         width: AnimatedNumber::constant(160.0),
@@ -2022,6 +2191,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
@@ -2045,6 +2215,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
@@ -2116,6 +2287,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Video {
                         asset_id: "shared".into(),
                         width: AnimatedNumber::constant(160.0),
@@ -2145,6 +2317,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Video {
                         asset_id: "shared".into(),
                         width: AnimatedNumber::constant(160.0),
@@ -2272,6 +2445,7 @@ mod tests {
                 matte: None,
                 motion_blur: None,
                 receive_light: true,
+            layout: None,
                 kind: LayerKind::Rect {
                     width: AnimatedNumber::constant(80.0),
                     height: AnimatedNumber::constant(80.0),
@@ -2468,6 +2642,7 @@ mod tests {
             matte: None,
             motion_blur: mb,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(20.0),
                 height: AnimatedNumber::constant(30.0),

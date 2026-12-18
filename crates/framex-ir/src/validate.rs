@@ -649,6 +649,160 @@ fn validate_motion_blur(mb: &MotionBlurSpec, path: &str, diags: &mut Vec<Diagnos
     }
 }
 
+fn validate_layout_length(
+    len: &LayoutLength,
+    path: &str,
+    allow_negative: bool,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match len {
+        LayoutLength::Auto => {}
+        LayoutLength::Px { value } | LayoutLength::Percent { value } => {
+            validate_anim_num(value, path, diags);
+            if !allow_negative {
+                if let AnimatedNumber::Constant { value: v } = *value {
+                    if v < 0.0 {
+                        diags.push(Diagnostic::new(
+                            path,
+                            "INVALID_LAYOUT_LENGTH",
+                            "layout length must be >= 0",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_layout_edges(
+    edges: &LayoutEdges,
+    path: &str,
+    allow_negative: bool,
+    diags: &mut Vec<Diagnostic>,
+) {
+    validate_layout_length(&edges.top, &format!("{path}.top"), allow_negative, diags);
+    validate_layout_length(&edges.right, &format!("{path}.right"), allow_negative, diags);
+    validate_layout_length(&edges.bottom, &format!("{path}.bottom"), allow_negative, diags);
+    validate_layout_length(&edges.left, &format!("{path}.left"), allow_negative, diags);
+}
+
+fn validate_layout_track(track: &LayoutTrack, path: &str, diags: &mut Vec<Diagnostic>) {
+    match track {
+        LayoutTrack::Auto | LayoutTrack::MinContent | LayoutTrack::MaxContent => {}
+        LayoutTrack::Px { value } | LayoutTrack::Percent { value } => {
+            if !value.is_finite() || *value < 0.0 {
+                diags.push(Diagnostic::new(
+                    path,
+                    "INVALID_LAYOUT_TRACK",
+                    "grid track length/percent must be finite and >= 0",
+                ));
+            }
+        }
+        LayoutTrack::Fr { value } => {
+            if !value.is_finite() || *value <= 0.0 {
+                diags.push(Diagnostic::new(
+                    path,
+                    "INVALID_LAYOUT_TRACK",
+                    "grid track fr value must be finite and > 0",
+                ));
+            }
+        }
+        LayoutTrack::MinMax { min, max } => {
+            match min {
+                LayoutTrackMin::Px { value } | LayoutTrackMin::Percent { value }
+                    if !value.is_finite() || *value < 0.0 =>
+                {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.min"),
+                        "INVALID_LAYOUT_TRACK",
+                        "grid minmax min bound must be finite and >= 0",
+                    ));
+                }
+                _ => {}
+            }
+            match max {
+                LayoutTrackMax::Px { value } | LayoutTrackMax::Percent { value }
+                    if !value.is_finite() || *value < 0.0 =>
+                {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.max"),
+                        "INVALID_LAYOUT_TRACK",
+                        "grid minmax max bound must be finite and >= 0",
+                    ));
+                }
+                LayoutTrackMax::Fr { value } if !value.is_finite() || *value <= 0.0 => {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.max"),
+                        "INVALID_LAYOUT_TRACK",
+                        "grid minmax fr max bound must be finite and > 0",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn validate_grid_line(line: &GridLineSpec, path: &str, diags: &mut Vec<Diagnostic>) {
+    for (label, p) in [("start", line.start), ("end", line.end)] {
+        match p {
+            GridPlacementSpec::Auto => {}
+            GridPlacementSpec::Line { index } if index == 0 => {
+                diags.push(Diagnostic::new(
+                    format!("{path}.{label}"),
+                    "INVALID_GRID_PLACEMENT",
+                    "grid line index cannot be 0 (CSS grid lines are 1-based or negative)",
+                ));
+            }
+            GridPlacementSpec::Span { count } if count == 0 => {
+                diags.push(Diagnostic::new(
+                    format!("{path}.{label}"),
+                    "INVALID_GRID_PLACEMENT",
+                    "grid span count must be >= 1",
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn validate_layout_item(item: &LayoutItemSpec, path: &str, diags: &mut Vec<Diagnostic>) {
+    validate_layout_length(&item.width, &format!("{path}.width"), false, diags);
+    validate_layout_length(&item.height, &format!("{path}.height"), false, diags);
+    validate_layout_length(&item.min_width, &format!("{path}.min_width"), false, diags);
+    validate_layout_length(&item.max_width, &format!("{path}.max_width"), false, diags);
+    validate_layout_length(&item.min_height, &format!("{path}.min_height"), false, diags);
+    validate_layout_length(&item.max_height, &format!("{path}.max_height"), false, diags);
+    validate_layout_edges(&item.margin, &format!("{path}.margin"), true, diags);
+    validate_layout_length(&item.flex_basis, &format!("{path}.flex_basis"), false, diags);
+    validate_layout_edges(&item.inset, &format!("{path}.inset"), true, diags);
+    if !item.flex_grow.is_finite() || item.flex_grow < 0.0 {
+        diags.push(Diagnostic::new(
+            format!("{path}.flex_grow"),
+            "INVALID_FLEX_VALUE",
+            "flex_grow must be finite and >= 0",
+        ));
+    }
+    if !item.flex_shrink.is_finite() || item.flex_shrink < 0.0 {
+        diags.push(Diagnostic::new(
+            format!("{path}.flex_shrink"),
+            "INVALID_FLEX_VALUE",
+            "flex_shrink must be finite and >= 0",
+        ));
+    }
+    if let Some(ar) = item.aspect_ratio {
+        if !ar.is_finite() || ar <= 0.0 {
+            diags.push(Diagnostic::new(
+                format!("{path}.aspect_ratio"),
+                "INVALID_ASPECT_RATIO",
+                "aspect_ratio must be finite and > 0",
+            ));
+        }
+    }
+    validate_grid_line(&item.grid_column, &format!("{path}.grid_column"), diags);
+    validate_grid_line(&item.grid_row, &format!("{path}.grid_row"), diags);
+}
+
 fn validate_layer(
     layer: &LayerNode,
     path: &str,
@@ -810,6 +964,9 @@ fn validate_layer(
     if let Some(mb) = &layer.motion_blur {
         validate_motion_blur(mb, &format!("{path}.motion_blur"), diags);
     }
+    if let Some(li) = &layer.layout {
+        validate_layout_item(li, &format!("{path}.layout"), diags);
+    }
 
     match &layer.kind {
         LayerKind::Group { children, .. } => {
@@ -881,6 +1038,7 @@ fn validate_layer(
         LayerKind::Text {
             font_size,
             color,
+            background_color,
             runs,
             stroke,
             shadow,
@@ -894,6 +1052,9 @@ fn validate_layer(
                 ));
             }
             validate_anim_color(color, &format!("{path}.color"), diags);
+            if let Some(bg) = background_color {
+                validate_anim_color(bg, &format!("{path}.background_color"), diags);
+            }
             validate_stroke(stroke, &format!("{path}.stroke"), diags);
             validate_shadow(shadow, &format!("{path}.shadow"), diags);
             for (i, r) in runs.iter().enumerate() {
@@ -905,6 +1066,9 @@ fn validate_layer(
                     ));
                 }
                 validate_anim_color(&r.color, &format!("{path}.runs[{i}].color"), diags);
+                if let Some(rbg) = &r.background_color {
+                    validate_anim_color(rbg, &format!("{path}.runs[{i}].background_color"), diags);
+                }
                 validate_stroke(&r.stroke, &format!("{path}.runs[{i}].stroke"), diags);
             }
         }
@@ -1144,6 +1308,46 @@ fn validate_layer(
             validate_anim_num(radius, &format!("{path}.radius"), diags);
             if let Some(f) = frame {
                 validate_anim_num(f, &format!("{path}.frame"), diags);
+            }
+        }
+        LayerKind::Layout {
+            width,
+            height,
+            padding,
+            row_gap,
+            column_gap,
+            grid_template_columns,
+            grid_template_rows,
+            radius,
+            fill,
+            stroke,
+            children,
+            ..
+        } => {
+            validate_layout_length(width, &format!("{path}.width"), false, diags);
+            validate_layout_length(height, &format!("{path}.height"), false, diags);
+            validate_layout_edges(padding, &format!("{path}.padding"), false, diags);
+            validate_anim_num(row_gap, &format!("{path}.row_gap"), diags);
+            validate_anim_num(column_gap, &format!("{path}.column_gap"), diags);
+            for (i, tr) in grid_template_columns.iter().enumerate() {
+                validate_layout_track(tr, &format!("{path}.grid_template_columns[{i}]"), diags);
+            }
+            for (i, tr) in grid_template_rows.iter().enumerate() {
+                validate_layout_track(tr, &format!("{path}.grid_template_rows[{i}]"), diags);
+            }
+            validate_anim_num(radius, &format!("{path}.radius"), diags);
+            validate_paint_fill(fill, &format!("{path}.fill"), image_ids, diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), diags);
+            for (i, ch) in children.iter().enumerate() {
+                validate_layer(
+                    ch,
+                    &format!("{path}.children[{i}]"),
+                    image_ids,
+                    image_seq_ids,
+                    video_ids,
+                    lottie_ids,
+                    diags,
+                );
             }
         }
     }

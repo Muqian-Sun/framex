@@ -7,7 +7,8 @@
 - **有 GPU 吃满 GPU，无 GPU 吃满全核 CPU**：
   - **有 GPU**：macOS Metal / Linux **Vulkan → Headless EGL（零 X11/Wayland，自动发现容器 NVIDIA GLVND）** / Windows Vulkan 硬件离屏光栅化（自动过滤 `llvmpipe` 等软光栅）+ **三缓冲 GPU 异步 YUV420 着色器直出回读**（PCIe 回读带宽直降 62.5%，免 CPU RGBA→YUV）+ **VRAM 内 `RGBAF16` 运动模糊累加直连异步 YUV420**（4K 8× 运动模糊提速 **12×**）+ 独立顺序视频预解码 + VideoToolbox / NVENC / QSV / AMF / MediaFoundation 硬件编码（支持 `crf` / 码率与原生 NV12）+ 硬件解码；驱动异常自动无感降级 CPU。
   - **无 GPU**：`Arc` 全局共享素材 + 紧包围盒局部空间 LRU `cacheLayer` & 紧包围盒 Matte 离屏隔离 + 线程级 `Paragraph` 排版缓存 & SVG `Path` 缓存 + `u16` 定点位移零分配运动模糊累加 + `peek_pixels()` 零拷贝读取 + Worker 线程内 SIMD 直写零拷贝 `AVFrame` 环形池 + 独立顺序视频预解码 + 全局 `mimalloc` + 去重加权均衡分片 `libx264` 与进程内无损合流 + 多路输出独立编码线程。
-- **完整影视级 2D / 2.5D 合成与多媒体能力**：
+- **完整影视级 2D / 2.5D 合成、自动排版与多媒体能力**：
+  - **纯 Rust W3C Flexbox / CSS Grid 自动排版 & 文字测量自愈**：内置 `taffy` 布局引擎（`flex` / `grid` 容器、百分比/像素/弹性 `fr`/`minmax`/`repeat` 轨道、嵌套容器、`clipContent`、基于 Skia 真实字形塑形的自动换行测量），支持斜体、下划线/删除线/上划线、文本背景胶囊高亮与 `ellipsis` 省略号；提供 `measureText` / `fitText`（单行 & 多行二分自适应字号）以及面向 AI Agent 自检修复的 `inspectLayout`（毫秒级输出节点坐标与 `TEXT_TRUNCATED` / `CONTENT_OVERFLOW` / `OUT_OF_CANVAS` 告警）。
   - **真 2.5D 多平面合成 & 形变**：统一针孔多平面视差相机（`camera` 平移/缩放/3D 倾角/`lookAt`/`fov` + **景深对焦模糊 DoF** `focusZ`/`aperture`）、`preserve3d` 动态相机空间深度排序、3D 锚点 `anchorZ`、`backfaceCulling` 双面翻转卡片背面剔除、`light25d` Blinn-Phong 表面光照，以及斜切（`skewX/Y`）、四点透视 **Corner Pin**、**Mesh Warp**（Coons Patch 12 控制点曲面 & 任意 `cols×rows` 网格变形）。
   - **遮罩、特效与着色器**：动画可反转裁剪（Rect/Circle/SVG Path）、**Alpha / Luma / Inverted Mattes**、**SkSL `RuntimeEffect`** 自定义片元着色器（支持 `u_time`/`u_frame`/`u_resolution` 与图像 uniform，校验期 fail-closed 编译检查）、色彩矩阵调色（`brightness/contrast/saturation/hueRotate/exposure/matrix`）、形态学描边（`outline`）、高斯模糊、投影、25 种混合模式。
   - **动态矢量、Lottie 与序列帧**：SVG 动态路径与 **`PathMeasure` 路径修剪（`trimStart/End/Offset`）** + 虚线相位动画、**ThorVG 原生跨平台 Lottie**（带帧级 LRU 缓存与按需 GPU 纹理提升）、Sprite Sheet 裁剪与字节预算 LRU 流式 **ImageSequence**。

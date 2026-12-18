@@ -8,8 +8,9 @@ use std::io::{self, BufReader, Read, Write};
 use std::process::ExitCode;
 
 use framex_engine::{
-    probe_host, render_grid_with_cache, render_still_with_cache, render_video_with_cache,
-    validate_document, EngineError, SessionAssetCache,
+    fit_text, inspect_layout_with_cache, measure_text, probe_host, render_grid_with_cache,
+    render_still_with_cache, render_video_with_cache, validate_document, EngineError,
+    SessionAssetCache,
 };
 use framex_ir::{decode_request, Diagnostic, ProtocolRequest, RuntimeCommand};
 use serde::Serialize;
@@ -78,6 +79,92 @@ fn dispatch_request(req: ProtocolRequest, asset_cache: Option<&mut SessionAssetC
             } else {
                 emit_error("VALIDATION_FAILED", "scene validation failed".into(), diags);
                 ExitCode::from(1)
+            }
+        }
+        RuntimeCommand::MeasureText {
+            fonts,
+            text,
+            runs,
+            max_width,
+            line_height,
+            font_family,
+            font_size,
+            font_weight,
+            italic,
+            letter_spacing,
+            max_lines,
+            ellipsis,
+        } => match measure_text(
+            &fonts,
+            &text,
+            &runs,
+            max_width,
+            line_height,
+            &font_family,
+            font_size,
+            font_weight,
+            italic,
+            letter_spacing,
+            max_lines,
+            ellipsis.as_deref(),
+        ) {
+            Ok(res) => {
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: res,
+                });
+                ExitCode::SUCCESS
+            }
+            Err(e) => handle_engine_error(e),
+        },
+        RuntimeCommand::FitText {
+            fonts,
+            text,
+            target_width,
+            target_height,
+            min_font_size,
+            max_font_size,
+            font_family,
+            font_weight,
+            italic,
+            letter_spacing,
+            line_height_ratio,
+            max_lines,
+            ellipsis,
+        } => match fit_text(
+            &fonts,
+            &text,
+            target_width,
+            target_height,
+            min_font_size,
+            max_font_size,
+            &font_family,
+            font_weight,
+            italic,
+            letter_spacing,
+            line_height_ratio,
+            max_lines,
+            ellipsis.as_deref(),
+        ) {
+            Ok(res) => {
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: res,
+                });
+                ExitCode::SUCCESS
+            }
+            Err(e) => handle_engine_error(e),
+        },
+        RuntimeCommand::InspectLayout { scene, frames } => {
+            match inspect_layout_with_cache(&scene, &frames, asset_cache) {
+                Ok(res) => {
+                    emit_json_line(&RuntimeEvent::Result {
+                        ok: true,
+                        data: res,
+                    });
+                    ExitCode::SUCCESS
+                }
+                Err(e) => handle_engine_error(e),
             }
         }
         RuntimeCommand::Still {

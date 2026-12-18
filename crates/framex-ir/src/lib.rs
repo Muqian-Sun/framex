@@ -110,6 +110,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+                    layout: None,
                     kind: LayerKind::Image {
                         asset_id: "missing_img".into(),
                         width: AnimatedNumber::constant(100.0),
@@ -133,6 +134,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+                    layout: None,
                     kind: LayerKind::Video {
                         asset_id: "missing_vid".into(),
                         width: AnimatedNumber::constant(100.0),
@@ -300,6 +302,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+                    layout: None,
                     kind: LayerKind::MeshWarp {
                         asset_id: None,
                         src_rect: None,
@@ -326,6 +329,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+                    layout: None,
                     kind: LayerKind::Lottie {
                         asset_id: "missing_lot".into(),
                         width: AnimatedNumber::constant(100.0),
@@ -349,5 +353,72 @@ mod tests {
         assert!(diags.iter().any(|d| d.code == "INVALID_FILTER_Q"));
         assert!(diags.iter().any(|d| d.code == "MESH_POINTS_LENGTH_MISMATCH"));
         assert!(diags.iter().any(|d| d.code == "UNKNOWN_LOTTIE_ASSET"));
+    }
+
+    #[test]
+    fn m1_layout_validation_catches_invalid_tracks_lengths_and_placements() {
+        let bad_layout = SceneDocument {
+            id: "bad_layout".into(),
+            width: 320,
+            height: 240,
+            fps: 30.0,
+            total_frames: 10,
+            background: Some(ColorRgba::BLACK),
+            layers: vec![LayerNode {
+                id: "grid_root".into(),
+                from: 0,
+                duration: 10,
+                kind: LayerKind::Layout {
+                    display: LayoutDisplay::Grid,
+                    width: LayoutLength::px(-50.0),
+                    height: LayoutLength::Auto,
+                    padding: LayoutEdges::uniform_px(-4.0),
+                    row_gap: AnimatedNumber::constant(0.0),
+                    column_gap: AnimatedNumber::constant(0.0),
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::NoWrap,
+                    justify_content: LayoutAlignContent::Normal,
+                    align_items: LayoutAlignItems::Normal,
+                    justify_items: LayoutAlignItems::Normal,
+                    align_content: LayoutAlignContent::Normal,
+                    grid_template_columns: vec![LayoutTrack::Fr { value: 0.0 }],
+                    grid_template_rows: vec![],
+                    radius: AnimatedNumber::constant(0.0),
+                    fill: None,
+                    stroke: None,
+                    clip_content: false,
+                    children: vec![LayerNode {
+                        id: "bad_child".into(),
+                        from: 0,
+                        duration: 10,
+                        layout: Some(LayoutItemSpec {
+                            flex_grow: -1.0,
+                            aspect_ratio: Some(0.0),
+                            grid_column: GridLineSpec {
+                                start: GridPlacementSpec::Line { index: 0 },
+                                end: GridPlacementSpec::Span { count: 0 },
+                            },
+                            ..Default::default()
+                        }),
+                        kind: LayerKind::Rect {
+                            width: AnimatedNumber::constant(10.0),
+                            height: AnimatedNumber::constant(10.0),
+                            radius: AnimatedNumber::constant(0.0),
+                            fill: None,
+                            stroke: None,
+                        },
+                        ..Default::default()
+                    }],
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let diags = validate_scene(&bad_layout, false);
+        assert!(diags.iter().any(|d| d.code == "INVALID_LAYOUT_LENGTH"));
+        assert!(diags.iter().any(|d| d.code == "INVALID_LAYOUT_TRACK"));
+        assert!(diags.iter().any(|d| d.code == "INVALID_FLEX_VALUE"));
+        assert!(diags.iter().any(|d| d.code == "INVALID_ASPECT_RATIO"));
+        assert!(diags.iter().any(|d| d.code == "INVALID_GRID_PLACEMENT"));
     }
 }

@@ -26,12 +26,27 @@ import type {
   EasingSpec,
   Extrapolation,
   FitMode,
+  FitTextResult,
+  FlexDirection,
+  FlexWrap,
   GradientStop,
+  GridLineSpec,
+  GridPlacementSpec,
   GridResult,
   HostProbeReport,
   ImageTileMode,
   LayerFilter,
   LayerNode,
+  LayoutAlignContent,
+  LayoutAlignItems,
+  LayoutEdges,
+  LayoutInspectResult,
+  LayoutItemSpec,
+  LayoutLength,
+  LayoutPosition,
+  LayoutTrack,
+  LayoutTrackMax,
+  LayoutTrackMin,
   Light25dSpec,
   MatteMode,
   MatteSpec,
@@ -57,6 +72,8 @@ import type {
   StrokeJoin,
   StrokeSpec,
   TextAlign,
+  TextDecoration,
+  TextMetrics,
   TextRunSpec,
   TransformSpec,
   VideoOverflow,
@@ -338,6 +355,50 @@ export type MeshWarpInput =
       colors?: ColorOrAnim[];
     };
 
+export type LayoutLengthInput =
+  | NumberOrAnim
+  | 'auto'
+  | `${number}%`
+  | `${number}px`
+  | LayoutLength;
+
+export type LayoutEdgesInput =
+  | LayoutLengthInput
+  | [LayoutLengthInput, LayoutLengthInput]
+  | [LayoutLengthInput, LayoutLengthInput, LayoutLengthInput, LayoutLengthInput]
+  | {
+      all?: LayoutLengthInput;
+      x?: LayoutLengthInput;
+      y?: LayoutLengthInput;
+      top?: LayoutLengthInput;
+      right?: LayoutLengthInput;
+      bottom?: LayoutLengthInput;
+      left?: LayoutLengthInput;
+    };
+
+export type LayoutTrackInput = number | string | LayoutTrack;
+export type GridLineInput = number | string | GridLineSpec;
+
+export interface LayoutItemInput {
+  width?: LayoutLengthInput;
+  height?: LayoutLengthInput;
+  minWidth?: LayoutLengthInput;
+  maxWidth?: LayoutLengthInput;
+  minHeight?: LayoutLengthInput;
+  maxHeight?: LayoutLengthInput;
+  margin?: LayoutEdgesInput;
+  flexGrow?: number;
+  flexShrink?: number;
+  flexBasis?: LayoutLengthInput;
+  alignSelf?: LayoutAlignItems;
+  justifySelf?: LayoutAlignItems;
+  position?: LayoutPosition;
+  inset?: LayoutEdgesInput;
+  aspectRatio?: number;
+  gridColumn?: GridLineInput;
+  gridRow?: GridLineInput;
+}
+
 export interface CommonLayerProps {
   id?: string;
   x?: NumberOrAnim;
@@ -357,6 +418,7 @@ export interface CommonLayerProps {
   opacity?: NumberOrAnim;
   backfaceCulling?: boolean;
   receiveLight?: boolean;
+  layout?: LayoutItemInput;
   cornerPin?: CornerPinInput;
   blendMode?: BlendMode;
   blur?: NumberOrAnim;
@@ -723,6 +785,202 @@ function toMeshWarpMode(mesh: MeshWarpInput, duration: number): MeshWarpMode {
   };
 }
 
+function toLayoutLength(v: LayoutLengthInput | undefined, duration: number, defaultAuto = true): LayoutLength {
+  if (v === undefined) return defaultAuto ? { unit: 'auto' } : { unit: 'px', value: anim.constant(0) };
+  if (v === 'auto') return { unit: 'auto' };
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (s === 'auto') return { unit: 'auto' };
+    if (s.endsWith('%')) {
+      const n = Number.parseFloat(s.slice(0, -1));
+      if (!Number.isFinite(n)) throw new Error(`Invalid percent layout length: ${v}`);
+      return { unit: 'percent', value: anim.constant(n) };
+    }
+    const n = Number.parseFloat(s.endsWith('px') ? s.slice(0, -2) : s);
+    if (!Number.isFinite(n)) throw new Error(`Invalid px layout length: ${v}`);
+    return { unit: 'px', value: anim.constant(n) };
+  }
+  if (typeof v === 'object' && v !== null && 'unit' in v) {
+    return v as LayoutLength;
+  }
+  return { unit: 'px', value: toAnimNum(v as NumberOrAnim, 0, duration) };
+}
+
+function toLayoutEdges(e: LayoutEdgesInput | undefined, duration: number, defaultAuto = false): LayoutEdges {
+  const fallback: LayoutLength = defaultAuto
+    ? { unit: 'auto' }
+    : { unit: 'px', value: anim.constant(0) };
+  if (e === undefined) return { top: fallback, right: fallback, bottom: fallback, left: fallback };
+  if (Array.isArray(e)) {
+    if (e.length === 2) {
+      const vy = toLayoutLength(e[0], duration, defaultAuto);
+      const vx = toLayoutLength(e[1], duration, defaultAuto);
+      return { top: vy, right: vx, bottom: vy, left: vx };
+    }
+    return {
+      top: toLayoutLength(e[0], duration, defaultAuto),
+      right: toLayoutLength(e[1], duration, defaultAuto),
+      bottom: toLayoutLength(e[2], duration, defaultAuto),
+      left: toLayoutLength(e[3], duration, defaultAuto),
+    };
+  }
+  if (
+    typeof e === 'object' &&
+    e !== null &&
+    !('unit' in e) &&
+    !('kind' in e)
+  ) {
+    const obj = e as {
+      all?: LayoutLengthInput;
+      x?: LayoutLengthInput;
+      y?: LayoutLengthInput;
+      top?: LayoutLengthInput;
+      right?: LayoutLengthInput;
+      bottom?: LayoutLengthInput;
+      left?: LayoutLengthInput;
+    };
+    const base = obj.all !== undefined ? toLayoutLength(obj.all, duration, defaultAuto) : fallback;
+    const vx = obj.x !== undefined ? toLayoutLength(obj.x, duration, defaultAuto) : base;
+    const vy = obj.y !== undefined ? toLayoutLength(obj.y, duration, defaultAuto) : base;
+    return {
+      top: obj.top !== undefined ? toLayoutLength(obj.top, duration, defaultAuto) : vy,
+      right: obj.right !== undefined ? toLayoutLength(obj.right, duration, defaultAuto) : vx,
+      bottom: obj.bottom !== undefined ? toLayoutLength(obj.bottom, duration, defaultAuto) : vy,
+      left: obj.left !== undefined ? toLayoutLength(obj.left, duration, defaultAuto) : vx,
+    };
+  }
+  const u = toLayoutLength(e as LayoutLengthInput, duration, defaultAuto);
+  return { top: u, right: u, bottom: u, left: u };
+}
+
+function parseTrackMin(tok: string): LayoutTrackMin {
+  const s = tok.trim();
+  if (s === 'auto') return { unit: 'auto' };
+  if (s === 'min-content' || s === 'min_content') return { unit: 'min_content' };
+  if (s === 'max-content' || s === 'max_content') return { unit: 'max_content' };
+  if (s.endsWith('%')) return { unit: 'percent', value: Number.parseFloat(s.slice(0, -1)) };
+  return { unit: 'px', value: Number.parseFloat(s.endsWith('px') ? s.slice(0, -2) : s) };
+}
+
+function parseTrackMax(tok: string): LayoutTrackMax {
+  const s = tok.trim();
+  if (s === 'auto') return { unit: 'auto' };
+  if (s === 'min-content' || s === 'min_content') return { unit: 'min_content' };
+  if (s === 'max-content' || s === 'max_content') return { unit: 'max_content' };
+  if (s.endsWith('fr')) return { unit: 'fr', value: Number.parseFloat(s.slice(0, -2)) };
+  if (s.endsWith('%')) return { unit: 'percent', value: Number.parseFloat(s.slice(0, -1)) };
+  return { unit: 'px', value: Number.parseFloat(s.endsWith('px') ? s.slice(0, -2) : s) };
+}
+
+function parseTrackListString(raw: string): LayoutTrack[] {
+  const out: LayoutTrack[] = [];
+  // Split top-level whitespace outside parentheses
+  const tokens: string[] = [];
+  let cur = '';
+  let depth = 0;
+  for (const ch of raw.trim()) {
+    if (ch === '(') depth++;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    if (/\s/.test(ch) && depth === 0) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+
+  for (const tok of tokens) {
+    const s = tok.trim();
+    const rep = /^repeat\(\s*(\d+)\s*,\s*(.+)\)$/i.exec(s);
+    if (rep) {
+      const n = Number.parseInt(rep[1]!, 10);
+      const inner = parseTrackListString(rep[2]!);
+      for (let i = 0; i < n; i++) out.push(...inner);
+      continue;
+    }
+    const mm = /^minmax\(\s*([^,]+)\s*,\s*([^)]+)\s*\)$/i.exec(s);
+    if (mm) {
+      out.push({ unit: 'min_max', min: parseTrackMin(mm[1]!), max: parseTrackMax(mm[2]!) });
+      continue;
+    }
+    if (s === 'auto') out.push({ unit: 'auto' });
+    else if (s === 'min-content' || s === 'min_content') out.push({ unit: 'min_content' });
+    else if (s === 'max-content' || s === 'max_content') out.push({ unit: 'max_content' });
+    else if (s.endsWith('fr')) out.push({ unit: 'fr', value: Number.parseFloat(s.slice(0, -2)) });
+    else if (s.endsWith('%')) out.push({ unit: 'percent', value: Number.parseFloat(s.slice(0, -1)) });
+    else out.push({ unit: 'px', value: Number.parseFloat(s.endsWith('px') ? s.slice(0, -2) : s) });
+  }
+  return out;
+}
+
+function toLayoutTracks(input: LayoutTrackInput | LayoutTrackInput[] | undefined): LayoutTrack[] {
+  if (input === undefined) return [];
+  const items = Array.isArray(input) ? input : [input];
+  const out: LayoutTrack[] = [];
+  for (const item of items) {
+    if (typeof item === 'number') {
+      out.push({ unit: 'px', value: item });
+    } else if (typeof item === 'string') {
+      out.push(...parseTrackListString(item));
+    } else {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function parseGridPlacement(tok: string): GridPlacementSpec {
+  const s = tok.trim().toLowerCase();
+  if (!s || s === 'auto') return { kind: 'auto' };
+  const sp = /^span\s+(\d+)$/.exec(s);
+  if (sp) return { kind: 'span', count: Number.parseInt(sp[1]!, 10) };
+  return { kind: 'line', index: Number.parseInt(s, 10) };
+}
+
+function toGridLine(input: GridLineInput | undefined): GridLineSpec {
+  if (input === undefined) return { start: { kind: 'auto' }, end: { kind: 'auto' } };
+  if (typeof input === 'number') {
+    return { start: { kind: 'line', index: input }, end: { kind: 'auto' } };
+  }
+  if (typeof input === 'string') {
+    const parts = input.split('/');
+    if (parts.length === 2) {
+      return { start: parseGridPlacement(parts[0]!), end: parseGridPlacement(parts[1]!) };
+    }
+    return { start: parseGridPlacement(input), end: { kind: 'auto' } };
+  }
+  return {
+    start: input.start ?? { kind: 'auto' },
+    end: input.end ?? { kind: 'auto' },
+  };
+}
+
+function toLayoutItem(item: LayoutItemInput | undefined, duration: number): LayoutItemSpec | null {
+  if (!item) return null;
+  return {
+    width: toLayoutLength(item.width, duration, true),
+    height: toLayoutLength(item.height, duration, true),
+    min_width: toLayoutLength(item.minWidth, duration, true),
+    max_width: toLayoutLength(item.maxWidth, duration, true),
+    min_height: toLayoutLength(item.minHeight, duration, true),
+    max_height: toLayoutLength(item.maxHeight, duration, true),
+    margin: toLayoutEdges(item.margin, duration, false),
+    flex_grow: item.flexGrow ?? 0,
+    flex_shrink: item.flexShrink ?? 1,
+    flex_basis: toLayoutLength(item.flexBasis, duration, true),
+    align_self: item.alignSelf ?? null,
+    justify_self: item.justifySelf ?? null,
+    position: item.position ?? 'relative',
+    inset: toLayoutEdges(item.inset, duration, true),
+    aspect_ratio: item.aspectRatio ?? null,
+    grid_column: toGridLine(item.gridColumn),
+    grid_row: toGridLine(item.gridRow),
+  };
+}
+
 export class SequenceBuilder {
   private readonly layers: LayerNode[];
   private readonly from: number;
@@ -801,13 +1059,14 @@ export class SequenceBuilder {
       matte: this.buildMatte(props.matte),
       motion_blur: toMotionBlur(props.motionBlur),
       receive_light: props.receiveLight ?? true,
+      layout: toLayoutItem(props.layout, this.duration),
     };
   }
 
   rect(
     props: CommonLayerProps & {
-      width: NumberOrAnim;
-      height: NumberOrAnim;
+      width?: NumberOrAnim;
+      height?: NumberOrAnim;
       radius?: NumberOrAnim;
       fill?: FillInput;
       stroke?: StrokeInput;
@@ -900,7 +1159,10 @@ export class SequenceBuilder {
         fontFamily: string;
         fontSize: number;
         fontWeight?: number;
+        italic?: boolean;
         color: ColorOrAnim;
+        backgroundColor?: ColorOrAnim;
+        decoration?: TextDecoration;
         letterSpacing?: number;
         stroke?: StrokeInput;
       }>;
@@ -909,12 +1171,16 @@ export class SequenceBuilder {
       fontFamily?: string;
       fontSize?: number;
       fontWeight?: number;
+      italic?: boolean;
       color?: ColorOrAnim;
+      backgroundColor?: ColorOrAnim;
+      decoration?: TextDecoration;
       align?: TextAlign;
       letterSpacing?: number;
       stroke?: StrokeInput;
       textShadow?: CommonLayerProps['shadow'];
       maxLines?: number;
+      ellipsis?: string;
     },
   ): this {
     const runs: TextRunSpec[] = (props.runs ?? []).map((r) => ({
@@ -922,7 +1188,13 @@ export class SequenceBuilder {
       font_family: r.fontFamily,
       font_size: r.fontSize,
       font_weight: r.fontWeight ?? 400,
+      italic: r.italic ?? false,
       color: toAnimColor(r.color, { r: 255, g: 255, b: 255, a: 255 }),
+      background_color:
+        r.backgroundColor !== undefined
+          ? toAnimColor(r.backgroundColor, { r: 0, g: 0, b: 0, a: 0 })
+          : null,
+      decoration: r.decoration ?? 'none',
       letter_spacing: r.letterSpacing ?? 0,
       stroke: toStroke(r.stroke, this.duration),
     }));
@@ -937,12 +1209,19 @@ export class SequenceBuilder {
         font_family: props.fontFamily ?? 'sans-serif',
         font_size: props.fontSize ?? 32,
         font_weight: props.fontWeight ?? 400,
+        italic: props.italic ?? false,
         color: toAnimColor(props.color, { r: 255, g: 255, b: 255, a: 255 }),
+        background_color:
+          props.backgroundColor !== undefined
+            ? toAnimColor(props.backgroundColor, { r: 0, g: 0, b: 0, a: 0 })
+            : null,
+        decoration: props.decoration ?? 'none',
         align: props.align ?? 'left',
         letter_spacing: props.letterSpacing ?? 0,
         stroke: toStroke(props.stroke, this.duration),
         shadow: toShadow(props.textShadow, this.duration),
         max_lines: props.maxLines ?? null,
+        ellipsis: props.ellipsis ?? null,
       },
     });
     return this;
@@ -951,8 +1230,8 @@ export class SequenceBuilder {
   image(
     props: CommonLayerProps & {
       assetId: string;
-      width: NumberOrAnim;
-      height: NumberOrAnim;
+      width?: NumberOrAnim;
+      height?: NumberOrAnim;
       fit?: FitMode;
       radius?: NumberOrAnim;
       srcRect?: SourceRectInput;
@@ -978,8 +1257,8 @@ export class SequenceBuilder {
   imageSequence(
     props: CommonLayerProps & {
       assetId: string;
-      width: NumberOrAnim;
-      height: NumberOrAnim;
+      width?: NumberOrAnim;
+      height?: NumberOrAnim;
       fit?: FitMode;
       radius?: NumberOrAnim;
       fps?: number;
@@ -1009,8 +1288,8 @@ export class SequenceBuilder {
   video(
     props: CommonLayerProps & {
       assetId: string;
-      width: NumberOrAnim;
-      height: NumberOrAnim;
+      width?: NumberOrAnim;
+      height?: NumberOrAnim;
       fit?: FitMode;
       radius?: NumberOrAnim;
       trimStartSec?: number;
@@ -1065,8 +1344,8 @@ export class SequenceBuilder {
   lottie(
     props: CommonLayerProps & {
       assetId: string;
-      width: NumberOrAnim;
-      height: NumberOrAnim;
+      width?: NumberOrAnim;
+      height?: NumberOrAnim;
       fit?: FitMode;
       radius?: NumberOrAnim;
       trimStartSec?: number;
@@ -1102,6 +1381,113 @@ export class SequenceBuilder {
     this.layers.push({
       ...this.buildCommon(props),
       kind: { type: 'group', children, preserve_3d: props.preserve3d ?? false },
+    });
+    return this;
+  }
+
+  /** W3C CSS Flexbox auto-layout container (powered by pure-Rust `taffy`). */
+  flex(
+    props: CommonLayerProps & {
+      width?: LayoutLengthInput;
+      height?: LayoutLengthInput;
+      padding?: LayoutEdgesInput;
+      gap?: NumberOrAnim;
+      rowGap?: NumberOrAnim;
+      columnGap?: NumberOrAnim;
+      direction?: FlexDirection;
+      wrap?: FlexWrap;
+      justifyContent?: LayoutAlignContent;
+      alignItems?: LayoutAlignItems;
+      alignContent?: LayoutAlignContent;
+      radius?: NumberOrAnim;
+      fill?: FillInput;
+      stroke?: StrokeInput;
+      clipContent?: boolean;
+    },
+    buildChildren: (childSeq: SequenceBuilder) => void,
+  ): this {
+    const children: LayerNode[] = [];
+    buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId));
+    const rowGap = props.rowGap ?? props.gap;
+    const colGap = props.columnGap ?? props.gap;
+    this.layers.push({
+      ...this.buildCommon(props),
+      kind: {
+        type: 'layout',
+        display: 'flex',
+        width: toLayoutLength(props.width, this.duration, true),
+        height: toLayoutLength(props.height, this.duration, true),
+        padding: toLayoutEdges(props.padding, this.duration, false),
+        row_gap: toAnimNum(rowGap, 0, this.duration),
+        column_gap: toAnimNum(colGap, 0, this.duration),
+        flex_direction: props.direction ?? 'row',
+        flex_wrap: props.wrap ?? 'no_wrap',
+        justify_content: props.justifyContent ?? 'normal',
+        align_items: props.alignItems ?? 'normal',
+        justify_items: 'normal',
+        align_content: props.alignContent ?? 'normal',
+        grid_template_columns: [],
+        grid_template_rows: [],
+        radius: toAnimNum(props.radius, 0, this.duration),
+        fill: toPaintFill(props.fill, this.duration),
+        stroke: toStroke(props.stroke, this.duration),
+        clip_content: props.clipContent ?? false,
+        children,
+      },
+    });
+    return this;
+  }
+
+  /** W3C CSS Grid auto-layout container (powered by pure-Rust `taffy`). */
+  grid(
+    props: CommonLayerProps & {
+      width?: LayoutLengthInput;
+      height?: LayoutLengthInput;
+      padding?: LayoutEdgesInput;
+      gap?: NumberOrAnim;
+      rowGap?: NumberOrAnim;
+      columnGap?: NumberOrAnim;
+      columns?: LayoutTrackInput | LayoutTrackInput[];
+      rows?: LayoutTrackInput | LayoutTrackInput[];
+      justifyContent?: LayoutAlignContent;
+      alignItems?: LayoutAlignItems;
+      justifyItems?: LayoutAlignItems;
+      alignContent?: LayoutAlignContent;
+      radius?: NumberOrAnim;
+      fill?: FillInput;
+      stroke?: StrokeInput;
+      clipContent?: boolean;
+    },
+    buildChildren: (childSeq: SequenceBuilder) => void,
+  ): this {
+    const children: LayerNode[] = [];
+    buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId));
+    const rowGap = props.rowGap ?? props.gap;
+    const colGap = props.columnGap ?? props.gap;
+    this.layers.push({
+      ...this.buildCommon(props),
+      kind: {
+        type: 'layout',
+        display: 'grid',
+        width: toLayoutLength(props.width, this.duration, true),
+        height: toLayoutLength(props.height, this.duration, true),
+        padding: toLayoutEdges(props.padding, this.duration, false),
+        row_gap: toAnimNum(rowGap, 0, this.duration),
+        column_gap: toAnimNum(colGap, 0, this.duration),
+        flex_direction: 'row',
+        flex_wrap: 'no_wrap',
+        justify_content: props.justifyContent ?? 'normal',
+        align_items: props.alignItems ?? 'normal',
+        justify_items: props.justifyItems ?? 'normal',
+        align_content: props.alignContent ?? 'normal',
+        grid_template_columns: toLayoutTracks(props.columns),
+        grid_template_rows: toLayoutTracks(props.rows),
+        radius: toAnimNum(props.radius, 0, this.duration),
+        fill: toPaintFill(props.fill, this.duration),
+        stroke: toStroke(props.stroke, this.duration),
+        clip_content: props.clipContent ?? false,
+        children,
+      },
     });
     return this;
   }
@@ -1310,6 +1696,35 @@ export class Composition {
     );
   }
 
+  /** Measures text metrics using Skia shaping + fonts registered on this composition. */
+  async measureText(opts: MeasureTextInput & { session?: FramexSession }): Promise<TextMetrics> {
+    return measureText({
+      ...opts,
+      fonts: [...this.doc.fonts, ...(opts.fonts ?? [])],
+      session: opts.session ?? this.session,
+    });
+  }
+
+  /** Binary-searches the largest fontSize fitting inside targetWidth (and optional targetHeight/maxLines). */
+  async fitText(opts: FitTextInput & { session?: FramexSession }): Promise<FitTextResult> {
+    return fitText({
+      ...opts,
+      fonts: [...this.doc.fonts, ...(opts.fonts ?? [])],
+      session: opts.session ?? this.session,
+    });
+  }
+
+  /** Inspects computed Flexbox/Grid/layer rects and returns TEXT_TRUNCATED / CONTENT_OVERFLOW / OUT_OF_CANVAS warnings. */
+  async inspectLayout(
+    frames: number[] = [0],
+    opts: { session?: FramexSession } = {},
+  ): Promise<LayoutInspectResult> {
+    return _invokeEngine<LayoutInspectResult>(
+      { op: 'inspect_layout', scene: this.doc, frames },
+      { session: opts.session ?? this.session },
+    );
+  }
+
   async still(
     outputPath: string,
     opts: { frame?: number; scale?: number; backend?: BackendPreference; session?: FramexSession } = {},
@@ -1416,6 +1831,103 @@ export class Composition {
       { session: opts.session ?? this.session, onProgress },
     );
   }
+}
+
+export interface MeasureTextInput {
+  text?: string;
+  runs?: Array<{
+    text: string;
+    fontFamily: string;
+    fontSize: number;
+    fontWeight?: number;
+    italic?: boolean;
+    letterSpacing?: number;
+  }>;
+  fonts?: Array<{ family: string; path: string }>;
+  maxWidth?: number;
+  lineHeight?: number;
+  fontFamily?: string;
+  fontSize?: number;
+  fontWeight?: number;
+  italic?: boolean;
+  letterSpacing?: number;
+  maxLines?: number;
+  ellipsis?: string;
+}
+
+export interface FitTextInput {
+  text: string;
+  targetWidth: number;
+  targetHeight?: number;
+  minFontSize?: number;
+  maxFontSize?: number;
+  fonts?: Array<{ family: string; path: string }>;
+  fontFamily?: string;
+  fontWeight?: number;
+  italic?: boolean;
+  letterSpacing?: number;
+  lineHeightRatio?: number;
+  maxLines?: number;
+  ellipsis?: string;
+}
+
+export async function measureText(
+  opts: MeasureTextInput & { session?: FramexSession },
+): Promise<TextMetrics> {
+  const runs: TextRunSpec[] = (opts.runs ?? []).map((r) => ({
+    text: { kind: 'static', value: r.text },
+    font_family: r.fontFamily,
+    font_size: r.fontSize,
+    font_weight: r.fontWeight ?? 400,
+    italic: r.italic ?? false,
+    color: { kind: 'solid', color: { r: 255, g: 255, b: 255, a: 255 } },
+    background_color: null,
+    decoration: 'none',
+    letter_spacing: r.letterSpacing ?? 0,
+    stroke: null,
+  }));
+  return _invokeEngine<TextMetrics>(
+    {
+      op: 'measure_text',
+      fonts: (opts.fonts ?? []).map((f) => ({ family: f.family, path: path.resolve(f.path) })),
+      text: opts.text ?? '',
+      runs,
+      max_width: opts.maxWidth ?? null,
+      line_height: opts.lineHeight ?? null,
+      font_family: opts.fontFamily ?? 'sans-serif',
+      font_size: opts.fontSize ?? 32,
+      font_weight: opts.fontWeight ?? 400,
+      italic: opts.italic ?? false,
+      letter_spacing: opts.letterSpacing ?? 0,
+      max_lines: opts.maxLines ?? null,
+      ellipsis: opts.ellipsis ?? null,
+    },
+    { session: opts.session },
+  );
+}
+
+export async function fitText(
+  opts: FitTextInput & { session?: FramexSession },
+): Promise<FitTextResult> {
+  return _invokeEngine<FitTextResult>(
+    {
+      op: 'fit_text',
+      fonts: (opts.fonts ?? []).map((f) => ({ family: f.family, path: path.resolve(f.path) })),
+      text: opts.text,
+      target_width: opts.targetWidth,
+      target_height: opts.targetHeight ?? null,
+      min_font_size: opts.minFontSize ?? 8,
+      max_font_size: opts.maxFontSize ?? 256,
+      font_family: opts.fontFamily ?? 'sans-serif',
+      font_weight: opts.fontWeight ?? 400,
+      italic: opts.italic ?? false,
+      letter_spacing: opts.letterSpacing ?? 0,
+      line_height_ratio: opts.lineHeightRatio ?? null,
+      max_lines: opts.maxLines ?? null,
+      ellipsis: opts.ellipsis ?? null,
+    },
+    { session: opts.session },
+  );
 }
 
 export async function probe(opts: { session?: FramexSession } = {}): Promise<HostProbeReport> {

@@ -693,3 +693,132 @@ test('TypeScript SDK Multiplane 2.5D: preserve3d, card flip, DoF, and light25d',
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('TypeScript SDK M1: Taffy Flexbox & CSS Grid auto-layout, text extras, measureText/fitText, and inspectLayout', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-m1-'));
+  const session = new FramexSession();
+  try {
+    // 1. Standalone measureText & fitText
+    const m = await sdk.measureText({
+      text: 'Framex Native Taffy Layout Engine Headline',
+      fontSize: 28,
+      fontWeight: 700,
+      maxWidth: 160,
+      session,
+    });
+    assert.ok(m.line_count >= 2 && m.height > 40, `expected wrapped lines: ${JSON.stringify(m)}`);
+
+    const fitted = await sdk.fitText({
+      text: 'Auto-Fit Hero Headline',
+      targetWidth: 220,
+      minFontSize: 10,
+      maxFontSize: 96,
+      fontWeight: 700,
+      session,
+    });
+    assert.equal(fitted.fits, true);
+    assert.ok(fitted.font_size > 10 && fitted.metrics.max_intrinsic_width <= 220.5);
+
+    // 2. Flex + Grid composition with text decorations, highlight pill & ellipsis
+    const comp = new Composition({
+      id: 'TsM1Layout',
+      width: 640,
+      height: 360,
+      fps: 30,
+      totalFrames: 10,
+      background: '#0F172A',
+      session,
+    }).sequence(0, 10, (s) => {
+      s.flex(
+        {
+          id: 'root_flex',
+          x: 24,
+          y: 24,
+          width: 592,
+          height: 312,
+          direction: 'column',
+          padding: [16, 20],
+          gap: 14,
+          radius: 16,
+          fill: '#1E293B',
+        },
+        (f) => {
+          f.text({
+            id: 'hero_title',
+            text: 'Auto-Fit Hero Headline',
+            fontSize: fitted.font_size,
+            fontWeight: 700,
+            italic: true,
+            decoration: 'underline',
+            color: '#0F172A',
+            backgroundColor: '#FACC15',
+          });
+          f.grid(
+            {
+              id: 'kpi_grid',
+              width: '100%',
+              columns: 'repeat(2, 1fr)',
+              rows: '1fr 1fr',
+              gap: 12,
+              layout: { flexGrow: 1 },
+            },
+            (g) => {
+              g.rect({ id: 'card_span', fill: '#38BDF8', radius: 10, layout: { gridColumn: '1 / span 2' } });
+              g.rect({ id: 'card_l', fill: '#22C55E', radius: 10 });
+              g.rect({ id: 'card_r', fill: '#EC4899', radius: 10 });
+            },
+          );
+        },
+      );
+    });
+
+    await comp.validate();
+    const report = await comp.inspectLayout([0]);
+    assert.equal(report.frames.length, 1);
+    const nodes = report.frames[0]!.nodes;
+    const spanCard = nodes.find((n) => n.id === 'card_span')!;
+    const leftCard = nodes.find((n) => n.id === 'card_l')!;
+    const rightCard = nodes.find((n) => n.id === 'card_r')!;
+    assert.ok(spanCard.width > leftCard.width * 1.8, 'gridColumn span 2 must span both columns');
+    assert.ok(rightCard.x > leftCard.x + leftCard.width + 10, 'gap=12 must separate left and right grid cards');
+    assert.equal(report.frames[0]!.warnings.length, 0);
+
+    const stillOut = path.join(tmp, 'm1_layout.png');
+    const st = await comp.still(stillOut, { frame: 0 });
+    assert.ok(fs.existsSync(stillOut) && st.bytes > 1500);
+
+    // 3. Overflow & truncation diagnostic detection
+    const badComp = new Composition({
+      id: 'TsM1Diag',
+      width: 320,
+      height: 180,
+      fps: 30,
+      totalFrames: 4,
+      background: '#000000',
+      session,
+    }).sequence(0, 4, (s) => {
+      s.text({
+        id: 'trunc_lbl',
+        x: 10,
+        y: 10,
+        text: 'Very Long Headline That Exceeds Single Line Max Lines',
+        maxWidth: 120,
+        fontSize: 24,
+        maxLines: 1,
+        ellipsis: '...',
+      });
+      s.flex({ id: 'tiny_box', x: 10, y: 60, width: 80, height: 40 }, (f) => {
+        f.rect({ id: 'big_child', width: 120, height: 60, fill: '#FFF', layout: { flexShrink: 0 } });
+      });
+      s.rect({ id: 'off_rect', x: 300, y: 10, width: 60, height: 30, fill: '#F00' });
+    });
+    const diagRep = await badComp.inspectLayout([0]);
+    const codes = new Set(diagRep.frames[0]!.warnings.map((w) => w.code));
+    assert.ok(codes.has('TEXT_TRUNCATED'));
+    assert.ok(codes.has('CONTENT_OVERFLOW'));
+    assert.ok(codes.has('OUT_OF_CANVAS'));
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -252,15 +252,110 @@ export interface StrokeSpec {
 }
 
 export type TextAlign = 'left' | 'center' | 'right';
+export type TextDecoration = 'none' | 'underline' | 'line_through' | 'overline';
 export type FitMode = 'contain' | 'cover' | 'fill';
 export type VideoOverflow = 'hold' | 'loop' | 'transparent';
+
+export type LayoutDisplay = 'flex' | 'grid';
+export type FlexDirection = 'row' | 'column' | 'row_reverse' | 'column_reverse';
+export type FlexWrap = 'no_wrap' | 'wrap' | 'wrap_reverse';
+export type LayoutAlignItems =
+  | 'normal'
+  | 'start'
+  | 'end'
+  | 'flex_start'
+  | 'flex_end'
+  | 'center'
+  | 'baseline'
+  | 'stretch';
+export type LayoutAlignContent =
+  | 'normal'
+  | 'start'
+  | 'end'
+  | 'flex_start'
+  | 'flex_end'
+  | 'center'
+  | 'stretch'
+  | 'space_between'
+  | 'space_evenly'
+  | 'space_around';
+export type LayoutPosition = 'relative' | 'absolute';
+
+export type LayoutLength =
+  | { unit: 'auto' }
+  | { unit: 'px'; value: AnimatedNumber }
+  | { unit: 'percent'; value: AnimatedNumber };
+
+export interface LayoutEdges {
+  top?: LayoutLength;
+  right?: LayoutLength;
+  bottom?: LayoutLength;
+  left?: LayoutLength;
+}
+
+export type LayoutTrackMin =
+  | { unit: 'auto' }
+  | { unit: 'min_content' }
+  | { unit: 'max_content' }
+  | { unit: 'px'; value: number }
+  | { unit: 'percent'; value: number };
+
+export type LayoutTrackMax =
+  | { unit: 'auto' }
+  | { unit: 'min_content' }
+  | { unit: 'max_content' }
+  | { unit: 'px'; value: number }
+  | { unit: 'percent'; value: number }
+  | { unit: 'fr'; value: number };
+
+export type LayoutTrack =
+  | { unit: 'auto' }
+  | { unit: 'px'; value: number }
+  | { unit: 'percent'; value: number }
+  | { unit: 'fr'; value: number }
+  | { unit: 'min_content' }
+  | { unit: 'max_content' }
+  | { unit: 'min_max'; min: LayoutTrackMin; max: LayoutTrackMax };
+
+export type GridPlacementSpec =
+  | { kind: 'auto' }
+  | { kind: 'line'; index: number }
+  | { kind: 'span'; count: number };
+
+export interface GridLineSpec {
+  start?: GridPlacementSpec;
+  end?: GridPlacementSpec;
+}
+
+export interface LayoutItemSpec {
+  width?: LayoutLength;
+  height?: LayoutLength;
+  min_width?: LayoutLength;
+  max_width?: LayoutLength;
+  min_height?: LayoutLength;
+  max_height?: LayoutLength;
+  margin?: LayoutEdges;
+  flex_grow?: number;
+  flex_shrink?: number;
+  flex_basis?: LayoutLength;
+  align_self?: LayoutAlignItems | null;
+  justify_self?: LayoutAlignItems | null;
+  position?: LayoutPosition;
+  inset?: LayoutEdges;
+  aspect_ratio?: number | null;
+  grid_column?: GridLineSpec;
+  grid_row?: GridLineSpec;
+}
 
 export interface TextRunSpec {
   text: AnimatedString;
   font_family: string;
   font_size: number;
   font_weight?: number;
+  italic?: boolean;
   color: AnimatedColor;
+  background_color?: AnimatedColor | null;
+  decoration?: TextDecoration;
   letter_spacing?: number;
   stroke?: StrokeSpec | null;
 }
@@ -396,12 +491,16 @@ export type LayerKind =
       font_family?: string;
       font_size?: number;
       font_weight?: number;
+      italic?: boolean;
       color?: AnimatedColor;
+      background_color?: AnimatedColor | null;
+      decoration?: TextDecoration;
       align?: TextAlign;
       letter_spacing?: number;
       stroke?: StrokeSpec | null;
       shadow?: DropShadowSpec | null;
       max_lines?: number | null;
+      ellipsis?: string | null;
     }
   | {
       type: 'image';
@@ -457,6 +556,28 @@ export type LayerKind =
       playback_rate?: number;
       frame?: AnimatedNumber | null;
       overflow?: VideoOverflow;
+    }
+  | {
+      type: 'layout';
+      display?: LayoutDisplay;
+      width?: LayoutLength;
+      height?: LayoutLength;
+      padding?: LayoutEdges;
+      row_gap?: AnimatedNumber;
+      column_gap?: AnimatedNumber;
+      flex_direction?: FlexDirection;
+      flex_wrap?: FlexWrap;
+      justify_content?: LayoutAlignContent;
+      align_items?: LayoutAlignItems;
+      justify_items?: LayoutAlignItems;
+      align_content?: LayoutAlignContent;
+      grid_template_columns?: LayoutTrack[];
+      grid_template_rows?: LayoutTrack[];
+      radius?: AnimatedNumber;
+      fill?: PaintFill | null;
+      stroke?: StrokeSpec | null;
+      clip_content?: boolean;
+      children: LayerNode[];
     };
 
 export interface LayerNode {
@@ -472,6 +593,7 @@ export interface LayerNode {
   matte?: MatteSpec | null;
   motion_blur?: MotionBlurSpec | null;
   receive_light?: boolean;
+  layout?: LayoutItemSpec | null;
   kind: LayerKind;
 }
 
@@ -630,4 +752,46 @@ export interface RenderResult {
   elapsed_sec: number;
   fps: number;
   outputs: EncodedOutputInfo[];
+}
+
+export interface TextMetrics {
+  width: number;
+  height: number;
+  max_intrinsic_width: number;
+  min_intrinsic_width: number;
+  line_count: number;
+  did_exceed_max_lines: boolean;
+}
+
+export interface FitTextResult {
+  font_size: number;
+  metrics: TextMetrics;
+  fits: boolean;
+}
+
+export interface LayoutNodeRect {
+  id: string;
+  kind: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  clipped: boolean;
+}
+
+export interface LayoutWarning {
+  layer_id: string;
+  code: string;
+  message: string;
+  rect: [number, number, number, number];
+}
+
+export interface FrameLayoutReport {
+  frame: number;
+  nodes: LayoutNodeRect[];
+  warnings: LayoutWarning[];
+}
+
+export interface LayoutInspectResult {
+  frames: FrameLayoutReport[];
 }

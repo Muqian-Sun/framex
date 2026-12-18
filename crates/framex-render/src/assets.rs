@@ -491,6 +491,12 @@ pub fn validate_scene_sksl(scene: &SceneDocument) -> Vec<Diagnostic> {
                     walk_layer(ch, &format!("{path}.children[{i}]"), compiled, diags);
                 }
             }
+            LayerKind::Layout { fill, children, .. } => {
+                walk_fill(fill, &format!("{path}.fill"), compiled, diags);
+                for (i, ch) in children.iter().enumerate() {
+                    walk_layer(ch, &format!("{path}.children[{i}]"), compiled, diags);
+                }
+            }
             LayerKind::Rect { fill, .. }
             | LayerKind::Circle { fill, .. }
             | LayerKind::Polygon { fill, .. }

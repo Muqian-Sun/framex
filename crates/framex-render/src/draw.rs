@@ -12,7 +12,7 @@ use skia_safe::gpu::{Budgeted, DirectContext, Mipmapped};
 use skia_safe::runtime_effect::{ChildPtr, RuntimeShaderBuilder};
 use skia_safe::textlayout::{
     FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextAlign as SkTextAlign,
-    TextShadow, TextStyle,
+    TextDecoration as SkTextDecoration, TextShadow, TextStyle,
 };
 use skia_safe::vertices::VertexMode;
 use skia_safe::{
@@ -26,6 +26,7 @@ use skia_safe::{
 use crate::assets::{
     ArcBytes, AssetPool, CachedLayerEntry, DecodedVideoFrame, SharedRgbaImage, StoredImageAsset,
 };
+use crate::layout::{solve_layout_tree, ComputedLayoutBox, SolvedLayoutTree};
 use crate::lottie::LottieInstance;
 
 #[derive(Debug, Clone, Copy)]
@@ -233,7 +234,10 @@ struct TextRunCacheKey {
     font_family: String,
     font_size_bits: u32,
     font_weight: i32,
+    italic: bool,
     color: ColorRgba,
+    background_color: Option<ColorRgba>,
+    decoration: TextDecoration,
     letter_spacing_bits: u32,
     stroke: Option<StrokeCacheKey>,
 }
@@ -247,17 +251,41 @@ struct ParagraphCacheKey {
     font_family: String,
     font_size_bits: u32,
     font_weight: i32,
+    italic: bool,
     color: ColorRgba,
+    background_color: Option<ColorRgba>,
+    decoration: TextDecoration,
     align: u8,
     letter_spacing_bits: u32,
     stroke: Option<StrokeCacheKey>,
     shadow: Option<ShadowCacheKey>,
     max_lines: Option<usize>,
+    ellipsis: Option<String>,
 }
 
-struct CachedParagraph {
-    stroke: Option<Paragraph>,
-    fill: Paragraph,
+pub(crate) struct CachedParagraph {
+    pub(crate) stroke: Option<Paragraph>,
+    pub(crate) fill: Paragraph,
+}
+
+pub(crate) struct ParagraphParams<'a> {
+    pub text: &'a str,
+    pub runs: &'a [EvaluatedTextRun],
+    pub max_width: Option<f32>,
+    pub line_height: Option<f32>,
+    pub font_family: &'a str,
+    pub font_size: f32,
+    pub font_weight: i32,
+    pub italic: bool,
+    pub color: ColorRgba,
+    pub background_color: Option<ColorRgba>,
+    pub decoration: TextDecoration,
+    pub align: TextAlign,
+    pub letter_spacing: f32,
+    pub stroke: Option<&'a EvaluatedStroke>,
+    pub shadow: Option<&'a EvaluatedShadow>,
+    pub max_lines: Option<usize>,
+    pub ellipsis: Option<&'a str>,
 }
 
 /// Per-thread Skia resource cache (non-Send Skia handles derived from the Arc-shared AssetPool).
@@ -767,17 +795,33 @@ fn trim_skia_path(path: &Path, trim_start: f32, trim_end: f32, trim_offset: f32)
     pb.detach()
 }
 
-fn default_corner_pin_src(layer: &EvaluatedLayer, fctx: FrameDrawCtx, state: &mut ThreadDrawState) -> [Point; 4] {
+fn default_corner_pin_src(
+    layer: &EvaluatedLayer,
+    fctx: FrameDrawCtx,
+    state: &mut ThreadDrawState,
+    layout_size: Option<(f32, f32)>,
+) -> [Point; 4] {
     let rect = match &layer.kind {
         EvaluatedLayerKind::Rect { width, height, .. }
         | EvaluatedLayerKind::Image { width, height, .. }
         | EvaluatedLayerKind::ImageSequence { width, height, .. }
         | EvaluatedLayerKind::Video { width, height, .. }
-        | EvaluatedLayerKind::Lottie { width, height, .. } => Rect::from_wh(*width, *height),
-        EvaluatedLayerKind::Circle { radius, .. } => {
-            Rect::from_ltrb(-*radius, -*radius, *radius, *radius)
+        | EvaluatedLayerKind::Lottie { width, height, .. } => {
+            let (w, h) = layout_size.unwrap_or((*width, *height));
+            Rect::from_wh(w, h)
         }
-        _ => compute_layer_local_bounds(layer, state, 0.0)
+        EvaluatedLayerKind::Layout(_) => {
+            let (w, h) = layout_size.unwrap_or((fctx.scene_w as f32, fctx.scene_h as f32));
+            Rect::from_wh(w, h)
+        }
+        EvaluatedLayerKind::Circle { radius, .. } => {
+            if let Some((w, h)) = layout_size {
+                Rect::from_wh(w, h)
+            } else {
+                Rect::from_ltrb(-*radius, -*radius, *radius, *radius)
+            }
+        }
+        _ => compute_layer_local_bounds(layer, state, 0.0, layout_size)
             .unwrap_or_else(|| Rect::from_wh(fctx.scene_w as f32, fctx.scene_h as f32)),
     };
     [
@@ -788,7 +832,10 @@ fn default_corner_pin_src(layer: &EvaluatedLayer, fctx: FrameDrawCtx, state: &mu
     ]
 }
 
-fn fast_layer_sample_bounds(layer: &EvaluatedLayer) -> Rect {
+fn fast_layer_sample_bounds(layer: &EvaluatedLayer, layout_size: Option<(f32, f32)>) -> Rect {
+    if let Some((w, h)) = layout_size {
+        return Rect::from_wh(w, h);
+    }
     match &layer.kind {
         EvaluatedLayerKind::Rect { width, height, .. }
         | EvaluatedLayerKind::Image { width, height, .. }
@@ -858,8 +905,13 @@ fn fast_layer_sample_bounds(layer: &EvaluatedLayer) -> Rect {
 }
 
 /// Builds `(has_3d, model_rigid_without_persp, model_full_with_persp)` for a layer transform
-/// around 3D anchor `(anchor_x, anchor_y, anchor_z)`.
-fn build_layer_matrices(t: &EvaluatedTransform) -> (bool, Mat4, Mat4) {
+/// around 3D anchor `(anchor_x, anchor_y, anchor_z)` with an optional parent layout slot offset.
+fn build_layer_matrices_with_offset(
+    t: &EvaluatedTransform,
+    slot_offset: (f32, f32),
+) -> (bool, Mat4, Mat4) {
+    let tx = t.x + slot_offset.0;
+    let ty = t.y + slot_offset.1;
     let has_3d = t.perspective > 1e-2
         || t.rotate_x_deg.abs() > 1e-4
         || t.rotate_y_deg.abs() > 1e-4
@@ -870,7 +922,7 @@ fn build_layer_matrices(t: &EvaluatedTransform) -> (bool, Mat4, Mat4) {
         t.rotation_deg.abs() > 1e-4 || (t.scale_x - 1.0).abs() > 1e-4 || (t.scale_y - 1.0).abs() > 1e-4;
 
     if !has_3d && !has_skew && !has_2d {
-        let m = Mat4::translate(t.x, t.y, 0.0);
+        let m = Mat4::translate(tx, ty, 0.0);
         return (false, m, m);
     }
 
@@ -896,7 +948,7 @@ fn build_layer_matrices(t: &EvaluatedTransform) -> (bool, Mat4, Mat4) {
         inner = inner.mul(&Mat4::translate(-t.anchor_x, -t.anchor_y, -t.anchor_z));
     }
 
-    let pre = Mat4::translate(t.x + t.anchor_x, t.y + t.anchor_y, 0.0);
+    let pre = Mat4::translate(tx + t.anchor_x, ty + t.anchor_y, 0.0);
     let post_z = Mat4::translate(0.0, 0.0, t.z + t.anchor_z);
     let rigid = pre.mul(&post_z).mul(&inner);
     let full = if t.perspective > 1e-2 {
@@ -910,6 +962,7 @@ fn build_layer_matrices(t: &EvaluatedTransform) -> (bool, Mat4, Mat4) {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn apply_layer_matrix(
     canvas: &Canvas,
     layer: &EvaluatedLayer,
@@ -917,12 +970,14 @@ fn apply_layer_matrix(
     state: &mut ThreadDrawState,
     model_proj: &Mat4,
     layer_has_3d: bool,
+    slot_offset: (f32, f32),
+    layout_size: Option<(f32, f32)>,
 ) {
     let t = &layer.transform;
     if layer_has_3d {
         canvas.concat_44(&model_proj.to_m44());
     } else {
-        canvas.translate((t.x, t.y));
+        canvas.translate((t.x + slot_offset.0, t.y + slot_offset.1));
         let has_skew = t.skew_x_deg.abs() > 1e-4 || t.skew_y_deg.abs() > 1e-4;
         let has_2d = t.rotation_deg.abs() > 1e-4
             || (t.scale_x - 1.0).abs() > 1e-4
@@ -950,7 +1005,7 @@ fn apply_layer_matrix(
                 Point::new(s[2].x, s[2].y),
                 Point::new(s[3].x, s[3].y),
             ],
-            None => default_corner_pin_src(layer, fctx, state),
+            None => default_corner_pin_src(layer, fctx, state, layout_size),
         };
         let dst_pts = [
             Point::new(cp.dst[0].x, cp.dst[0].y),
@@ -1103,6 +1158,7 @@ fn draw_layers_ordered(
                 canvas,
                 layer,
                 fctx,
+                None,
                 assets,
                 state,
                 video_frames,
@@ -1114,8 +1170,8 @@ fn draw_layers_ordered(
 
     let mut order: Vec<(usize, f32)> = Vec::with_capacity(layers.len());
     for (idx, layer) in layers.iter().enumerate() {
-        let (_, rigid, _) = build_layer_matrices(&layer.transform);
-        let bounds = fast_layer_sample_bounds(layer);
+        let (_, rigid, _) = build_layer_matrices_with_offset(&layer.transform, (0.0, 0.0));
+        let bounds = fast_layer_sample_bounds(layer, None);
         let cx = (bounds.left + bounds.right) * 0.5;
         let cy = (bounds.top + bounds.bottom) * 0.5;
         let vm = fctx.cam_view.mul(&fctx.parent_rigid).mul(&rigid);
@@ -1136,6 +1192,7 @@ fn draw_layers_ordered(
             canvas,
             &layers[idx],
             fctx,
+            None,
             assets,
             state,
             video_frames,
@@ -1227,17 +1284,44 @@ fn draw_layer(
     canvas: &Canvas,
     layer: &EvaluatedLayer,
     fctx: FrameDrawCtx,
+    layout_slot: Option<(ComputedLayoutBox, Option<&SolvedLayoutTree>)>,
     assets: &AssetPool,
     state: &mut ThreadDrawState,
     video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
     mut gpu_ctx: Option<&mut DirectContext>,
 ) {
-    let (layer_has_3d, model_rigid, model_proj) = build_layer_matrices(&layer.transform);
+    // Solve any top-level Flexbox/Grid Layout subtree once so tight bounds, cache_key, and filters know exact dimensions.
+    let owned_tree = if layout_slot.is_none() {
+        if let EvaluatedLayerKind::Layout(container) = &layer.kind {
+            Some(solve_layout_tree(
+                layer,
+                container,
+                fctx.scene_w as f32,
+                fctx.scene_h as f32,
+                state,
+                assets,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let active_tree: Option<&SolvedLayoutTree> = layout_slot
+        .and_then(|(_, st)| st)
+        .or(owned_tree.as_ref());
+    let layout_size: Option<(f32, f32)> = layout_slot
+        .map(|(b, _)| (b.width, b.height))
+        .or_else(|| active_tree.map(|t| (t.root.width, t.root.height)));
+    let slot_offset: (f32, f32) = layout_slot.map(|(b, _)| (b.x, b.y)).unwrap_or((0.0, 0.0));
+
+    let (layer_has_3d, model_rigid, model_proj) =
+        build_layer_matrices_with_offset(&layer.transform, slot_offset);
     let any_3d = fctx.cam_has_3d || layer_has_3d;
     let combined_rigid = fctx.cam_view.mul(&fctx.parent_rigid).mul(&model_rigid);
     let combined_proj = fctx.cam_proj.mul(&fctx.parent_proj).mul(&model_proj);
 
-    let bounds = fast_layer_sample_bounds(layer);
+    let bounds = fast_layer_sample_bounds(layer, layout_size);
     let cx = (bounds.left + bounds.right) * 0.5;
     let cy = (bounds.top + bounds.bottom) * 0.5;
 
@@ -1342,7 +1426,16 @@ fn draw_layer(
     };
 
     canvas.save();
-    apply_layer_matrix(canvas, layer, child_fctx, state, &model_proj, layer_has_3d);
+    apply_layer_matrix(
+        canvas,
+        layer,
+        child_fctx,
+        state,
+        &model_proj,
+        layer_has_3d,
+        slot_offset,
+        layout_size,
+    );
 
     // Check cross-thread shared LRU cacheLayer first (baked in local space at tight bounds,
     // preserving both this layer's animated transform and any parent Group transform!)
@@ -1358,7 +1451,7 @@ fn draw_layer(
                 // Compute tight local bounds so small cached cards/badges allocate tiny bitmaps
                 // instead of full 31.6 MB 4K canvases. Bake camera-independent content cleanly;
                 // dynamic DoF blur and 2.5D lighting are applied at draw time below.
-                let bounds = compute_layer_local_bounds(layer, state, 0.0).filter(|b| {
+                let bounds = compute_layer_local_bounds(layer, state, 0.0, layout_size).filter(|b| {
                     let bw = b.width();
                     let bh = b.height();
                     bw > 0.0
@@ -1397,6 +1490,8 @@ fn draw_layer(
                         BlendMode::SrcOver,
                         0.0,
                         None,
+                        layout_size,
+                        active_tree,
                         assets,
                         state,
                         video_frames,
@@ -1459,6 +1554,8 @@ fn draw_layer(
         layer.blend_mode,
         dof_blur,
         light_filter,
+        layout_size,
+        active_tree,
         assets,
         state,
         video_frames,
@@ -1490,6 +1587,8 @@ fn draw_layer_with_matte(
     effective_blend: BlendMode,
     dof_blur: f32,
     light_filter: Option<ColorFilter>,
+    layout_size: Option<(f32, f32)>,
+    solved_tree: Option<&SolvedLayoutTree>,
     assets: &AssetPool,
     state: &mut ThreadDrawState,
     video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
@@ -1504,6 +1603,8 @@ fn draw_layer_with_matte(
             effective_blend,
             dof_blur,
             light_filter,
+            layout_size,
+            solved_tree,
             assets,
             state,
             video_frames,
@@ -1516,7 +1617,7 @@ fn draw_layer_with_matte(
     // outer blend mode leaves transparent source pixels as a no-op (avoids allocating 2x full-4K
     // 31.6 MB offscreen surfaces for small matted cards/badges!).
     let matte_bounds = if blend_preserves_transparent_src(effective_blend) {
-        compute_layer_local_bounds(layer, state, dof_blur)
+        compute_layer_local_bounds(layer, state, dof_blur, layout_size)
     } else {
         None
     };
@@ -1540,6 +1641,8 @@ fn draw_layer_with_matte(
         BlendMode::SrcOver,
         dof_blur,
         light_filter,
+        layout_size,
+        solved_tree,
         assets,
         state,
         video_frames,
@@ -1569,31 +1672,46 @@ fn draw_layer_with_matte(
     };
     canvas.save_layer(&matte_rec);
     if let Some(ml) = &matte.layer {
-        draw_layer(canvas, ml, fctx, assets, state, video_frames, gpu_ctx);
+        draw_layer(canvas, ml, fctx, None, assets, state, video_frames, gpu_ctx);
     }
     canvas.restore(); // composites matte into host layer
     canvas.restore(); // composites matted host layer into scene
 }
 
-fn compute_layer_local_bounds(
+pub(crate) fn compute_layer_local_bounds(
     layer: &EvaluatedLayer,
     state: &mut ThreadDrawState,
     extra_blur: f32,
+    layout_size: Option<(f32, f32)>,
 ) -> Option<Rect> {
     let stroke_pad = |s: &Option<EvaluatedStroke>| s.as_ref().map_or(0.0, |st| st.width * 0.5 + 2.0);
     let mut base = match &layer.kind {
         EvaluatedLayerKind::Rect { width, height, stroke, .. } => {
+            let (w, h) = layout_size.unwrap_or((*width, *height));
             let p = stroke_pad(stroke);
-            Rect::from_ltrb(-p, -p, *width + p, *height + p)
+            Rect::from_ltrb(-p, -p, w + p, h + p)
+        }
+        EvaluatedLayerKind::Layout(c) => {
+            let (w, h) = layout_size?;
+            let p = stroke_pad(&c.stroke);
+            Rect::from_ltrb(-p, -p, w + p, h + p)
         }
         EvaluatedLayerKind::Circle { radius, stroke, .. } => {
-            let r = *radius + stroke_pad(stroke);
-            Rect::from_ltrb(-r, -r, r, r)
+            let p = stroke_pad(stroke);
+            if let Some((w, h)) = layout_size {
+                Rect::from_ltrb(-p, -p, w + p, h + p)
+            } else {
+                let r = *radius + p;
+                Rect::from_ltrb(-r, -r, r, r)
+            }
         }
         EvaluatedLayerKind::Image { width, height, .. }
         | EvaluatedLayerKind::ImageSequence { width, height, .. }
         | EvaluatedLayerKind::Video { width, height, .. }
-        | EvaluatedLayerKind::Lottie { width, height, .. } => Rect::from_wh(*width, *height),
+        | EvaluatedLayerKind::Lottie { width, height, .. } => {
+            let (w, h) = layout_size.unwrap_or((*width, *height));
+            Rect::from_wh(w, h)
+        }
         EvaluatedLayerKind::MeshWarp { mesh, .. } => {
             let pts: &[Point2] = match mesh {
                 EvaluatedMeshWarpMode::CoonsPatch { cubics, .. } => cubics.as_slice(),
@@ -1645,33 +1763,44 @@ fn compute_layer_local_bounds(
             font_family,
             font_size,
             font_weight,
+            italic,
             color,
+            background_color,
+            decoration,
             align,
             letter_spacing,
             stroke,
             shadow,
             max_lines,
+            ellipsis,
         } => {
-            if max_width.is_none() && *align != TextAlign::Left {
+            let eff_mw = layout_size.map(|s| s.0.max(1.0)).or(*max_width);
+            if eff_mw.is_none() && *align != TextAlign::Left {
                 return None;
             }
             let cached = get_or_build_paragraph(
                 state,
-                text,
-                runs,
-                *max_width,
-                *line_height,
-                font_family,
-                *font_size,
-                *font_weight,
-                *color,
-                *align,
-                *letter_spacing,
-                stroke.as_ref(),
-                shadow.as_ref(),
-                *max_lines,
+                &ParagraphParams {
+                    text,
+                    runs,
+                    max_width: eff_mw,
+                    line_height: *line_height,
+                    font_family,
+                    font_size: *font_size,
+                    font_weight: *font_weight,
+                    italic: *italic,
+                    color: *color,
+                    background_color: *background_color,
+                    decoration: *decoration,
+                    align: *align,
+                    letter_spacing: *letter_spacing,
+                    stroke: stroke.as_ref(),
+                    shadow: shadow.as_ref(),
+                    max_lines: *max_lines,
+                    ellipsis: ellipsis.as_deref(),
+                },
             );
-            let w = max_width
+            let w = eff_mw
                 .unwrap_or_else(|| cached.fill.max_intrinsic_width())
                 .max(cached.fill.longest_line())
                 .ceil()
@@ -1725,6 +1854,8 @@ fn draw_layer_local_content(
     effective_blend: BlendMode,
     dof_blur: f32,
     light_filter: Option<ColorFilter>,
+    layout_size: Option<(f32, f32)>,
+    solved_tree: Option<&SolvedLayoutTree>,
     assets: &AssetPool,
     state: &mut ThreadDrawState,
     video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
@@ -1830,7 +1961,8 @@ fn draw_layer_local_content(
             }
             match &layer.kind {
                 EvaluatedLayerKind::Rect { width, height, radius, .. } => {
-                    let rect = Rect::from_xywh(sh.offset_x, sh.offset_y, *width, *height);
+                    let (w, h) = layout_size.unwrap_or((*width, *height));
+                    let rect = Rect::from_xywh(sh.offset_x, sh.offset_y, w, h);
                     if *radius > 0.0 {
                         canvas.draw_rrect(RRect::new_rect_xy(rect, *radius, *radius), &sp);
                     } else {
@@ -1838,7 +1970,12 @@ fn draw_layer_local_content(
                     }
                 }
                 EvaluatedLayerKind::Circle { radius, .. } => {
-                    canvas.draw_circle((sh.offset_x, sh.offset_y), *radius, &sp);
+                    if let Some((lw, lh)) = layout_size {
+                        let r = if *radius > 0.0 { *radius } else { lw.min(lh) * 0.5 };
+                        canvas.draw_circle((lw * 0.5 + sh.offset_x, lh * 0.5 + sh.offset_y), r, &sp);
+                    } else {
+                        canvas.draw_circle((sh.offset_x, sh.offset_y), *radius, &sp);
+                    }
                 }
                 _ => {}
             }
@@ -1858,7 +1995,7 @@ fn draw_layer_local_content(
         } | EvaluatedLayerKind::MeshWarp { .. }
     );
     let tight_bounds = if needs_save_layer || needs_bounds_for_fill {
-        compute_layer_local_bounds(layer, state, dof_blur)
+        compute_layer_local_bounds(layer, state, dof_blur, layout_size)
     } else {
         None
     };
@@ -1950,11 +2087,12 @@ fn draw_layer_local_content(
             fill,
             stroke,
         } => {
-            let rect = Rect::from_wh(*width, *height);
+            let (w, h) = layout_size.unwrap_or((*width, *height));
+            let rect = Rect::from_wh(w, h);
             if *radius > 0.0 {
                 let rr = RRect::new_rect_xy(rect, *radius, *radius);
                 if let Some(f) = fill {
-                    let p = make_fill_paint(f, fctx, *width, *height, state);
+                    let p = make_fill_paint(f, fctx, w, h, state);
                     canvas.draw_rrect(rr, &p);
                 }
                 if let Some(s) = stroke.as_ref().and_then(make_stroke_paint) {
@@ -1962,7 +2100,7 @@ fn draw_layer_local_content(
                 }
             } else {
                 if let Some(f) = fill {
-                    let p = make_fill_paint(f, fctx, *width, *height, state);
+                    let p = make_fill_paint(f, fctx, w, h, state);
                     canvas.draw_rect(rect, &p);
                 }
                 if let Some(s) = stroke.as_ref().and_then(make_stroke_paint) {
@@ -1975,13 +2113,19 @@ fn draw_layer_local_content(
             fill,
             stroke,
         } => {
+            let (cx, cy, r) = if let Some((lw, lh)) = layout_size {
+                let eff_r = if *radius > 0.0 { *radius } else { lw.min(lh) * 0.5 };
+                (lw * 0.5, lh * 0.5, eff_r)
+            } else {
+                (0.0, 0.0, *radius)
+            };
             if let Some(f) = fill {
-                let d = (*radius * 2.0).max(1.0);
+                let d = (r * 2.0).max(1.0);
                 let p = make_fill_paint(f, fctx, d, d, state);
-                canvas.draw_circle((0.0, 0.0), *radius, &p);
+                canvas.draw_circle((cx, cy), r, &p);
             }
             if let Some(s) = stroke.as_ref().and_then(make_stroke_paint) {
-                canvas.draw_circle((0.0, 0.0), *radius, &s);
+                canvas.draw_circle((cx, cy), r, &s);
             }
         }
         EvaluatedLayerKind::Polygon {
@@ -2033,28 +2177,39 @@ fn draw_layer_local_content(
             font_family,
             font_size,
             font_weight,
+            italic,
             color,
+            background_color,
+            decoration,
             align,
             letter_spacing,
             stroke,
             shadow,
             max_lines,
+            ellipsis,
         } => {
+            let eff_mw = layout_size.map(|s| s.0.max(1.0)).or(*max_width);
             let cached = get_or_build_paragraph(
                 state,
-                text,
-                runs,
-                *max_width,
-                *line_height,
-                font_family,
-                *font_size,
-                *font_weight,
-                *color,
-                *align,
-                *letter_spacing,
-                stroke.as_ref(),
-                shadow.as_ref(),
-                *max_lines,
+                &ParagraphParams {
+                    text,
+                    runs,
+                    max_width: eff_mw,
+                    line_height: *line_height,
+                    font_family,
+                    font_size: *font_size,
+                    font_weight: *font_weight,
+                    italic: *italic,
+                    color: *color,
+                    background_color: *background_color,
+                    decoration: *decoration,
+                    align: *align,
+                    letter_spacing: *letter_spacing,
+                    stroke: stroke.as_ref(),
+                    shadow: shadow.as_ref(),
+                    max_lines: *max_lines,
+                    ellipsis: ellipsis.as_deref(),
+                },
             );
             if let Some(stroke_para) = &cached.stroke {
                 stroke_para.paint(canvas, (0.0, 0.0));
@@ -2070,8 +2225,9 @@ fn draw_layer_local_content(
             src_rect,
             sprite_sheet,
         } => {
+            let (w, h) = layout_size.unwrap_or((*width, *height));
             canvas.save();
-            let rect = Rect::from_wh(*width, *height);
+            let rect = Rect::from_wh(w, h);
             if *radius > 0.0 {
                 canvas.clip_rrect(RRect::new_rect_xy(rect, *radius, *radius), ClipOp::Intersect, true);
             } else {
@@ -2079,9 +2235,9 @@ fn draw_layer_local_content(
             }
             if let Some(img) = state.raster_images.get(asset_id) {
                 let crop = resolve_image_src_rect(img, src_rect.as_ref(), sprite_sheet.as_ref());
-                draw_fitted_image(canvas, img, *width, *height, *fit, crop);
+                draw_fitted_image(canvas, img, w, h, *fit, crop);
             } else if let Some(dom) = state.get_svg_dom(asset_id, assets) {
-                dom.set_container_size(Size::new(*width, *height));
+                dom.set_container_size(Size::new(w, h));
                 dom.render(canvas);
             }
             canvas.restore();
@@ -2095,6 +2251,7 @@ fn draw_layer_local_content(
             frame_index,
             src_rect,
         } => {
+            let (w, h) = layout_size.unwrap_or((*width, *height));
             if let Some(idx) = *frame_index {
                 if let Some(img) = state.get_or_load_sequence_image(
                     asset_id,
@@ -2103,7 +2260,7 @@ fn draw_layer_local_content(
                     gpu_ctx.as_deref_mut(),
                 ) {
                     canvas.save();
-                    let rect = Rect::from_wh(*width, *height);
+                    let rect = Rect::from_wh(w, h);
                     if *radius > 0.0 {
                         canvas.clip_rrect(
                             RRect::new_rect_xy(rect, *radius, *radius),
@@ -2114,7 +2271,7 @@ fn draw_layer_local_content(
                         canvas.clip_rect(rect, ClipOp::Intersect, true);
                     }
                     let crop = resolve_image_src_rect(&img, src_rect.as_ref(), None);
-                    draw_fitted_image(canvas, &img, *width, *height, *fit, crop);
+                    draw_fitted_image(canvas, &img, w, h, *fit, crop);
                     canvas.restore();
                 }
             }
@@ -2128,6 +2285,7 @@ fn draw_layer_local_content(
             source_time_sec,
             overflow,
         } => {
+            let (w, h) = layout_size.unwrap_or((*width, *height));
             let key = VideoFrameKey::new(asset_id.clone(), *source_time_sec, *overflow);
             if let Some(vf) = video_frames.get(&key) {
                 let info = ImageInfo::new(
@@ -2139,7 +2297,7 @@ fn draw_layer_local_content(
                 let data = Data::new_with_owner(ArcBytes(Arc::clone(&vf.rgba)));
                 if let Some(img) = skia_safe::images::raster_from_data(&info, data, (vf.width as usize) * 4) {
                     canvas.save();
-                    let rect = Rect::from_wh(*width, *height);
+                    let rect = Rect::from_wh(w, h);
                     if *radius > 0.0 {
                         canvas.clip_rrect(
                             RRect::new_rect_xy(rect, *radius, *radius),
@@ -2149,7 +2307,7 @@ fn draw_layer_local_content(
                     } else {
                         canvas.clip_rect(rect, ClipOp::Intersect, true);
                     }
-                    draw_fitted_image(canvas, &img, *width, *height, *fit, None);
+                    draw_fitted_image(canvas, &img, w, h, *fit, None);
                     canvas.restore();
                 }
             }
@@ -2184,25 +2342,26 @@ fn draw_layer_local_content(
             explicit_frame,
             overflow,
         } => {
-            if *width > 0.0 && *height > 0.0 {
+            let (w, h) = layout_size.unwrap_or((*width, *height));
+            if w > 0.0 && h > 0.0 {
                 if let Some(inst) = state.get_lottie(asset_id, assets) {
                     if let Some(lottie_frame) =
                         inst.resolve_frame(*source_time_sec, *explicit_frame, *overflow)
                     {
                         let (tw, th) = match fit {
                             FitMode::Fill => (
-                                (*width * fctx.scale).ceil().clamp(1.0, 4096.0) as u32,
-                                (*height * fctx.scale).ceil().clamp(1.0, 4096.0) as u32,
+                                (w * fctx.scale).ceil().clamp(1.0, 4096.0) as u32,
+                                (h * fctx.scale).ceil().clamp(1.0, 4096.0) as u32,
                             ),
                             FitMode::Contain => {
-                                let s = (*width / inst.nat_w).min(*height / inst.nat_h) * fctx.scale;
+                                let s = (w / inst.nat_w).min(h / inst.nat_h) * fctx.scale;
                                 (
                                     (inst.nat_w * s).ceil().clamp(1.0, 4096.0) as u32,
                                     (inst.nat_h * s).ceil().clamp(1.0, 4096.0) as u32,
                                 )
                             }
                             FitMode::Cover => {
-                                let s = (*width / inst.nat_w).max(*height / inst.nat_h) * fctx.scale;
+                                let s = (w / inst.nat_w).max(h / inst.nat_h) * fctx.scale;
                                 (
                                     (inst.nat_w * s).ceil().clamp(1.0, 4096.0) as u32,
                                     (inst.nat_h * s).ceil().clamp(1.0, 4096.0) as u32,
@@ -2213,7 +2372,7 @@ fn draw_layer_local_content(
                             inst.render_to_image_gpu(tw, th, lottie_frame, gpu_ctx.as_deref_mut())
                         {
                             canvas.save();
-                            let rect = Rect::from_wh(*width, *height);
+                            let rect = Rect::from_wh(w, h);
                             if *radius > 0.0 {
                                 canvas.clip_rrect(
                                     RRect::new_rect_xy(rect, *radius, *radius),
@@ -2223,10 +2382,64 @@ fn draw_layer_local_content(
                             } else {
                                 canvas.clip_rect(rect, ClipOp::Intersect, true);
                             }
-                            draw_fitted_image(canvas, &img, *width, *height, *fit, None);
+                            draw_fitted_image(canvas, &img, w, h, *fit, None);
                             canvas.restore();
                         }
                     }
+                }
+            }
+        }
+        EvaluatedLayerKind::Layout(container) => {
+            if let Some(tree) = solved_tree {
+                let (w, h) = (tree.root.width, tree.root.height);
+                let rect = Rect::from_wh(w, h);
+                if container.radius > 0.0 {
+                    let rr = RRect::new_rect_xy(rect, container.radius, container.radius);
+                    if let Some(f) = &container.fill {
+                        let p = make_fill_paint(f, fctx, w.max(1.0), h.max(1.0), state);
+                        canvas.draw_rrect(rr, &p);
+                    }
+                    if let Some(s) = container.stroke.as_ref().and_then(make_stroke_paint) {
+                        canvas.draw_rrect(rr, &s);
+                    }
+                } else {
+                    if let Some(f) = &container.fill {
+                        let p = make_fill_paint(f, fctx, w.max(1.0), h.max(1.0), state);
+                        canvas.draw_rect(rect, &p);
+                    }
+                    if let Some(s) = container.stroke.as_ref().and_then(make_stroke_paint) {
+                        canvas.draw_rect(rect, &s);
+                    }
+                }
+
+                if container.clip_content {
+                    canvas.save();
+                    if container.radius > 0.0 {
+                        canvas.clip_rrect(
+                            RRect::new_rect_xy(rect, container.radius, container.radius),
+                            ClipOp::Intersect,
+                            true,
+                        );
+                    } else {
+                        canvas.clip_rect(rect, ClipOp::Intersect, true);
+                    }
+                }
+
+                for (child, child_solved) in container.children.iter().zip(&tree.children) {
+                    draw_layer(
+                        canvas,
+                        child,
+                        fctx,
+                        Some((child_solved.rect, child_solved.subtree.as_ref())),
+                        assets,
+                        state,
+                        video_frames,
+                        gpu_ctx.as_deref_mut(),
+                    );
+                }
+
+                if container.clip_content {
+                    canvas.restore();
                 }
             }
         }
@@ -2438,132 +2651,178 @@ fn draw_fitted_image(
     canvas.draw_image_rect_with_sampling_options(img, src_arg, dst, sampling, &Paint::default());
 }
 
-#[allow(clippy::too_many_arguments)]
-fn get_or_build_paragraph<'a>(
+fn to_sk_decoration(dec: TextDecoration) -> SkTextDecoration {
+    match dec {
+        TextDecoration::None => SkTextDecoration::NO_DECORATION,
+        TextDecoration::Underline => SkTextDecoration::UNDERLINE,
+        TextDecoration::LineThrough => SkTextDecoration::LINE_THROUGH,
+        TextDecoration::Overline => SkTextDecoration::OVERLINE,
+    }
+}
+
+pub(crate) fn get_or_build_paragraph<'a>(
     state: &'a mut ThreadDrawState,
-    text: &str,
-    runs: &[EvaluatedTextRun],
-    max_width: Option<f32>,
-    line_height: Option<f32>,
-    font_family: &str,
-    font_size: f32,
-    font_weight: i32,
-    color: ColorRgba,
-    align: TextAlign,
-    letter_spacing: f32,
-    stroke: Option<&EvaluatedStroke>,
-    shadow: Option<&EvaluatedShadow>,
-    max_lines: Option<usize>,
+    params: &ParagraphParams<'_>,
 ) -> &'a CachedParagraph {
     let key = ParagraphCacheKey {
-        text: text.to_string(),
-        runs: runs
+        text: params.text.to_string(),
+        runs: params
+            .runs
             .iter()
             .map(|r| TextRunCacheKey {
                 text: r.text.clone(),
                 font_family: r.font_family.clone(),
                 font_size_bits: r.font_size.to_bits(),
                 font_weight: r.font_weight,
+                italic: r.italic,
                 color: r.color,
+                background_color: r.background_color,
+                decoration: r.decoration,
                 letter_spacing_bits: r.letter_spacing.to_bits(),
                 stroke: r.stroke.as_ref().map(StrokeCacheKey::from_eval),
             })
             .collect(),
-        max_width_bits: max_width.map(f32::to_bits),
-        line_height_bits: line_height.map(f32::to_bits),
-        font_family: font_family.to_string(),
-        font_size_bits: font_size.to_bits(),
-        font_weight,
-        color,
-        align: match align {
+        max_width_bits: params.max_width.map(f32::to_bits),
+        line_height_bits: params.line_height.map(f32::to_bits),
+        font_family: params.font_family.to_string(),
+        font_size_bits: params.font_size.to_bits(),
+        font_weight: params.font_weight,
+        italic: params.italic,
+        color: params.color,
+        background_color: params.background_color,
+        decoration: params.decoration,
+        align: match params.align {
             TextAlign::Left => 0,
             TextAlign::Center => 1,
             TextAlign::Right => 2,
         },
-        letter_spacing_bits: letter_spacing.to_bits(),
-        stroke: stroke.map(StrokeCacheKey::from_eval),
-        shadow: shadow.map(ShadowCacheKey::from_eval),
-        max_lines,
+        letter_spacing_bits: params.letter_spacing.to_bits(),
+        stroke: params.stroke.map(StrokeCacheKey::from_eval),
+        shadow: params.shadow.map(ShadowCacheKey::from_eval),
+        max_lines: params.max_lines,
+        ellipsis: params.ellipsis.map(str::to_string),
     };
 
     if !state.paragraphs.contains(&key) {
-        let built = build_cached_paragraph(
-            &state.font_collection,
-            text,
-            runs,
-            max_width,
-            line_height,
-            font_family,
-            font_size,
-            font_weight,
-            color,
-            align,
-            letter_spacing,
-            stroke,
-            shadow,
-            max_lines,
-        );
+        let built = build_cached_paragraph(&state.font_collection, params);
         state.paragraphs.put(key.clone(), built);
     }
     state.paragraphs.get(&key).expect("paragraph inserted")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_cached_paragraph(
+pub(crate) fn build_paragraph_for_measure(
     fc: &FontCollection,
-    text: &str,
-    runs: &[EvaluatedTextRun],
-    max_width: Option<f32>,
-    line_height: Option<f32>,
-    font_family: &str,
-    font_size: f32,
-    font_weight: i32,
-    color: ColorRgba,
-    align: TextAlign,
-    letter_spacing: f32,
-    stroke: Option<&EvaluatedStroke>,
-    shadow: Option<&EvaluatedShadow>,
-    max_lines: Option<usize>,
-) -> CachedParagraph {
-    let layout_width = max_width.unwrap_or(10_000.0);
+    params: &ParagraphParams<'_>,
+) -> Paragraph {
+    build_paragraph_pass(fc, params, false)
+}
 
-    let build_paragraph = |stroke_pass: bool| {
-        let mut pstyle = ParagraphStyle::new();
-        pstyle.set_text_align(match align {
-            TextAlign::Left => SkTextAlign::Left,
-            TextAlign::Center => SkTextAlign::Center,
-            TextAlign::Right => SkTextAlign::Right,
-        });
-        if let Some(ml) = max_lines {
-            pstyle.set_max_lines(Some(ml));
+fn build_paragraph_pass(
+    fc: &FontCollection,
+    params: &ParagraphParams<'_>,
+    stroke_pass: bool,
+) -> Paragraph {
+    let layout_width = params.max_width.unwrap_or(10_000.0);
+    let mut pstyle = ParagraphStyle::new();
+    pstyle.set_text_align(match params.align {
+        TextAlign::Left => SkTextAlign::Left,
+        TextAlign::Center => SkTextAlign::Center,
+        TextAlign::Right => SkTextAlign::Right,
+    });
+    if let Some(ml) = params.max_lines {
+        pstyle.set_max_lines(Some(ml));
+    }
+    if let Some(el) = params.ellipsis {
+        pstyle.set_ellipsis(el);
+    }
+
+    let mut builder = ParagraphBuilder::new(&pstyle, fc);
+    if params.runs.is_empty() {
+        let mut ts = TextStyle::new();
+        ts.set_font_families(&[params.font_family]);
+        ts.set_font_size(params.font_size);
+        ts.set_font_style(FontStyle::new(
+            Weight::from(params.font_weight),
+            Width::NORMAL,
+            if params.italic {
+                Slant::Italic
+            } else {
+                Slant::Upright
+            },
+        ));
+        if params.letter_spacing.abs() > 1e-4 {
+            ts.set_letter_spacing(params.letter_spacing);
         }
-
-        let mut builder = ParagraphBuilder::new(&pstyle, fc);
-        if runs.is_empty() {
-            let mut ts = TextStyle::new();
-            ts.set_font_families(&[font_family]);
-            ts.set_font_size(font_size);
-            ts.set_font_style(FontStyle::new(
-                Weight::from(font_weight),
-                Width::NORMAL,
-                Slant::Upright,
-            ));
-            if letter_spacing.abs() > 1e-4 {
-                ts.set_letter_spacing(letter_spacing);
+        if let Some(lh) = params.line_height {
+            ts.set_height(lh / params.font_size.max(1.0));
+            ts.set_height_override(true);
+        }
+        if stroke_pass {
+            if let Some(sp) = params.stroke.and_then(make_stroke_paint) {
+                ts.set_foreground_paint(&sp);
+            } else {
+                ts.set_color(Color::TRANSPARENT);
             }
-            if let Some(lh) = line_height {
-                ts.set_height(lh / font_size.max(1.0));
+        } else {
+            ts.set_color(to_sk_color(params.color));
+            if params.decoration != TextDecoration::None {
+                ts.set_decoration_type(to_sk_decoration(params.decoration));
+                ts.set_decoration_color(to_sk_color(params.color));
+            }
+            if let Some(bg) = params.background_color {
+                let mut bg_paint = Paint::default();
+                bg_paint.set_color(to_sk_color(bg));
+                ts.set_background_paint(&bg_paint);
+            }
+            if let Some(sh) = params.shadow {
+                ts.add_shadow(TextShadow::new(
+                    to_sk_color(sh.color),
+                    (sh.offset_x, sh.offset_y),
+                    sh.blur as f64,
+                ));
+            }
+        }
+        builder.push_style(&ts);
+        builder.add_text(params.text);
+    } else {
+        for r in params.runs {
+            let mut ts = TextStyle::new();
+            ts.set_font_families(&[r.font_family.as_str()]);
+            ts.set_font_size(r.font_size);
+            ts.set_font_style(FontStyle::new(
+                Weight::from(r.font_weight),
+                Width::NORMAL,
+                if r.italic {
+                    Slant::Italic
+                } else {
+                    Slant::Upright
+                },
+            ));
+            if r.letter_spacing.abs() > 1e-4 {
+                ts.set_letter_spacing(r.letter_spacing);
+            }
+            if let Some(lh) = params.line_height {
+                ts.set_height(lh / r.font_size.max(1.0));
                 ts.set_height_override(true);
             }
             if stroke_pass {
-                if let Some(sp) = stroke.and_then(make_stroke_paint) {
+                if let Some(sp) = r.stroke.as_ref().and_then(make_stroke_paint) {
                     ts.set_foreground_paint(&sp);
                 } else {
                     ts.set_color(Color::TRANSPARENT);
                 }
             } else {
-                ts.set_color(to_sk_color(color));
-                if let Some(sh) = shadow {
+                ts.set_color(to_sk_color(r.color));
+                if r.decoration != TextDecoration::None {
+                    ts.set_decoration_type(to_sk_decoration(r.decoration));
+                    ts.set_decoration_color(to_sk_color(r.color));
+                }
+                if let Some(bg) = r.background_color {
+                    let mut bg_paint = Paint::default();
+                    bg_paint.set_color(to_sk_color(bg));
+                    ts.set_background_paint(&bg_paint);
+                }
+                if let Some(sh) = params.shadow {
                     ts.add_shadow(TextShadow::new(
                         to_sk_color(sh.color),
                         (sh.offset_x, sh.offset_y),
@@ -2572,53 +2831,23 @@ fn build_cached_paragraph(
                 }
             }
             builder.push_style(&ts);
-            builder.add_text(text);
-        } else {
-            for r in runs {
-                let mut ts = TextStyle::new();
-                ts.set_font_families(&[r.font_family.as_str()]);
-                ts.set_font_size(r.font_size);
-                ts.set_font_style(FontStyle::new(
-                    Weight::from(r.font_weight),
-                    Width::NORMAL,
-                    Slant::Upright,
-                ));
-                if r.letter_spacing.abs() > 1e-4 {
-                    ts.set_letter_spacing(r.letter_spacing);
-                }
-                if let Some(lh) = line_height {
-                    ts.set_height(lh / r.font_size.max(1.0));
-                    ts.set_height_override(true);
-                }
-                if stroke_pass {
-                    if let Some(sp) = r.stroke.as_ref().and_then(make_stroke_paint) {
-                        ts.set_foreground_paint(&sp);
-                    } else {
-                        ts.set_color(Color::TRANSPARENT);
-                    }
-                } else {
-                    ts.set_color(to_sk_color(r.color));
-                    if let Some(sh) = shadow {
-                        ts.add_shadow(TextShadow::new(
-                            to_sk_color(sh.color),
-                            (sh.offset_x, sh.offset_y),
-                            sh.blur as f64,
-                        ));
-                    }
-                }
-                builder.push_style(&ts);
-                builder.add_text(&r.text);
-                builder.pop();
-            }
+            builder.add_text(&r.text);
+            builder.pop();
         }
-        let mut para = builder.build();
-        para.layout(layout_width);
-        para
-    };
+    }
+    let mut para = builder.build();
+    para.layout(layout_width);
+    para
+}
 
-    let has_stroke = stroke.is_some() || runs.iter().any(|r| r.stroke.is_some());
+fn build_cached_paragraph(fc: &FontCollection, params: &ParagraphParams<'_>) -> CachedParagraph {
+    let has_stroke = params.stroke.is_some() || params.runs.iter().any(|r| r.stroke.is_some());
     CachedParagraph {
-        stroke: if has_stroke { Some(build_paragraph(true)) } else { None },
-        fill: build_paragraph(false),
+        stroke: if has_stroke {
+            Some(build_paragraph_pass(fc, params, true))
+        } else {
+            None
+        },
+        fill: build_paragraph_pass(fc, params, false),
     }
 }

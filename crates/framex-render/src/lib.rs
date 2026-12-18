@@ -4,6 +4,7 @@ pub mod assets;
 pub mod backend;
 pub mod draw;
 mod egl_headless;
+pub mod layout;
 pub mod lottie;
 
 pub use assets::{
@@ -11,6 +12,7 @@ pub use assets::{
     RenderError, SharedImageSequenceCache, SharedLayerCache, SharedRgbaImage,
 };
 pub use backend::{probe_gpu, ActiveBackend, AsyncYuvFrame, GpuProbeInfo, RenderSession};
+pub use layout::{fit_text_size, inspect_scene_layout, measure_text_metrics};
 
 use framex_ir::ColorRgba;
 use skia_safe::textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextStyle};
@@ -187,6 +189,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(280.0),
                         height: AnimatedNumber::constant(140.0),
@@ -227,6 +230,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Text {
                         text: AnimatedString::static_str("framex 中文测试"),
                         runs: vec![],
@@ -235,12 +239,16 @@ mod tests {
                         font_family: "sans-serif".into(),
                         font_size: 24.0,
                         font_weight: 700,
+                        italic: false,
                         color: AnimatedColor::solid(ColorRgba::WHITE),
+                        background_color: None,
+                        decoration: TextDecoration::None,
                         align: TextAlign::Left,
                         letter_spacing: 0.0,
                         stroke: None,
                         shadow: None,
                         max_lines: None,
+                        ellipsis: None,
                     },
                 },
             ],
@@ -317,6 +325,7 @@ mod tests {
                 matte: None,
                 motion_blur: None,
                 receive_light: true,
+            layout: None,
                 kind: LayerKind::Group {
                     preserve_3d: false,
                     children: vec![LayerNode {
@@ -332,6 +341,7 @@ mod tests {
                         matte: None,
                         motion_blur: None,
                         receive_light: true,
+            layout: None,
                         kind: LayerKind::Rect {
                             width: AnimatedNumber::constant(40.0),
                             height: AnimatedNumber::constant(30.0),
@@ -450,6 +460,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(100.0),
                 height: AnimatedNumber::constant(100.0),
@@ -493,6 +504,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(200.0),
                 height: AnimatedNumber::constant(100.0),
@@ -555,6 +567,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(320.0),
                 height: AnimatedNumber::constant(180.0),
@@ -593,6 +606,7 @@ mod tests {
                 matte: None,
                 motion_blur: None,
                 receive_light: true,
+            layout: None,
                 kind: LayerKind::Group {
                     preserve_3d: false,
                     children: vec![
@@ -609,6 +623,7 @@ mod tests {
                             matte: None,
                             motion_blur: None,
                             receive_light: true,
+            layout: None,
                             kind: LayerKind::Rect {
                                 width: AnimatedNumber::constant(160.0),
                                 height: AnimatedNumber::constant(180.0),
@@ -635,6 +650,7 @@ mod tests {
                             matte: None,
                             motion_blur: None,
                             receive_light: true,
+            layout: None,
                             kind: LayerKind::Rect {
                                 width: AnimatedNumber::constant(160.0),
                                 height: AnimatedNumber::constant(180.0),
@@ -668,6 +684,7 @@ mod tests {
                     }),
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(320.0),
                         height: AnimatedNumber::constant(180.0),
@@ -750,6 +767,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Image {
                         asset_id: "atlas".into(),
                         width: AnimatedNumber::constant(80.0),
@@ -782,6 +800,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::ImageSequence {
                         asset_id: "anim_seq".into(),
                         width: AnimatedNumber::constant(80.0),
@@ -863,6 +882,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(40.0),
                 height: AnimatedNumber::constant(40.0),
@@ -914,6 +934,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(120.0),
@@ -946,6 +967,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(120.0),
                 height: AnimatedNumber::constant(120.0),
@@ -997,6 +1019,7 @@ mod tests {
                 matte: None,
                 motion_blur: None,
                 receive_light: true,
+            layout: None,
                 kind: LayerKind::Rect {
                     width: AnimatedNumber::constant(50.0),
                     height: AnimatedNumber::constant(50.0),
@@ -1028,6 +1051,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Path {
                 d: AnimatedString::Samples {
                     values: vec![
@@ -1065,6 +1089,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Path {
                 d: AnimatedString::static_str("M 20 155 L 300 155"),
                 trim_start: AnimatedNumber::constant(0.0),
@@ -1136,6 +1161,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::MeshWarp {
                 asset_id: Some("split".into()),
                 src_rect: None,
@@ -1203,6 +1229,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::MeshWarp {
                 asset_id: Some("split".into()),
                 src_rect: None,
@@ -1326,6 +1353,7 @@ mod tests {
                 matte: None,
                 motion_blur: None,
                 receive_light: true,
+            layout: None,
                 kind: LayerKind::Lottie {
                     asset_id: "slide".into(),
                     width: AnimatedNumber::constant(200.0),
@@ -1392,6 +1420,7 @@ mod tests {
             matte: None,
             motion_blur: None,
             receive_light: true,
+            layout: None,
             kind: LayerKind::Rect {
                 width: AnimatedNumber::constant(40.0),
                 height: AnimatedNumber::constant(40.0),
@@ -1494,6 +1523,7 @@ mod tests {
                     matte: None,
                     motion_blur: None,
                     receive_light: true,
+            layout: None,
                     kind: LayerKind::Rect {
                         width: AnimatedNumber::constant(48.0),
                         height: AnimatedNumber::constant(80.0),
@@ -1846,6 +1876,614 @@ mod tests {
         assert!(
             c_facing > c_away + 40,
             "card normal tilted toward light must be much brighter than tilted away: facing={c_facing}, away={c_away}"
+        );
+    }
+
+    #[test]
+    fn m1_taffy_flexbox_column_with_wrapped_text_zero_overlap() {
+        let card = LayerNode {
+            id: "flex_card".into(),
+            from: 0,
+            duration: 5,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(20.0),
+                y: AnimatedNumber::constant(20.0),
+                ..Default::default()
+            },
+            kind: LayerKind::Layout {
+                display: LayoutDisplay::Flex,
+                width: LayoutLength::px(200.0),
+                height: LayoutLength::Auto,
+                padding: LayoutEdges::uniform_px(16.0),
+                row_gap: AnimatedNumber::constant(12.0),
+                column_gap: AnimatedNumber::constant(0.0),
+                flex_direction: FlexDirection::Column,
+                flex_wrap: FlexWrap::NoWrap,
+                justify_content: LayoutAlignContent::Normal,
+                align_items: LayoutAlignItems::FlexStart,
+                justify_items: LayoutAlignItems::Normal,
+                align_content: LayoutAlignContent::Normal,
+                grid_template_columns: vec![],
+                grid_template_rows: vec![],
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(ColorRgba::new(30, 41, 59, 255)),
+                }),
+                stroke: None,
+                clip_content: false,
+                children: vec![
+                    LayerNode {
+                        id: "wrapped_title".into(),
+                        from: 0,
+                        duration: 5,
+                        kind: LayerKind::Text {
+                            text: AnimatedString::static_str(
+                                "Auto Layout Engine Wrapped Multi-Line Heading Text",
+                            ),
+                            runs: vec![],
+                            max_width: None,
+                            line_height: None,
+                            font_family: "sans-serif".into(),
+                            font_size: 20.0,
+                            font_weight: 700,
+                            italic: false,
+                            color: AnimatedColor::solid(ColorRgba::WHITE),
+                            background_color: None,
+                            decoration: TextDecoration::None,
+                            align: TextAlign::Left,
+                            letter_spacing: 0.0,
+                            stroke: None,
+                            shadow: None,
+                            max_lines: None,
+                            ellipsis: None,
+                        },
+                        ..Default::default()
+                    },
+                    LayerNode {
+                        id: "status_badge".into(),
+                        from: 0,
+                        duration: 5,
+                        kind: LayerKind::Rect {
+                            width: AnimatedNumber::constant(120.0),
+                            height: AnimatedNumber::constant(28.0),
+                            radius: AnimatedNumber::constant(0.0),
+                            fill: Some(PaintFill::Solid {
+                                color: AnimatedColor::solid(ColorRgba::new(34, 197, 94, 255)),
+                            }),
+                            stroke: None,
+                        },
+                        ..Default::default()
+                    },
+                ],
+            },
+            ..Default::default()
+        };
+
+        let scene = empty_scene(320, 260, 5, vec![card]);
+        let assets = AssetPool::load(&scene, 32).unwrap();
+        let report = inspect_scene_layout(&scene, &[0], &assets);
+        let nodes = &report.frames[0].nodes;
+        let card_n = nodes.iter().find(|n| n.id == "flex_card").unwrap();
+        let text_n = nodes.iter().find(|n| n.id == "wrapped_title").unwrap();
+        let badge_n = nodes.iter().find(|n| n.id == "status_badge").unwrap();
+
+        assert!(
+            text_n.height > 40.0,
+            "wrapped text must measure multiple lines tall: {text_n:?}"
+        );
+        assert!(
+            text_n.width <= 169.0,
+            "wrapped text must stay within inner width 168px: {text_n:?}"
+        );
+        assert!(
+            (badge_n.y - (text_n.y + text_n.height + 12.0)).abs() <= 1.0,
+            "badge must sit cleanly below wrapped text with 12px gap: text={text_n:?}, badge={badge_n:?}"
+        );
+        assert!(
+            (card_n.height - (16.0 + text_n.height + 12.0 + 28.0 + 16.0)).abs() <= 1.5,
+            "auto-height flex card must wrap children + padding + gap: card={card_n:?}, text={text_n:?}"
+        );
+        assert!(
+            report.frames[0].warnings.is_empty(),
+            "clean flex card should emit zero warnings: {:?}",
+            report.frames[0].warnings
+        );
+
+        let mut session = RenderSession::new(320, 260, 1.0, BackendPreference::Cpu, assets).unwrap();
+        let px = session
+            .render_to_rgba(&evaluate_frame(&scene, 0), &HashMap::new(), false)
+            .unwrap();
+        let badge_cx = (badge_n.x + 60.0).round() as u32;
+        let badge_cy = (badge_n.y + 14.0).round() as u32;
+        let gap_cy = (text_n.y + text_n.height + 6.0).round() as u32;
+
+        let badge_px = px_at(&px, 320, badge_cx, badge_cy);
+        let gap_px = px_at(&px, 320, badge_cx, gap_cy);
+        let outside_px = px_at(&px, 320, 5, 5);
+        assert!(
+            badge_px[1] > 170 && badge_px[0] < 60,
+            "badge center must render solid green at computed flex y={badge_cy}: {badge_px:?}"
+        );
+        assert!(
+            gap_px[0] < 60 && gap_px[1] < 70 && gap_px[2] > 35 && gap_px[2] < 90,
+            "12px gap strip between text and badge must remain slate card background (zero overlap): {gap_px:?}"
+        );
+        assert_eq!(outside_px[0], 0);
+        assert_eq!(outside_px[1], 0);
+        assert_eq!(outside_px[2], 0);
+    }
+
+    #[test]
+    fn m1_taffy_css_grid_2x2_clip_content_and_sksl_validation() {
+        let cell = |id: &str, color: ColorRgba| LayerNode {
+            id: id.into(),
+            from: 0,
+            duration: 5,
+            kind: LayerKind::Rect {
+                // Zero intrinsic size -> purely driven by CSS Grid `1fr` tracks!
+                width: AnimatedNumber::constant(0.0),
+                height: AnimatedNumber::constant(0.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(color),
+                }),
+                stroke: None,
+            },
+            ..Default::default()
+        };
+
+        let overflow_abs = LayerNode {
+            id: "clipped_badge".into(),
+            from: 0,
+            duration: 5,
+            layout: Some(LayoutItemSpec {
+                position: LayoutPosition::Absolute,
+                inset: LayoutEdges {
+                    top: LayoutLength::px(20.0),
+                    left: LayoutLength::px(250.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            kind: LayerKind::Rect {
+                width: AnimatedNumber::constant(60.0),
+                height: AnimatedNumber::constant(40.0),
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(ColorRgba::new(255, 255, 255, 255)),
+                }),
+                stroke: None,
+            },
+            ..Default::default()
+        };
+
+        let grid = LayerNode {
+            id: "grid_2x2".into(),
+            from: 0,
+            duration: 5,
+            transform: TransformSpec {
+                x: AnimatedNumber::constant(20.0),
+                y: AnimatedNumber::constant(20.0),
+                ..Default::default()
+            },
+            kind: LayerKind::Layout {
+                display: LayoutDisplay::Grid,
+                width: LayoutLength::px(260.0),
+                height: LayoutLength::px(180.0),
+                padding: LayoutEdges::uniform_px(10.0),
+                row_gap: AnimatedNumber::constant(20.0),
+                column_gap: AnimatedNumber::constant(20.0),
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::NoWrap,
+                justify_content: LayoutAlignContent::Normal,
+                align_items: LayoutAlignItems::Normal,
+                justify_items: LayoutAlignItems::Normal,
+                align_content: LayoutAlignContent::Normal,
+                grid_template_columns: vec![LayoutTrack::Fr { value: 1.0 }, LayoutTrack::Fr { value: 1.0 }],
+                grid_template_rows: vec![LayoutTrack::Fr { value: 1.0 }, LayoutTrack::Fr { value: 1.0 }],
+                radius: AnimatedNumber::constant(0.0),
+                fill: Some(PaintFill::Solid {
+                    color: AnimatedColor::solid(ColorRgba::new(15, 23, 42, 255)),
+                }),
+                stroke: None,
+                clip_content: true,
+                children: vec![
+                    cell("c0", ColorRgba::new(240, 30, 30, 255)),
+                    cell("c1", ColorRgba::new(30, 230, 50, 255)),
+                    cell("c2", ColorRgba::new(30, 90, 245, 255)),
+                    cell("c3", ColorRgba::new(245, 210, 20, 255)),
+                    overflow_abs,
+                ],
+            },
+            ..Default::default()
+        };
+
+        let scene = empty_scene(320, 240, 5, vec![grid]);
+        let assets = AssetPool::load(&scene, 32).unwrap();
+        let mut session = RenderSession::new(320, 240, 1.0, BackendPreference::Cpu, assets).unwrap();
+        let px = session
+            .render_to_rgba(&evaluate_frame(&scene, 0), &HashMap::new(), false)
+            .unwrap();
+
+        // Exact 2x2 grid quadrant centers: cols [30..140] & [160..270], rows [30..100] & [120..190]
+        let tl = px_at(&px, 320, 85, 65);
+        let tr = px_at(&px, 320, 215, 65);
+        let bl = px_at(&px, 320, 85, 155);
+        let br = px_at(&px, 320, 215, 155);
+        let gap = px_at(&px, 320, 150, 110);
+        let clipped_out = px_at(&px, 320, 295, 55);
+
+        assert!(tl[0] > 210 && tl[1] < 50 && tl[2] < 50, "TL cell must be red: {tl:?}");
+        assert!(tr[1] > 200 && tr[0] < 50 && tr[2] < 70, "TR cell must be green: {tr:?}");
+        assert!(bl[2] > 210 && bl[0] < 50, "BL cell must be blue: {bl:?}");
+        assert!(br[0] > 210 && br[1] > 180 && br[2] < 50, "BR cell must be yellow: {br:?}");
+        assert_eq!(gap, [15, 23, 42, 255], "center gap must show container fill: {gap:?}");
+        assert_eq!(
+            clipped_out,
+            [0, 0, 0, 255],
+            "clip_content must clip overflowing absolute badge outside right edge: {clipped_out:?}"
+        );
+
+        // Validate SkSL inside Layout.fill fails closed
+        let bad_sksl_scene = empty_scene(
+            320,
+            240,
+            5,
+            vec![LayerNode {
+                id: "bad_layout_sksl".into(),
+                from: 0,
+                duration: 5,
+                kind: LayerKind::Layout {
+                    display: LayoutDisplay::Flex,
+                    width: LayoutLength::px(100.0),
+                    height: LayoutLength::px(100.0),
+                    padding: LayoutEdges::zero(),
+                    row_gap: AnimatedNumber::constant(0.0),
+                    column_gap: AnimatedNumber::constant(0.0),
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::NoWrap,
+                    justify_content: LayoutAlignContent::Normal,
+                    align_items: LayoutAlignItems::Normal,
+                    justify_items: LayoutAlignItems::Normal,
+                    align_content: LayoutAlignContent::Normal,
+                    grid_template_columns: vec![],
+                    grid_template_rows: vec![],
+                    radius: AnimatedNumber::constant(0.0),
+                    fill: Some(PaintFill::Sksl(SkslShaderSpec {
+                        sksl: "not valid sksl syntax !!!".into(),
+                        child_name: "image".into(),
+                        sample_radius: 0.0,
+                        uniforms: HashMap::new(),
+                        image_uniforms: HashMap::new(),
+                    })),
+                    stroke: None,
+                    clip_content: false,
+                    children: vec![],
+                },
+                ..Default::default()
+            }],
+        );
+        let sksl_diags = validate_scene_sksl(&bad_sksl_scene);
+        assert!(
+            sksl_diags.iter().any(|d| d.code == "SKSL_COMPILE_ERROR"),
+            "invalid SkSL on Layout.fill must fail closed: {sksl_diags:?}"
+        );
+    }
+
+    #[test]
+    fn m1_text_extras_measure_fit_text_and_layout_diagnostics() {
+        // 1. measure_text_metrics: unconstrained vs wrapped vs max_lines truncation
+        let sample = "Framex Native Layout Engine Headline Typography Test";
+        let m_unconstrained = measure_text_metrics(
+            &[],
+            sample,
+            &[],
+            None,
+            None,
+            "sans-serif",
+            28.0,
+            700,
+            false,
+            0.0,
+            None,
+            None,
+        )
+        .unwrap();
+        let m_wrapped = measure_text_metrics(
+            &[],
+            sample,
+            &[],
+            Some(160.0),
+            None,
+            "sans-serif",
+            28.0,
+            700,
+            false,
+            0.0,
+            None,
+            None,
+        )
+        .unwrap();
+        let m_trunc = measure_text_metrics(
+            &[],
+            sample,
+            &[],
+            Some(160.0),
+            None,
+            "sans-serif",
+            28.0,
+            700,
+            false,
+            0.0,
+            Some(1),
+            Some("..."),
+        )
+        .unwrap();
+        assert_eq!(m_unconstrained.line_count, 1);
+        assert!(m_wrapped.line_count >= 2, "must wrap at 160px: {m_wrapped:?}");
+        assert!(m_wrapped.height > m_unconstrained.height * 1.5);
+        assert!(
+            m_trunc.did_exceed_max_lines && m_trunc.line_count == 1,
+            "max_lines=1 must detect truncation: {m_trunc:?}"
+        );
+
+        // 2. fit_text_size: single-line & multi-line binary search
+        let fit_single = fit_text_size(
+            &[],
+            "Breaking News Title",
+            180.0,
+            None,
+            8.0,
+            120.0,
+            "sans-serif",
+            700,
+            false,
+            0.0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(fit_single.fits, "single-line fit should succeed: {fit_single:?}");
+        assert!(fit_single.metrics.max_intrinsic_width <= 180.5);
+        let slightly_bigger = measure_text_metrics(
+            &[],
+            "Breaking News Title",
+            &[],
+            None,
+            None,
+            "sans-serif",
+            fit_single.font_size + 2.0,
+            700,
+            false,
+            0.0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            slightly_bigger.max_intrinsic_width > 180.0,
+            "fit_text should find tight maximum size: fit={:.2}, bigger_w={:.2}",
+            fit_single.font_size,
+            slightly_bigger.max_intrinsic_width
+        );
+
+        let fit_multi = fit_text_size(
+            &[],
+            sample,
+            160.0,
+            Some(70.0),
+            8.0,
+            72.0,
+            "sans-serif",
+            600,
+            false,
+            0.0,
+            Some(1.2),
+            Some(3),
+            Some("..."),
+        )
+        .unwrap();
+        assert!(fit_multi.fits, "multi-line fit should succeed: {fit_multi:?}");
+        assert!(fit_multi.metrics.height <= 70.5 && !fit_multi.metrics.did_exceed_max_lines);
+
+        // 3. Pixel check: italic + underline + background_color highlight pill
+        let make_text_scene = |dec: TextDecoration, bg: Option<ColorRgba>| {
+            empty_scene(
+                320,
+                120,
+                5,
+                vec![LayerNode {
+                    id: "styled_txt".into(),
+                    from: 0,
+                    duration: 5,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(20.0),
+                        y: AnimatedNumber::constant(20.0),
+                        ..Default::default()
+                    },
+                    kind: LayerKind::Text {
+                        text: AnimatedString::static_str("Highlight Pill"),
+                        runs: vec![],
+                        max_width: Some(260.0),
+                        line_height: None,
+                        font_family: "sans-serif".into(),
+                        font_size: 32.0,
+                        font_weight: 700,
+                        italic: true,
+                        color: AnimatedColor::solid(ColorRgba::new(20, 20, 20, 255)),
+                        background_color: bg.map(AnimatedColor::solid),
+                        decoration: dec,
+                        align: TextAlign::Left,
+                        letter_spacing: 0.0,
+                        stroke: None,
+                        shadow: None,
+                        max_lines: None,
+                        ellipsis: None,
+                    },
+                    ..Default::default()
+                }],
+            )
+        };
+        let sc_plain = make_text_scene(TextDecoration::None, None);
+        let sc_styled = make_text_scene(
+            TextDecoration::Underline,
+            Some(ColorRgba::new(250, 204, 21, 255)),
+        );
+        let sc_underline_only = make_text_scene(TextDecoration::Underline, None);
+
+        let a_plain = AssetPool::load(&sc_plain, 32).unwrap();
+        let a_styled = AssetPool::load(&sc_styled, 32).unwrap();
+        let a_ul = AssetPool::load(&sc_underline_only, 32).unwrap();
+
+        let mut s_plain = RenderSession::new(320, 120, 1.0, BackendPreference::Cpu, a_plain).unwrap();
+        let mut s_styled = RenderSession::new(320, 120, 1.0, BackendPreference::Cpu, a_styled).unwrap();
+        let mut s_ul = RenderSession::new(320, 120, 1.0, BackendPreference::Cpu, a_ul).unwrap();
+
+        let px_plain = s_plain.render_to_rgba(&evaluate_frame(&sc_plain, 0), &HashMap::new(), false).unwrap();
+        let px_styled = s_styled.render_to_rgba(&evaluate_frame(&sc_styled, 0), &HashMap::new(), false).unwrap();
+        let px_ul = s_ul.render_to_rgba(&evaluate_frame(&sc_underline_only, 0), &HashMap::new(), false).unwrap();
+
+        let yellow_px = px_styled
+            .chunks_exact(4)
+            .filter(|p| p[0] > 200 && p[1] > 170 && p[2] < 60)
+            .count();
+        assert!(
+            yellow_px > 500,
+            "background_color highlight pill must render yellow pixels behind text: got {yellow_px}"
+        );
+        let ul_diff_px = px_plain
+            .chunks_exact(4)
+            .zip(px_ul.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            ul_diff_px > 40,
+            "TextDecoration::Underline must draw visible underline pixels: diff={ul_diff_px}"
+        );
+
+        // 4. inspect_scene_layout emits TEXT_TRUNCATED, CONTENT_OVERFLOW, and OUT_OF_CANVAS
+        let diag_scene = empty_scene(
+            320,
+            180,
+            5,
+            vec![
+                LayerNode {
+                    id: "trunc_txt".into(),
+                    from: 0,
+                    duration: 5,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(10.0),
+                        y: AnimatedNumber::constant(10.0),
+                        ..Default::default()
+                    },
+                    kind: LayerKind::Text {
+                        text: AnimatedString::static_str(sample),
+                        runs: vec![],
+                        max_width: Some(120.0),
+                        line_height: None,
+                        font_family: "sans-serif".into(),
+                        font_size: 24.0,
+                        font_weight: 600,
+                        italic: false,
+                        color: AnimatedColor::solid(ColorRgba::WHITE),
+                        background_color: None,
+                        decoration: TextDecoration::None,
+                        align: TextAlign::Left,
+                        letter_spacing: 0.0,
+                        stroke: None,
+                        shadow: None,
+                        max_lines: Some(1),
+                        ellipsis: Some("...".into()),
+                    },
+                    ..Default::default()
+                },
+                LayerNode {
+                    id: "small_box".into(),
+                    from: 0,
+                    duration: 5,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(10.0),
+                        y: AnimatedNumber::constant(60.0),
+                        ..Default::default()
+                    },
+                    kind: LayerKind::Layout {
+                        display: LayoutDisplay::Flex,
+                        width: LayoutLength::px(100.0),
+                        height: LayoutLength::px(50.0),
+                        padding: LayoutEdges::zero(),
+                        row_gap: AnimatedNumber::constant(0.0),
+                        column_gap: AnimatedNumber::constant(0.0),
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::NoWrap,
+                        justify_content: LayoutAlignContent::Normal,
+                        align_items: LayoutAlignItems::FlexStart,
+                        justify_items: LayoutAlignItems::Normal,
+                        align_content: LayoutAlignContent::Normal,
+                        grid_template_columns: vec![],
+                        grid_template_rows: vec![],
+                        radius: AnimatedNumber::constant(0.0),
+                        fill: None,
+                        stroke: None,
+                        clip_content: false,
+                        children: vec![LayerNode {
+                            id: "oversized_child".into(),
+                            from: 0,
+                            duration: 5,
+                            layout: Some(LayoutItemSpec {
+                                flex_shrink: 0.0,
+                                ..Default::default()
+                            }),
+                            kind: LayerKind::Rect {
+                                width: AnimatedNumber::constant(140.0),
+                                height: AnimatedNumber::constant(80.0),
+                                radius: AnimatedNumber::constant(0.0),
+                                fill: Some(PaintFill::Solid {
+                                    color: AnimatedColor::solid(ColorRgba::WHITE),
+                                }),
+                                stroke: None,
+                            },
+                            ..Default::default()
+                        }],
+                    },
+                    ..Default::default()
+                },
+                LayerNode {
+                    id: "offscreen_rect".into(),
+                    from: 0,
+                    duration: 5,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(290.0),
+                        y: AnimatedNumber::constant(20.0),
+                        ..Default::default()
+                    },
+                    kind: LayerKind::Rect {
+                        width: AnimatedNumber::constant(80.0),
+                        height: AnimatedNumber::constant(40.0),
+                        radius: AnimatedNumber::constant(0.0),
+                        fill: Some(PaintFill::Solid {
+                            color: AnimatedColor::solid(ColorRgba::WHITE),
+                        }),
+                        stroke: None,
+                    },
+                    ..Default::default()
+                },
+            ],
+        );
+        let a_diag = AssetPool::load(&diag_scene, 32).unwrap();
+        let rep = inspect_scene_layout(&diag_scene, &[0], &a_diag);
+        let ws = &rep.frames[0].warnings;
+        assert!(
+            ws.iter().any(|w| w.code == "TEXT_TRUNCATED" && w.layer_id == "trunc_txt"),
+            "must report TEXT_TRUNCATED: {ws:?}"
+        );
+        assert!(
+            ws.iter().any(|w| w.code == "CONTENT_OVERFLOW" && w.layer_id == "oversized_child"),
+            "must report CONTENT_OVERFLOW: {ws:?}"
+        );
+        assert!(
+            ws.iter().any(|w| w.code == "OUT_OF_CANVAS" && w.layer_id == "offscreen_rect"),
+            "must report OUT_OF_CANVAS: {ws:?}"
         );
     }
 }

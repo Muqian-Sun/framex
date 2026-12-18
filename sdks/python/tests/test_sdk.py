@@ -499,6 +499,99 @@ class TestFramexPythonSdk(unittest.TestCase):
                 self.assertEqual(res["frames_rendered"], 10)
                 self.assertTrue(out_mp4.is_file() and out_mp4.stat().st_size > 1000)
 
+    def test_m1_taffy_layout_text_extras_measure_fit_and_inspect(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="framex-py-m1-") as td:
+            tmp = Path(td)
+            with FramexSession() as session:
+                m = framex.measure_text(
+                    "Framex Native Taffy Layout Engine Headline",
+                    font_size=28,
+                    font_weight=700,
+                    max_width=160,
+                    session=session,
+                )
+                self.assertGreaterEqual(m["line_count"], 2)
+                self.assertGreater(m["height"], 40.0)
+
+                fitted = framex.fit_text(
+                    "Auto-Fit Hero Headline",
+                    target_width=220.0,
+                    min_font_size=10.0,
+                    max_font_size=96.0,
+                    font_weight=700,
+                    session=session,
+                )
+                self.assertTrue(fitted["fits"])
+                self.assertLessEqual(fitted["metrics"]["max_intrinsic_width"], 220.5)
+
+                comp = Composition("PyM1Layout", 640, 360, 30, 8, background="#0F172A", session=session)
+                with comp.sequence(0, 8) as s:
+                    with s.flex(
+                        id="root_flex",
+                        x=24,
+                        y=24,
+                        width=592,
+                        height=312,
+                        direction="column",
+                        padding=(16, 20),
+                        gap=14,
+                        radius=16,
+                        fill="#1E293B",
+                    ) as f:
+                        f.text(
+                            id="hero_title",
+                            text="Auto-Fit Hero Headline",
+                            font_size=fitted["font_size"],
+                            font_weight=700,
+                            italic=True,
+                            decoration="underline",
+                            color="#0F172A",
+                            background_color="#FACC15",
+                        )
+                        with f.grid(
+                            id="kpi_grid",
+                            width="100%",
+                            columns="repeat(2, 1fr)",
+                            rows="1fr 1fr",
+                            gap=12,
+                            layout={"flex_grow": 1},
+                        ) as g:
+                            g.rect(id="card_span", fill="#38BDF8", radius=10, layout={"grid_column": "1 / span 2"})
+                            g.rect(id="card_l", fill="#22C55E", radius=10)
+                            g.rect(id="card_r", fill="#EC4899", radius=10)
+
+                comp.validate()
+                report = comp.inspect_layout([0])
+                nodes = {n["id"]: n for n in report["frames"][0]["nodes"]}
+                self.assertGreater(nodes["card_span"]["width"], nodes["card_l"]["width"] * 1.8)
+                self.assertGreater(nodes["card_r"]["x"], nodes["card_l"]["x"] + nodes["card_l"]["width"] + 10.0)
+                self.assertEqual(len(report["frames"][0]["warnings"]), 0)
+
+                still_out = tmp / "py_m1_layout.png"
+                st = comp.still(still_out, frame=0)
+                self.assertTrue(still_out.is_file() and st["bytes"] > 1500)
+
+                bad_comp = Composition("PyM1Diag", 320, 180, 30, 4, background="#000000", session=session)
+                with bad_comp.sequence(0, 4) as s:
+                    s.text(
+                        id="trunc_lbl",
+                        x=10,
+                        y=10,
+                        text="Very Long Headline That Exceeds Single Line Max Lines",
+                        max_width=120,
+                        font_size=24,
+                        max_lines=1,
+                        ellipsis="...",
+                    )
+                    with s.flex(id="tiny_box", x=10, y=60, width=80, height=40) as f:
+                        f.rect(id="big_child", width=120, height=60, fill="#FFF", layout={"flex_shrink": 0})
+                    s.rect(id="off_rect", x=300, y=10, width=60, height=30, fill="#F00")
+                diag_rep = bad_comp.inspect_layout([0])
+                codes = {w["code"] for w in diag_rep["frames"][0]["warnings"]}
+                self.assertIn("TEXT_TRUNCATED", codes)
+                self.assertIn("CONTENT_OVERFLOW", codes)
+                self.assertIn("OUT_OF_CANVAS", codes)
+
 
 if __name__ == "__main__":
     unittest.main()
