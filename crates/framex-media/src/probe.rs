@@ -50,7 +50,13 @@ const KNOWN_HW_ENCODERS: &[&str] = &[
     "hevc_mf",
 ];
 
-const KNOWN_SW_ENCODERS: &[&str] = &["libx264", "libx265", "libvpx-vp9", "prores_ks"];
+const KNOWN_SW_ENCODERS: &[&str] = &[
+    "libx264",
+    "libx265",
+    "libvpx-vp9",
+    "prores_ks",
+    "libwebp_anim",
+];
 const KNOWN_AUDIO_ENCODERS: &[&str] = &["aac", "libopus", "pcm_s16le"];
 
 pub fn has_encoder(name: &str) -> bool {
@@ -169,6 +175,8 @@ pub fn probe_media_capabilities() -> HostMediaCapabilities {
             available_video_encoders.push((*sw).to_string());
         }
     }
+    // Pure-Rust animated GIF encoder (`gif` crate) is always available on every OS.
+    available_video_encoders.push("gif".to_string());
 
     let available_audio_encoders: Vec<String> = KNOWN_AUDIO_ENCODERS
         .iter()
@@ -215,6 +223,29 @@ pub fn resolve_encoder(
     pref: &EncoderPreference,
     alpha: bool,
 ) -> Result<ResolvedEncoder, MediaError> {
+    match codec {
+        VideoCodec::Gif => {
+            return Ok(ResolvedEncoder {
+                name: "gif".to_string(),
+                pix_fmt: ffi::AV_PIX_FMT_RGBA,
+                is_hardware: false,
+                fallback_software: None,
+            });
+        }
+        VideoCodec::Webp => {
+            if has_encoder("libwebp_anim") {
+                return Ok(ResolvedEncoder {
+                    name: "libwebp_anim".to_string(),
+                    pix_fmt: ffi::AV_PIX_FMT_BGRA,
+                    is_hardware: false,
+                    fallback_software: None,
+                });
+            }
+            return Err(MediaError::CodecUnavailable("libwebp_anim".into()));
+        }
+        _ => {}
+    }
+
     if alpha {
         return match codec {
             VideoCodec::Vp9 => Ok(ResolvedEncoder {
@@ -230,8 +261,9 @@ pub fn resolve_encoder(
                 fallback_software: None,
             }),
             VideoCodec::H264 | VideoCodec::H265 => Err(MediaError::CodecUnavailable(
-                "alpha video requires Vp9 (.webm) or Prores4444 (.mov)".into(),
+                "alpha output requires Vp9 (.webm), Prores4444 (.mov), Gif (.gif), or Webp (.webp)".into(),
             )),
+            VideoCodec::Gif | VideoCodec::Webp => unreachable!(),
         };
     }
 
@@ -339,6 +371,7 @@ pub fn resolve_encoder(
             is_hardware: false,
             fallback_software: None,
         }),
+        VideoCodec::Gif | VideoCodec::Webp => unreachable!(),
     }
 }
 

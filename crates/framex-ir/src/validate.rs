@@ -543,9 +543,42 @@ fn validate_gradient_stops(stops: &[GradientStop], path: &str, diags: &mut Vec<D
     }
 }
 
-fn validate_stroke(stroke: &Option<StrokeSpec>, path: &str, diags: &mut Vec<Diagnostic>) {
+fn validate_corner_radii(
+    radii: &Option<CornerRadiiSpec>,
+    path: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if let Some(r) = radii {
+        for (label, val) in [
+            ("top_left", &r.top_left),
+            ("top_right", &r.top_right),
+            ("bottom_right", &r.bottom_right),
+            ("bottom_left", &r.bottom_left),
+        ] {
+            let p = format!("{path}.{label}");
+            validate_anim_num(val, &p, diags);
+            if let AnimatedNumber::Constant { value } = *val {
+                if value < 0.0 {
+                    diags.push(Diagnostic::new(
+                        p,
+                        "INVALID_CORNER_RADIUS",
+                        "corner radius must be >= 0",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn validate_stroke(
+    stroke: &Option<StrokeSpec>,
+    path: &str,
+    image_ids: &HashSet<&str>,
+    diags: &mut Vec<Diagnostic>,
+) {
     if let Some(s) = stroke {
         validate_anim_color(&s.color, &format!("{path}.color"), diags);
+        validate_paint_fill(&s.fill, &format!("{path}.fill"), image_ids, diags);
         validate_anim_num(&s.width, &format!("{path}.width"), diags);
         validate_anim_num(&s.dash_offset, &format!("{path}.dash_offset"), diags);
     }
@@ -875,9 +908,30 @@ fn validate_layer(
             validate_anim_num(&pt.y, &format!("{path}.transform.corner_pin.dst[{i}].y"), diags);
         }
     }
+    if let Some(mp) = &layer.transform.motion_path {
+        validate_anim_str(&mp.d, &format!("{path}.transform.motion_path.d"), true, diags);
+        validate_anim_num(&mp.progress, &format!("{path}.transform.motion_path.progress"), diags);
+        if !mp.rotation_offset_deg.is_finite() {
+            diags.push(Diagnostic::new(
+                format!("{path}.transform.motion_path.rotation_offset_deg"),
+                "NON_FINITE_NUMBER",
+                "motion_path rotation_offset_deg must be finite",
+            ));
+        }
+    }
 
     if let Some(f) = &layer.filter {
         validate_anim_num(&f.blur_sigma, &format!("{path}.filter.blur_sigma"), diags);
+        validate_anim_num(&f.backdrop_blur, &format!("{path}.filter.backdrop_blur"), diags);
+        if let AnimatedNumber::Constant { value } = f.backdrop_blur {
+            if value < 0.0 {
+                diags.push(Diagnostic::new(
+                    format!("{path}.filter.backdrop_blur"),
+                    "INVALID_BACKDROP_BLUR",
+                    "backdrop_blur must be >= 0",
+                ));
+            }
+        }
         validate_shadow(&f.shadow, &format!("{path}.filter.shadow"), diags);
         if let Some(ca) = &f.color_adjust {
             validate_anim_num(&ca.brightness, &format!("{path}.filter.color_adjust.brightness"), diags);
@@ -912,6 +966,7 @@ fn validate_layer(
                 width,
                 height,
                 radius,
+                corner_radii,
                 ..
             } => {
                 validate_anim_num(x, &format!("{path}.clip.x"), diags);
@@ -919,6 +974,7 @@ fn validate_layer(
                 validate_anim_num(width, &format!("{path}.clip.width"), diags);
                 validate_anim_num(height, &format!("{path}.clip.height"), diags);
                 validate_anim_num(radius, &format!("{path}.clip.radius"), diags);
+                validate_corner_radii(corner_radii, &format!("{path}.clip.corner_radii"), diags);
                 if let (AnimatedNumber::Constant { value: w }, AnimatedNumber::Constant { value: h }) =
                     (width, height)
                 {
@@ -982,17 +1038,18 @@ fn validate_layer(
                 );
             }
         }
-        LayerKind::Rect { width, height, radius, fill, stroke } => {
+        LayerKind::Rect { width, height, radius, corner_radii, fill, stroke } => {
             validate_anim_num(width, &format!("{path}.width"), diags);
             validate_anim_num(height, &format!("{path}.height"), diags);
             validate_anim_num(radius, &format!("{path}.radius"), diags);
+            validate_corner_radii(corner_radii, &format!("{path}.corner_radii"), diags);
             validate_paint_fill(fill, &format!("{path}.fill"), image_ids, diags);
-            validate_stroke(stroke, &format!("{path}.stroke"), diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), image_ids, diags);
         }
         LayerKind::Circle { radius, fill, stroke } => {
             validate_anim_num(radius, &format!("{path}.radius"), diags);
             validate_paint_fill(fill, &format!("{path}.fill"), image_ids, diags);
-            validate_stroke(stroke, &format!("{path}.stroke"), diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), image_ids, diags);
         }
         LayerKind::Polygon {
             points,
@@ -1018,7 +1075,7 @@ fn validate_layer(
             validate_anim_num(trim_end, &format!("{path}.trim_end"), diags);
             validate_anim_num(trim_offset, &format!("{path}.trim_offset"), diags);
             validate_paint_fill(fill, &format!("{path}.fill"), image_ids, diags);
-            validate_stroke(stroke, &format!("{path}.stroke"), diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), image_ids, diags);
         }
         LayerKind::Path {
             d,
@@ -1033,7 +1090,7 @@ fn validate_layer(
             validate_anim_num(trim_end, &format!("{path}.trim_end"), diags);
             validate_anim_num(trim_offset, &format!("{path}.trim_offset"), diags);
             validate_paint_fill(fill, &format!("{path}.fill"), image_ids, diags);
-            validate_stroke(stroke, &format!("{path}.stroke"), diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), image_ids, diags);
         }
         LayerKind::Text {
             font_size,
@@ -1055,7 +1112,7 @@ fn validate_layer(
             if let Some(bg) = background_color {
                 validate_anim_color(bg, &format!("{path}.background_color"), diags);
             }
-            validate_stroke(stroke, &format!("{path}.stroke"), diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), image_ids, diags);
             validate_shadow(shadow, &format!("{path}.shadow"), diags);
             for (i, r) in runs.iter().enumerate() {
                 if r.font_size <= 0.0 {
@@ -1069,7 +1126,7 @@ fn validate_layer(
                 if let Some(rbg) = &r.background_color {
                     validate_anim_color(rbg, &format!("{path}.runs[{i}].background_color"), diags);
                 }
-                validate_stroke(&r.stroke, &format!("{path}.runs[{i}].stroke"), diags);
+                validate_stroke(&r.stroke, &format!("{path}.runs[{i}].stroke"), image_ids, diags);
             }
         }
         LayerKind::Image {
@@ -1077,8 +1134,11 @@ fn validate_layer(
             width,
             height,
             radius,
+            corner_radii,
             src_rect,
             sprite_sheet,
+            trim_start_sec,
+            playback_rate,
             ..
         } => {
             if !image_ids.contains(asset_id.as_str()) {
@@ -1091,6 +1151,7 @@ fn validate_layer(
             validate_anim_num(width, &format!("{path}.width"), diags);
             validate_anim_num(height, &format!("{path}.height"), diags);
             validate_anim_num(radius, &format!("{path}.radius"), diags);
+            validate_corner_radii(corner_radii, &format!("{path}.corner_radii"), diags);
             validate_source_rect(src_rect, &format!("{path}.src_rect"), diags);
             if let Some(ss) = sprite_sheet {
                 if ss.cols == 0 || ss.rows == 0 {
@@ -1102,12 +1163,27 @@ fn validate_layer(
                 }
                 validate_anim_num(&ss.cell_index, &format!("{path}.sprite_sheet.cell_index"), diags);
             }
+            if !trim_start_sec.is_finite() || *trim_start_sec < 0.0 {
+                diags.push(Diagnostic::new(
+                    format!("{path}.trim_start_sec"),
+                    "INVALID_TRIM",
+                    "image trim_start_sec must be finite and >= 0",
+                ));
+            }
+            if !playback_rate.is_finite() || *playback_rate <= 0.0 {
+                diags.push(Diagnostic::new(
+                    format!("{path}.playback_rate"),
+                    "INVALID_PLAYBACK_RATE",
+                    "image playback_rate must be finite and > 0",
+                ));
+            }
         }
         LayerKind::ImageSequence {
             asset_id,
             width,
             height,
             radius,
+            corner_radii,
             fps,
             frame_index,
             src_rect,
@@ -1132,6 +1208,7 @@ fn validate_layer(
             validate_anim_num(width, &format!("{path}.width"), diags);
             validate_anim_num(height, &format!("{path}.height"), diags);
             validate_anim_num(radius, &format!("{path}.radius"), diags);
+            validate_corner_radii(corner_radii, &format!("{path}.corner_radii"), diags);
             if let Some(fi) = frame_index {
                 validate_anim_num(fi, &format!("{path}.frame_index"), diags);
             }
@@ -1142,6 +1219,7 @@ fn validate_layer(
             width,
             height,
             radius,
+            corner_radii,
             trim_start_sec,
             playback_rate,
             ..
@@ -1170,6 +1248,7 @@ fn validate_layer(
             validate_anim_num(width, &format!("{path}.width"), diags);
             validate_anim_num(height, &format!("{path}.height"), diags);
             validate_anim_num(radius, &format!("{path}.radius"), diags);
+            validate_corner_radii(corner_radii, &format!("{path}.corner_radii"), diags);
         }
         LayerKind::MeshWarp {
             asset_id,
@@ -1277,6 +1356,7 @@ fn validate_layer(
             width,
             height,
             radius,
+            corner_radii,
             trim_start_sec,
             playback_rate,
             frame,
@@ -1306,6 +1386,7 @@ fn validate_layer(
             validate_anim_num(width, &format!("{path}.width"), diags);
             validate_anim_num(height, &format!("{path}.height"), diags);
             validate_anim_num(radius, &format!("{path}.radius"), diags);
+            validate_corner_radii(corner_radii, &format!("{path}.corner_radii"), diags);
             if let Some(f) = frame {
                 validate_anim_num(f, &format!("{path}.frame"), diags);
             }
@@ -1319,6 +1400,7 @@ fn validate_layer(
             grid_template_columns,
             grid_template_rows,
             radius,
+            corner_radii,
             fill,
             stroke,
             children,
@@ -1336,8 +1418,9 @@ fn validate_layer(
                 validate_layout_track(tr, &format!("{path}.grid_template_rows[{i}]"), diags);
             }
             validate_anim_num(radius, &format!("{path}.radius"), diags);
+            validate_corner_radii(corner_radii, &format!("{path}.corner_radii"), diags);
             validate_paint_fill(fill, &format!("{path}.fill"), image_ids, diags);
-            validate_stroke(stroke, &format!("{path}.stroke"), diags);
+            validate_stroke(stroke, &format!("{path}.stroke"), image_ids, diags);
             for (i, ch) in children.iter().enumerate() {
                 validate_layer(
                     ch,
@@ -1417,16 +1500,53 @@ pub fn validate_render_options(scene: &SceneDocument, opts: &RenderOptions) -> V
 
         let target_w = out.width.unwrap_or_else(|| out.crop.map(|c| c.width).unwrap_or(base_w));
         let target_h = out.height.unwrap_or_else(|| out.crop.map(|c| c.height).unwrap_or(base_h));
-        if target_w == 0 || target_h == 0 || target_w % 2 != 0 || target_h % 2 != 0 {
+        let requires_even = !matches!(out.codec, VideoCodec::Gif | VideoCodec::Webp);
+        if target_w == 0
+            || target_h == 0
+            || (requires_even && (target_w % 2 != 0 || target_h % 2 != 0))
+        {
             diags.push(Diagnostic::new(
                 &p,
                 "ODD_OUTPUT_DIMENSIONS",
-                format!("output dimensions must be positive even integers, got {target_w}x{target_h}"),
+                if requires_even {
+                    format!("output dimensions must be positive even integers, got {target_w}x{target_h}")
+                } else {
+                    format!("output dimensions must be positive integers, got {target_w}x{target_h}")
+                },
             ));
         }
 
+        let lower = out.output_path.to_ascii_lowercase();
+        match out.codec {
+            VideoCodec::Gif => {
+                if !lower.ends_with(".gif") {
+                    diags.push(Diagnostic::new(
+                        &p,
+                        "INVALID_CONTAINER",
+                        "GIF output requires .gif file extension",
+                    ));
+                }
+                if target_w > u16::MAX as u32 || target_h > u16::MAX as u32 {
+                    diags.push(Diagnostic::new(
+                        &p,
+                        "INVALID_DIMENSIONS",
+                        format!("GIF dimensions exceed 65535px limit: {target_w}x{target_h}"),
+                    ));
+                }
+            }
+            VideoCodec::Webp => {
+                if !lower.ends_with(".webp") {
+                    diags.push(Diagnostic::new(
+                        &p,
+                        "INVALID_CONTAINER",
+                        "WebP output requires .webp file extension",
+                    ));
+                }
+            }
+            _ => {}
+        }
+
         if out.alpha {
-            let lower = out.output_path.to_ascii_lowercase();
             match out.codec {
                 VideoCodec::Vp9 => {
                     if !lower.ends_with(".webm") && !lower.ends_with(".mkv") {
@@ -1446,11 +1566,12 @@ pub fn validate_render_options(scene: &SceneDocument, opts: &RenderOptions) -> V
                         ));
                     }
                 }
+                VideoCodec::Gif | VideoCodec::Webp => {}
                 VideoCodec::H264 | VideoCodec::H265 => {
                     diags.push(Diagnostic::new(
                         &p,
                         "UNSUPPORTED_ALPHA_CODEC",
-                        "alpha video output requires codec Vp9 (.webm) or Prores4444 (.mov)",
+                        "alpha output requires codec Vp9 (.webm), Prores4444 (.mov), Gif (.gif), or Webp (.webp)",
                     ));
                 }
             }

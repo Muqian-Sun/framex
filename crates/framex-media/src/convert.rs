@@ -603,7 +603,7 @@ impl FrameConverter {
             (rgba, src_w, src_h)
         };
 
-        // Zero-copy SIMD fast path when dimensions match 1:1 (NEON / SSE4.1 / AVX2)
+        // Zero-copy SIMD / direct fast path when dimensions match 1:1
         if eff_w == self.dst_w && eff_h == self.dst_h {
             if self.dst_fmt == ffi::AV_PIX_FMT_NV12 {
                 return convert_simd_nv12(eff_rgba, eff_w, eff_h, dst_frame);
@@ -616,9 +616,21 @@ impl FrameConverter {
                 copy_alpha_plane(eff_rgba, eff_w, eff_h, dst_frame);
                 return Ok(());
             }
+            if self.dst_fmt == ffi::AV_PIX_FMT_RGBA {
+                copy_rgba_direct(eff_rgba, eff_w, eff_h, dst_frame);
+                return Ok(());
+            }
+            if self.dst_fmt == ffi::AV_PIX_FMT_BGRA {
+                copy_rgba_to_bgra(eff_rgba, eff_w, eff_h, dst_frame);
+                return Ok(());
+            }
         }
 
-        // General SwsContext path (scaling or 10-bit ProRes 4444 yuva444p10le)
+        // General SwsContext path (scaling, RGB->BGRA resize, or 10-bit ProRes 4444 yuva444p10le)
+        let is_rgb_dst = matches!(
+            self.dst_fmt,
+            ffi::AV_PIX_FMT_RGBA | ffi::AV_PIX_FMT_BGRA | ffi::AV_PIX_FMT_RGB24 | ffi::AV_PIX_FMT_BGR24
+        );
         if self.sws.is_none() || self.sws_src_dims != (eff_w, eff_h) {
             let sws = SwsContext::get_context(
                 eff_w as i32,
@@ -633,36 +645,38 @@ impl FrameConverter {
                 None,
             )
             .ok_or_else(|| MediaError::Convert("SwsContext::get_context returned null".into()))?;
-            // Configure BT.709 limited-range output colorspace on swscale
-            unsafe {
-                let mut inv_tbl: *const i32 = std::ptr::null();
-                let mut tbl: *const i32 = std::ptr::null();
-                let mut src_range = 1;
-                let mut dst_range = 0;
-                let mut brightness = 0;
-                let mut contrast = 1 << 16;
-                let mut saturation = 1 << 16;
-                let _ = ffi::sws_getColorspaceDetails(
-                    sws.as_ptr() as *mut _,
-                    &mut inv_tbl as *mut *const i32 as *mut *mut i32,
-                    &mut src_range,
-                    &mut tbl as *mut *const i32 as *mut *mut i32,
-                    &mut dst_range,
-                    &mut brightness,
-                    &mut contrast,
-                    &mut saturation,
-                );
-                let bt709 = ffi::sws_getCoefficients(ffi::SWS_CS_ITU709 as i32);
-                let _ = ffi::sws_setColorspaceDetails(
-                    sws.as_ptr() as *mut _,
-                    bt709,
-                    1, // full-range RGBA input
-                    bt709,
-                    0, // limited-range TV YUV output
-                    brightness,
-                    contrast,
-                    saturation,
-                );
+            if !is_rgb_dst {
+                // Configure BT.709 limited-range output colorspace on swscale for YUV destinations
+                unsafe {
+                    let mut inv_tbl: *const i32 = std::ptr::null();
+                    let mut tbl: *const i32 = std::ptr::null();
+                    let mut src_range = 1;
+                    let mut dst_range = 0;
+                    let mut brightness = 0;
+                    let mut contrast = 1 << 16;
+                    let mut saturation = 1 << 16;
+                    let _ = ffi::sws_getColorspaceDetails(
+                        sws.as_ptr() as *mut _,
+                        &mut inv_tbl as *mut *const i32 as *mut *mut i32,
+                        &mut src_range,
+                        &mut tbl as *mut *const i32 as *mut *mut i32,
+                        &mut dst_range,
+                        &mut brightness,
+                        &mut contrast,
+                        &mut saturation,
+                    );
+                    let bt709 = ffi::sws_getCoefficients(ffi::SWS_CS_ITU709 as i32);
+                    let _ = ffi::sws_setColorspaceDetails(
+                        sws.as_ptr() as *mut _,
+                        bt709,
+                        1, // full-range RGBA input
+                        bt709,
+                        0, // limited-range TV YUV output
+                        brightness,
+                        contrast,
+                        saturation,
+                    );
+                }
             }
             self.sws = Some(sws);
             self.sws_src_dims = (eff_w, eff_h);
@@ -779,6 +793,39 @@ fn copy_alpha_plane(rgba: &[u8], w: u32, h: u32, dst: &mut AVFrame) {
                 .zip(src_chunks.remainder().chunks_exact(4))
             {
                 *d = s[3];
+            }
+        }
+    }
+}
+
+fn copy_rgba_direct(rgba: &[u8], w: u32, h: u32, dst: &mut AVFrame) {
+    unsafe {
+        let f = dst.as_mut_ptr();
+        let dst_stride = (*f).linesize[0] as usize;
+        let dst_ptr = (*f).data[0];
+        let row_bytes = (w as usize) * 4;
+        for row in 0..(h as usize) {
+            let dst_row = std::slice::from_raw_parts_mut(dst_ptr.add(row * dst_stride), row_bytes);
+            let src_row = &rgba[row * row_bytes..(row + 1) * row_bytes];
+            dst_row.copy_from_slice(src_row);
+        }
+    }
+}
+
+fn copy_rgba_to_bgra(rgba: &[u8], w: u32, h: u32, dst: &mut AVFrame) {
+    unsafe {
+        let f = dst.as_mut_ptr();
+        let dst_stride = (*f).linesize[0] as usize;
+        let dst_ptr = (*f).data[0];
+        let row_bytes = (w as usize) * 4;
+        for row in 0..(h as usize) {
+            let dst_row = std::slice::from_raw_parts_mut(dst_ptr.add(row * dst_stride), row_bytes);
+            let src_row = &rgba[row * row_bytes..(row + 1) * row_bytes];
+            for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
             }
         }
     }

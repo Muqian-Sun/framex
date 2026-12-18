@@ -54,6 +54,22 @@ pub struct EvaluatedCornerPin {
 }
 
 #[derive(Debug, Clone)]
+pub struct EvaluatedMotionPath {
+    pub d: String,
+    pub progress: f32,
+    pub auto_rotate: bool,
+    pub rotation_offset_deg: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvaluatedCornerRadii {
+    pub top_left: f32,
+    pub top_right: f32,
+    pub bottom_right: f32,
+    pub bottom_left: f32,
+}
+
+#[derive(Debug, Clone)]
 pub struct EvaluatedTransform {
     pub x: f32,
     pub y: f32,
@@ -72,6 +88,7 @@ pub struct EvaluatedTransform {
     pub opacity: f32,
     pub backface_culling: bool,
     pub corner_pin: Option<EvaluatedCornerPin>,
+    pub motion_path: Option<EvaluatedMotionPath>,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +153,7 @@ pub enum EvaluatedClip {
         width: f32,
         height: f32,
         radius: f32,
+        corner_radii: Option<EvaluatedCornerRadii>,
         invert: bool,
     },
     Circle {
@@ -159,6 +177,7 @@ pub struct EvaluatedMatte {
 #[derive(Debug, Clone)]
 pub struct EvaluatedStroke {
     pub color: ColorRgba,
+    pub fill: Option<EvaluatedFill>,
     pub width: f32,
     pub cap: StrokeCap,
     pub join: StrokeJoin,
@@ -290,6 +309,7 @@ pub struct EvaluatedLayoutContainer {
     pub grid_template_columns: Vec<LayoutTrack>,
     pub grid_template_rows: Vec<LayoutTrack>,
     pub radius: f32,
+    pub corner_radii: Option<EvaluatedCornerRadii>,
     pub fill: Option<EvaluatedFill>,
     pub stroke: Option<EvaluatedStroke>,
     pub clip_content: bool,
@@ -306,6 +326,7 @@ pub enum EvaluatedLayerKind {
         width: f32,
         height: f32,
         radius: f32,
+        corner_radii: Option<EvaluatedCornerRadii>,
         fill: Option<EvaluatedFill>,
         stroke: Option<EvaluatedStroke>,
     },
@@ -356,8 +377,11 @@ pub enum EvaluatedLayerKind {
         height: f32,
         fit: FitMode,
         radius: f32,
+        corner_radii: Option<EvaluatedCornerRadii>,
         src_rect: Option<EvaluatedSourceRect>,
         sprite_sheet: Option<EvaluatedSpriteSheet>,
+        source_time_sec: f64,
+        overflow: VideoOverflow,
     },
     ImageSequence {
         asset_id: String,
@@ -365,6 +389,7 @@ pub enum EvaluatedLayerKind {
         height: f32,
         fit: FitMode,
         radius: f32,
+        corner_radii: Option<EvaluatedCornerRadii>,
         frame_index: Option<usize>,
         src_rect: Option<EvaluatedSourceRect>,
     },
@@ -374,6 +399,7 @@ pub enum EvaluatedLayerKind {
         height: f32,
         fit: FitMode,
         radius: f32,
+        corner_radii: Option<EvaluatedCornerRadii>,
         source_time_sec: f64,
         overflow: VideoOverflow,
     },
@@ -390,6 +416,7 @@ pub enum EvaluatedLayerKind {
         height: f32,
         fit: FitMode,
         radius: f32,
+        corner_radii: Option<EvaluatedCornerRadii>,
         source_time_sec: f64,
         explicit_frame: Option<f32>,
         overflow: VideoOverflow,
@@ -404,6 +431,7 @@ pub struct EvaluatedLayer {
     pub transform: EvaluatedTransform,
     pub blend_mode: BlendMode,
     pub blur_sigma: f32,
+    pub backdrop_blur: f32,
     pub shadow: Option<EvaluatedShadow>,
     pub color_adjust: Option<EvaluatedColorAdjust>,
     pub outline: Option<EvaluatedOutline>,
@@ -651,9 +679,23 @@ fn eval_fill(fill: &Option<PaintFill>, local_frame: f64, fps: f64) -> Option<Eva
     })
 }
 
+fn eval_corner_radii(
+    radii: &Option<CornerRadiiSpec>,
+    local_frame: f64,
+    fps: f64,
+) -> Option<EvaluatedCornerRadii> {
+    radii.as_ref().map(|r| EvaluatedCornerRadii {
+        top_left: eval_number_at(&r.top_left, local_frame, fps).max(0.0) as f32,
+        top_right: eval_number_at(&r.top_right, local_frame, fps).max(0.0) as f32,
+        bottom_right: eval_number_at(&r.bottom_right, local_frame, fps).max(0.0) as f32,
+        bottom_left: eval_number_at(&r.bottom_left, local_frame, fps).max(0.0) as f32,
+    })
+}
+
 fn eval_stroke(stroke: &Option<StrokeSpec>, local_frame: f64, fps: f64) -> Option<EvaluatedStroke> {
     stroke.as_ref().map(|s| EvaluatedStroke {
         color: eval_color_at(&s.color, local_frame),
+        fill: eval_fill(&s.fill, local_frame, fps),
         width: eval_number_at(&s.width, local_frame, fps).max(0.0) as f32,
         cap: s.cap,
         join: s.join,
@@ -679,6 +721,7 @@ fn eval_clip(clip: &Option<ClipSpec>, local_frame: f64, fps: f64) -> Option<Eval
             width,
             height,
             radius,
+            corner_radii,
             invert,
         } => EvaluatedClip::Rect {
             x: eval_number_at(x, local_frame, fps) as f32,
@@ -686,6 +729,7 @@ fn eval_clip(clip: &Option<ClipSpec>, local_frame: f64, fps: f64) -> Option<Eval
             width: eval_number_at(width, local_frame, fps).max(0.0) as f32,
             height: eval_number_at(height, local_frame, fps).max(0.0) as f32,
             radius: eval_number_at(radius, local_frame, fps).max(0.0) as f32,
+            corner_radii: eval_corner_radii(corner_radii, local_frame, fps),
             invert: *invert,
         },
         ClipSpec::Circle {
@@ -973,6 +1017,13 @@ fn eval_layer(
         ],
     });
 
+    let motion_path = layer.transform.motion_path.as_ref().map(|mp| EvaluatedMotionPath {
+        d: eval_string_at(&mp.d, lf),
+        progress: (eval_number_at(&mp.progress, lf, fps) as f32).clamp(0.0, 1.0),
+        auto_rotate: mp.auto_rotate,
+        rotation_offset_deg: mp.rotation_offset_deg,
+    });
+
     let transform = EvaluatedTransform {
         x: eval_number_at(&layer.transform.x, lf, fps) as f32,
         y: eval_number_at(&layer.transform.y, lf, fps) as f32,
@@ -991,9 +1042,10 @@ fn eval_layer(
         opacity,
         backface_culling: layer.transform.backface_culling,
         corner_pin,
+        motion_path,
     };
 
-    let (blur_sigma, shadow, color_adjust, outline, shader) = match &layer.filter {
+    let (blur_sigma, backdrop_blur, shadow, color_adjust, outline, shader) = match &layer.filter {
         Some(f) => {
             let ca = f.color_adjust.as_ref().map(|c| EvaluatedColorAdjust {
                 brightness: eval_number_at(&c.brightness, lf, fps) as f32,
@@ -1018,13 +1070,14 @@ fn eval_layer(
             let sh = f.shader.as_ref().map(|s| eval_sksl(s, lf, fps));
             (
                 eval_number_at(&f.blur_sigma, lf, fps).max(0.0) as f32,
+                eval_number_at(&f.backdrop_blur, lf, fps).max(0.0) as f32,
                 eval_shadow(&f.shadow, lf, fps),
                 ca.filter(|c| !c.is_identity()),
                 ol,
                 sh,
             )
         }
-        None => (0.0, None, None, None, None),
+        None => (0.0, 0.0, None, None, None, None),
     };
 
     let matte = layer.matte.as_ref().map(|m| EvaluatedMatte {
@@ -1047,12 +1100,14 @@ fn eval_layer(
             width,
             height,
             radius,
+            corner_radii,
             fill,
             stroke,
         } => EvaluatedLayerKind::Rect {
             width: eval_number_at(width, lf, fps).max(0.0) as f32,
             height: eval_number_at(height, lf, fps).max(0.0) as f32,
             radius: eval_number_at(radius, lf, fps).max(0.0) as f32,
+            corner_radii: eval_corner_radii(corner_radii, lf, fps),
             fill: eval_fill(fill, lf, fps),
             stroke: eval_stroke(stroke, lf, fps),
         },
@@ -1156,14 +1211,19 @@ fn eval_layer(
             height,
             fit,
             radius,
+            corner_radii,
             src_rect,
             sprite_sheet,
+            trim_start_sec,
+            playback_rate,
+            overflow,
         } => EvaluatedLayerKind::Image {
             asset_id: asset_id.clone(),
             width: eval_number_at(width, lf, fps).max(0.0) as f32,
             height: eval_number_at(height, lf, fps).max(0.0) as f32,
             fit: *fit,
             radius: eval_number_at(radius, lf, fps).max(0.0) as f32,
+            corner_radii: eval_corner_radii(corner_radii, lf, fps),
             src_rect: eval_source_rect(src_rect, lf, fps),
             sprite_sheet: sprite_sheet.as_ref().map(|ss| {
                 let cols = ss.cols.max(1);
@@ -1177,6 +1237,8 @@ fn eval_layer(
                     cell_index: idx,
                 }
             }),
+            source_time_sec: (*trim_start_sec + (lf / fps) * *playback_rate).max(0.0),
+            overflow: *overflow,
         },
         LayerKind::ImageSequence {
             asset_id,
@@ -1184,6 +1246,7 @@ fn eval_layer(
             height,
             fit,
             radius,
+            corner_radii,
             fps: seq_fps,
             frame_index,
             overflow,
@@ -1207,6 +1270,7 @@ fn eval_layer(
                 height: eval_number_at(height, lf, fps).max(0.0) as f32,
                 fit: *fit,
                 radius: eval_number_at(radius, lf, fps).max(0.0) as f32,
+                corner_radii: eval_corner_radii(corner_radii, lf, fps),
                 frame_index: resolve_sequence_frame_index(raw_idx, total, *overflow),
                 src_rect: eval_source_rect(src_rect, lf, fps),
             }
@@ -1217,6 +1281,7 @@ fn eval_layer(
             height,
             fit,
             radius,
+            corner_radii,
             trim_start_sec,
             playback_rate,
             overflow,
@@ -1227,6 +1292,7 @@ fn eval_layer(
             height: eval_number_at(height, lf, fps).max(0.0) as f32,
             fit: *fit,
             radius: eval_number_at(radius, lf, fps).max(0.0) as f32,
+            corner_radii: eval_corner_radii(corner_radii, lf, fps),
             source_time_sec: (*trim_start_sec + (lf / fps) * *playback_rate).max(0.0),
             overflow: *overflow,
         },
@@ -1290,6 +1356,7 @@ fn eval_layer(
             height,
             fit,
             radius,
+            corner_radii,
             trim_start_sec,
             playback_rate,
             frame: explicit_frame,
@@ -1300,6 +1367,7 @@ fn eval_layer(
             height: eval_number_at(height, lf, fps).max(0.0) as f32,
             fit: *fit,
             radius: eval_number_at(radius, lf, fps).max(0.0) as f32,
+            corner_radii: eval_corner_radii(corner_radii, lf, fps),
             source_time_sec: (*trim_start_sec + (lf / fps) * *playback_rate).max(0.0),
             explicit_frame: explicit_frame
                 .as_ref()
@@ -1322,6 +1390,7 @@ fn eval_layer(
             grid_template_columns,
             grid_template_rows,
             radius,
+            corner_radii,
             fill,
             stroke,
             clip_content,
@@ -1342,6 +1411,7 @@ fn eval_layer(
             grid_template_columns: grid_template_columns.clone(),
             grid_template_rows: grid_template_rows.clone(),
             radius: eval_number_at(radius, lf, fps).max(0.0) as f32,
+            corner_radii: eval_corner_radii(corner_radii, lf, fps),
             fill: eval_fill(fill, lf, fps),
             stroke: eval_stroke(stroke, lf, fps),
             clip_content: *clip_content,
@@ -1358,6 +1428,7 @@ fn eval_layer(
         transform,
         blend_mode: layer.blend_mode,
         blur_sigma,
+        backdrop_blur,
         shadow,
         color_adjust,
         outline,

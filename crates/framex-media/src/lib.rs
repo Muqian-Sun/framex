@@ -609,4 +609,116 @@ mod tests {
             "2kHz HPF must attenuate 150Hz sine (>25 dB): raw={r_raw_low:.4}, hp={r_hp_low:.4}"
         );
     }
+
+    #[test]
+    fn m2_gif_and_webp_export_opaque_alpha_odd_dims_and_dedup() {
+        let caps = probe_media_capabilities();
+        assert!(caps.available_video_encoders.iter().any(|e| e == "gif"));
+        assert!(caps.available_video_encoders.iter().any(|e| e == "libwebp_anim"));
+
+        let dir = tempdir().unwrap();
+
+        // Build 2 distinct frames with odd dimensions (95x63) and transparent corner + opaque center:
+        // Frame A: opaque red center (x in 20..75, y in 15..48), transparent outer border
+        // Frame B: opaque green center, transparent outer border
+        let make_sticker = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let (w, h) = (95usize, 63usize);
+            let mut buf = vec![0u8; w * h * 4];
+            for y in 15..48 {
+                for x in 20..75 {
+                    let i = (y * w + x) * 4;
+                    buf[i] = r;
+                    buf[i + 1] = g;
+                    buf[i + 2] = b;
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+        let frame_red = make_sticker(240, 20, 20);
+        let frame_green = make_sticker(20, 235, 20);
+
+        // 1. Transparent odd-dim GIF with repeat_last_frame dedup!
+        let gif_path = dir.path().join("sticker.gif");
+        let gif_spec = OutputSpec {
+            output_path: gif_path.to_string_lossy().into(),
+            codec: VideoCodec::Gif,
+            encoder: EncoderPreference::Auto,
+            alpha: true,
+            width: None,
+            height: None,
+            crop: None,
+            bitrate: None,
+            crf: Some(10),
+            gop: None,
+            preset: None,
+            audio_bitrate: None,
+            audio_sample_rate: None,
+        };
+        let mut genc = VideoStreamEncoder::open(&gif_spec, 95, 63, 10.0, 0, false, true, false).unwrap();
+        assert_eq!(genc.encoder_name(), "gif");
+        assert!(genc.direct_yuv_format(95, 63).is_none());
+        genc.encode_rgba(0, &frame_red, 95, 63).unwrap();
+        genc.repeat_last_frame(1).unwrap(); // dedup merges delay into frame 0!
+        genc.encode_rgba(2, &frame_green, 95, 63).unwrap();
+        let ginfo = genc.finish(None).unwrap();
+        assert_eq!((ginfo.width, ginfo.height, ginfo.alpha), (95, 63, true));
+        assert!(ginfo.bytes > 100);
+
+        // Verify GIF magic bytes, exact 2 merged frames, doubled delay on frame 0, and transparent corner!
+        let gif_bytes = fs::read(&gif_path).unwrap();
+        assert!(gif_bytes.starts_with(b"GIF89a"), "expected GIF89a header");
+        let mut dec_opts = gif::DecodeOptions::new();
+        dec_opts.set_color_output(gif::ColorOutput::RGBA);
+        let mut gdec = dec_opts.read_info(std::io::Cursor::new(&gif_bytes)).unwrap();
+        assert_eq!((gdec.width(), gdec.height()), (95, 63));
+        let gf0 = gdec.read_next_frame().unwrap().unwrap().clone();
+        let gf1 = gdec.read_next_frame().unwrap().unwrap().clone();
+        assert!(gdec.read_next_frame().unwrap().is_none(), "dedup should keep exactly 2 GIF frames");
+        assert_eq!(gf0.delay, 20, "repeat_last_frame must merge 10cs+10cs=20cs delay");
+        assert_eq!(gf1.delay, 10);
+        // Corner (0, 0) must be transparent (alpha == 0); center (47, 31) must be opaque red / green!
+        let mid = (31 * 95 + 47) * 4;
+        assert_eq!(gf0.buffer[3], 0, "GIF alpha corner must be transparent");
+        assert!(gf0.buffer[mid] > 200 && gf0.buffer[mid + 3] == 255, "GIF f0 center must be red");
+        assert_eq!(gf1.buffer[3], 0, "GIF f1 alpha corner must be transparent");
+        assert!(gf1.buffer[mid + 1] > 200 && gf1.buffer[mid + 3] == 255, "GIF f1 center must be green");
+
+        // 2. Transparent & opaque odd-dim animated WebP via FFmpeg libwebp_anim
+        for (tag, alpha) in [("alpha", true), ("opaque", false)] {
+            let webp_path = dir.path().join(format!("anim_{tag}.webp"));
+            let webp_spec = OutputSpec {
+                output_path: webp_path.to_string_lossy().into(),
+                codec: VideoCodec::Webp,
+                encoder: EncoderPreference::Auto,
+                alpha,
+                width: None,
+                height: None,
+                crop: None,
+                bitrate: None,
+                crf: Some(0), // lossless!
+                gop: None,
+                preset: None,
+                audio_bitrate: None,
+                audio_sample_rate: None,
+            };
+            let mut wenc = VideoStreamEncoder::open(&webp_spec, 95, 63, 10.0, 2, false, true, false).unwrap();
+            assert_eq!(wenc.encoder_name(), "libwebp_anim");
+            wenc.encode_rgba(0, &frame_red, 95, 63).unwrap();
+            wenc.repeat_last_frame(1).unwrap();
+            wenc.encode_rgba(2, &frame_green, 95, 63).unwrap();
+            let winfo = wenc.finish(None).unwrap();
+            assert_eq!((winfo.width, winfo.height, winfo.alpha), (95, 63, alpha));
+            assert!(winfo.bytes > 100, "{tag} webp bytes={}", winfo.bytes);
+            let webp_bytes = fs::read(&webp_path).unwrap();
+            assert!(
+                webp_bytes.len() > 16 && &webp_bytes[0..4] == b"RIFF" && &webp_bytes[8..12] == b"WEBP",
+                "expected valid RIFF....WEBP header for {tag}"
+            );
+            assert!(
+                webp_bytes.windows(4).any(|w| w == b"ANIM") && webp_bytes.windows(4).any(|w| w == b"ANMF"),
+                "animated WebP must contain ANIM and ANMF chunks for {tag}"
+            );
+        }
+    }
 }

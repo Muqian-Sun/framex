@@ -396,6 +396,11 @@ pub struct AudioStreamWriter {
 }
 
 impl AudioStreamWriter {
+    /// Returns true if the target video container/codec supports muxing audio streams.
+    pub fn supports_audio(video_codec: VideoCodec) -> bool {
+        !matches!(video_codec, VideoCodec::Gif | VideoCodec::Webp)
+    }
+
     pub fn add_to_output(
         octx: &mut AVFormatContextOutput,
         video_codec: VideoCodec,
@@ -406,6 +411,11 @@ impl AudioStreamWriter {
             VideoCodec::Vp9 => ("libopus", ffi::AV_SAMPLE_FMT_FLT, 48000),
             VideoCodec::Prores4444 => ("pcm_s16le", ffi::AV_SAMPLE_FMT_S16, sample_rate),
             VideoCodec::H264 | VideoCodec::H265 => ("aac", ffi::AV_SAMPLE_FMT_FLTP, sample_rate),
+            VideoCodec::Gif | VideoCodec::Webp => {
+                return Err(MediaError::Audio(
+                    "GIF and WebP containers do not support audio streams".into(),
+                ));
+            }
         };
         let cname = CString::new(enc_name).unwrap();
         let codec = AVCodec::find_encoder_by_name(&cname)
@@ -449,7 +459,7 @@ impl AudioStreamWriter {
     /// Returns the actual encoder sample rate required by the audio stream for `video_codec`.
     pub fn effective_sample_rate(video_codec: VideoCodec, requested: Option<u32>) -> u32 {
         match video_codec {
-            VideoCodec::Vp9 => 48000,
+            VideoCodec::Vp9 | VideoCodec::Gif | VideoCodec::Webp => 48000,
             VideoCodec::Prores4444 | VideoCodec::H264 | VideoCodec::H265 => requested.unwrap_or(48000),
         }
     }

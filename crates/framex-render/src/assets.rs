@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use framex_ir::{
     Diagnostic, ImageSequenceAsset, LayerKind, LayerNode, PaintFill, SceneDocument, SkslShaderSpec,
+    StrokeSpec, VideoOverflow,
 };
 use lru::LruCache;
 use skia_safe::textlayout::{FontCollection, TypefaceFontProvider};
-use skia_safe::{AlphaType, ColorType, Data, FontMgr, Image, ImageInfo, RuntimeEffect};
+use skia_safe::{codec, AlphaType, Codec, ColorType, Data, FontMgr, Image, ImageInfo, RuntimeEffect};
 use thiserror::Error;
 
 use crate::lottie::validate_lottie_bytes;
@@ -88,9 +89,51 @@ impl SharedRgbaImage {
     }
 }
 
+/// Decoded multi-frame animated raster image (GIF / animated WebP) via Skia `Codec`.
+#[derive(Debug)]
+pub struct AnimatedRasterAsset {
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<Arc<SharedRgbaImage>>,
+    /// Cumulative end timestamp in seconds for each frame (`cumulative_sec.len() == frames.len()`).
+    pub cumulative_sec: Vec<f64>,
+    pub total_duration_sec: f64,
+}
+
+impl AnimatedRasterAsset {
+    pub fn frame_index_at(&self, source_time_sec: f64, overflow: VideoOverflow) -> Option<usize> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        if self.frames.len() == 1 || self.total_duration_sec <= 1e-6 {
+            return Some(0);
+        }
+        let t = match overflow {
+            VideoOverflow::Loop => source_time_sec.rem_euclid(self.total_duration_sec),
+            VideoOverflow::Hold => {
+                if source_time_sec >= self.total_duration_sec {
+                    return Some(self.frames.len() - 1);
+                }
+                source_time_sec.max(0.0)
+            }
+            VideoOverflow::Transparent => {
+                if source_time_sec < 0.0 || source_time_sec >= self.total_duration_sec {
+                    return None;
+                }
+                source_time_sec
+            }
+        };
+        let idx = self
+            .cumulative_sec
+            .partition_point(|&end_sec| end_sec <= t + 1e-9);
+        Some(idx.min(self.frames.len() - 1))
+    }
+}
+
 #[derive(Debug)]
 pub enum StoredImageAsset {
     Raster(Arc<SharedRgbaImage>),
+    Animated(Arc<AnimatedRasterAsset>),
     Svg(Arc<Vec<u8>>),
 }
 
@@ -284,6 +327,92 @@ fn decode_raster_bytes(bytes: &[u8], path: &str, id: &str) -> Result<SharedRgbaI
     })
 }
 
+/// Decodes an encoded image (PNG/JPEG/WebP/GIF) via Skia's native `Codec`.
+/// Automatically detects multi-frame animated GIF and animated WebP assets.
+fn decode_image_asset_bytes(
+    bytes: &[u8],
+    path: &str,
+    id: &str,
+) -> Result<StoredImageAsset, RenderError> {
+    let data = Data::new_copy(bytes);
+    if let Some(mut sk_codec) = Codec::from_data(data) {
+        let frame_count = sk_codec.get_frame_count();
+        if frame_count > 1 {
+            let dims = sk_codec.dimensions();
+            if dims.width > 0 && dims.height > 0 {
+                let w = dims.width as u32;
+                let h = dims.height as u32;
+                let row_bytes = (w as usize) * 4;
+                let byte_len = row_bytes * (h as usize);
+                let info = ImageInfo::new(
+                    (w as i32, h as i32),
+                    ColorType::RGBA8888,
+                    AlphaType::Premul,
+                    None,
+                );
+
+                let mut frames: Vec<Arc<SharedRgbaImage>> = Vec::with_capacity(frame_count);
+                let mut cumulative_sec: Vec<f64> = Vec::with_capacity(frame_count);
+                let mut total_sec = 0.0f64;
+
+                for i in 0..frame_count {
+                    let fi = sk_codec.get_frame_info(i);
+                    let mut pixels = vec![0u8; byte_len];
+                    let mut opts = codec::Options {
+                        frame_index: i,
+                        ..Default::default()
+                    };
+                    if let Some(info_i) = fi {
+                        if info_i.required_frame != codec::NO_FRAME {
+                            let req = info_i.required_frame as usize;
+                            if let Some(prev) = frames.get(req) {
+                                pixels.copy_from_slice(&prev.pixels);
+                                opts.prior_frame = Some(req);
+                            }
+                        }
+                    }
+                    let res = sk_codec.get_pixels_with_options(
+                        &info,
+                        &mut pixels,
+                        row_bytes,
+                        Some(&opts),
+                    );
+                    if !matches!(res, codec::Result::Success | codec::Result::IncompleteInput) {
+                        return Err(RenderError::ImageDecode {
+                            id: id.to_string(),
+                            path: path.to_string(),
+                        });
+                    }
+                    // Standard browser/GIF convention: duration <= 0ms defaults to 100ms (0.1s).
+                    let dur_ms = fi.map(|f| f.duration).unwrap_or(100);
+                    let dur_sec = if dur_ms <= 0 {
+                        0.1
+                    } else {
+                        (dur_ms as f64) / 1000.0
+                    };
+                    total_sec += dur_sec;
+                    cumulative_sec.push(total_sec);
+                    frames.push(Arc::new(SharedRgbaImage {
+                        width: w,
+                        height: h,
+                        pixels,
+                    }));
+                }
+
+                return Ok(StoredImageAsset::Animated(Arc::new(AnimatedRasterAsset {
+                    width: w,
+                    height: h,
+                    frames,
+                    cumulative_sec,
+                    total_duration_sec: total_sec,
+                })));
+            }
+        }
+    }
+    let decoded = decode_raster_bytes(bytes, path, id)?;
+    Ok(StoredImageAsset::Raster(Arc::new(decoded)))
+}
+
 /// Immutable asset pool loaded once per render job and shared via `Arc` across all threads.
 pub struct AssetPool {
     pub images: HashMap<String, StoredImageAsset>,
@@ -313,8 +442,8 @@ impl AssetPool {
             if is_svg {
                 images.insert(asset.id.clone(), StoredImageAsset::Svg(Arc::new(bytes)));
             } else {
-                let decoded = decode_raster_bytes(&bytes, &asset.path, &asset.id)?;
-                images.insert(asset.id.clone(), StoredImageAsset::Raster(Arc::new(decoded)));
+                let stored = decode_image_asset_bytes(&bytes, &asset.path, &asset.id)?;
+                images.insert(asset.id.clone(), stored);
             }
         }
 
@@ -471,6 +600,17 @@ pub fn validate_scene_sksl(scene: &SceneDocument) -> Vec<Diagnostic> {
         }
     }
 
+    fn walk_stroke(
+        stroke: &Option<StrokeSpec>,
+        path: &str,
+        compiled: &mut HashMap<String, Result<RuntimeEffect, String>>,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        if let Some(st) = stroke {
+            walk_fill(&st.fill, &format!("{path}.fill"), compiled, diags);
+        }
+    }
+
     fn walk_layer(
         layer: &LayerNode,
         path: &str,
@@ -491,17 +631,32 @@ pub fn validate_scene_sksl(scene: &SceneDocument) -> Vec<Diagnostic> {
                     walk_layer(ch, &format!("{path}.children[{i}]"), compiled, diags);
                 }
             }
-            LayerKind::Layout { fill, children, .. } => {
+            LayerKind::Layout {
+                fill,
+                stroke,
+                children,
+                ..
+            } => {
                 walk_fill(fill, &format!("{path}.fill"), compiled, diags);
+                walk_stroke(stroke, &format!("{path}.stroke"), compiled, diags);
                 for (i, ch) in children.iter().enumerate() {
                     walk_layer(ch, &format!("{path}.children[{i}]"), compiled, diags);
                 }
             }
-            LayerKind::Rect { fill, .. }
-            | LayerKind::Circle { fill, .. }
-            | LayerKind::Polygon { fill, .. }
-            | LayerKind::Path { fill, .. }
-            | LayerKind::MeshWarp { fill, .. } => {
+            LayerKind::Rect { fill, stroke, .. }
+            | LayerKind::Circle { fill, stroke, .. }
+            | LayerKind::Polygon { fill, stroke, .. }
+            | LayerKind::Path { fill, stroke, .. } => {
+                walk_fill(fill, &format!("{path}.fill"), compiled, diags);
+                walk_stroke(stroke, &format!("{path}.stroke"), compiled, diags);
+            }
+            LayerKind::Text { stroke, runs, .. } => {
+                walk_stroke(stroke, &format!("{path}.stroke"), compiled, diags);
+                for (i, r) in runs.iter().enumerate() {
+                    walk_stroke(&r.stroke, &format!("{path}.runs[{i}].stroke"), compiled, diags);
+                }
+            }
+            LayerKind::MeshWarp { fill, .. } => {
                 walk_fill(fill, &format!("{path}.fill"), compiled, diags);
             }
             _ => {}
