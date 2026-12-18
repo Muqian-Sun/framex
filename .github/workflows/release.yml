@@ -147,7 +147,7 @@ jobs:
           python -m pip install -e .
           python -W error -m unittest discover -s tests -v
           python -m build --wheel -C--build-option=--plat-name=${{ matrix.py_plat }} --outdir ../../release-artifacts
-          python -c "import glob, zipfile, sys; whls = glob.glob('../../release-artifacts/*.whl'); assert len(whls) == 1, whls; z = zipfile.ZipFile(whls[0]); assert any(n.startswith('framex/bin/framex-runtime') for n in z.namelist()), z.namelist(); print('Verified embedded runtime in', whls[0])"
+          python ../../scripts/verify_wheel.py ../../release-artifacts
 
       - name: Verify zero standalone binary leak & list packaged SDKs
         run: ls -lh release-artifacts/
