@@ -12,6 +12,8 @@ import struct
 import subprocess
 import sys
 import threading
+import urllib.request
+import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -280,3 +282,124 @@ def _invoke_engine(
         f"framex native engine exited with code {rc} without result"
         + (f": {stderr_text}" if stderr_text else ""),
     )
+
+
+class PreviewHandle:
+    """Handle to a running local framex Studio preview server.
+
+    Supports `with comp.preview() as srv:` context management and explicit `srv.close()`.
+    """
+
+    def __init__(self, info: dict[str, Any], proc: subprocess.Popen[bytes]) -> None:
+        self.url: str = str(info["url"])
+        self.host: str = str(info["host"])
+        self.port: int = int(info["port"])
+        self.scene_id: str = str(info["scene_id"])
+        self.width: int = int(info["width"])
+        self.height: int = int(info["height"])
+        self.fps: float = float(info["fps"])
+        self.total_frames: int = int(info["total_frames"])
+        self.backend: str = str(info["backend"])
+        self.has_audio: bool = bool(info.get("has_audio", False))
+        self._proc: subprocess.Popen[bytes] | None = proc
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            if proc is None:
+                return
+            try:
+                req = urllib.request.Request(f"{self.url}/api/shutdown", data=b"", method="POST")
+                with urllib.request.urlopen(req, timeout=1.5) as resp:
+                    resp.read()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            finally:
+                if proc.stdout and not proc.stdout.closed:
+                    proc.stdout.close()
+                if proc.stderr and not proc.stderr.closed:
+                    proc.stderr.close()
+
+    def __enter__(self) -> PreviewHandle:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _start_preview(command: dict[str, Any], *, open_browser: bool = False) -> PreviewHandle:
+    binary = _resolve_engine_binary()
+    payload = _encode_envelope(command)
+
+    proc = subprocess.Popen(
+        [str(binary), "--sdk-ipc"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(payload)
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+
+    try:
+        while True:
+            raw_line = proc.stdout.readline()
+            if not raw_line:
+                stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                rc = proc.wait()
+                raise FramexError(
+                    "PREVIEW_EXIT",
+                    f"framex preview server exited with code {rc} before becoming ready"
+                    + (f": {stderr_text}" if stderr_text else ""),
+                )
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            ev = msg.get("event")
+            if ev == "preview_ready":
+                handle = PreviewHandle(msg, proc)
+                if open_browser:
+                    try:
+                        webbrowser.open(handle.url)
+                    except Exception:
+                        pass
+                return handle
+            if ev == "error":
+                diags = [
+                    Diagnostic(path=d["path"], code=d["code"], message=d["message"])
+                    for d in msg.get("diagnostics", [])
+                ]
+                proc.wait(timeout=2.0)
+                raise FramexError(msg.get("code", "ENGINE_ERROR"), msg.get("message", "preview error"), diags)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait()
+        except Exception:
+            pass
+        finally:
+            if proc.stdout and not proc.stdout.closed:
+                proc.stdout.close()
+            if proc.stderr and not proc.stderr.closed:
+                proc.stderr.close()
+        raise

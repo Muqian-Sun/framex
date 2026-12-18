@@ -233,3 +233,111 @@ class FrameLayoutReport(TypedDict):
 
 class LayoutInspectResult(TypedDict):
     frames: list[FrameLayoutReport]
+
+
+class VideoStreamInfo(TypedDict):
+    width: int
+    height: int
+    fps: float
+    codec: str
+    pix_fmt: str
+    has_alpha: bool
+    bit_rate: int | None
+    frame_count: int | None
+    rotation_deg: int
+    is_animated: bool
+
+
+class AudioStreamInfo(TypedDict):
+    codec: str
+    sample_rate: int
+    channels: int
+    bit_rate: int | None
+    duration_sec: float | None
+
+
+class MediaInfo(TypedDict):
+    path: str
+    media_type: str
+    format_name: str
+    size_bytes: int
+    duration_sec: float | None
+    bit_rate: int | None
+    video: VideoStreamInfo | None
+    audio: AudioStreamInfo | None
+
+
+class AudioAnalysisReport(TypedDict):
+    path: str
+    sample_rate: int
+    channels: int
+    duration_sec: float
+    fps: float
+    total_frames: int
+    fft_size: int
+    num_bands: int
+    rms: list[float]
+    peak: list[float]
+    db: list[float]
+    bands: list[list[float]]
+    onset_strength: list[float]
+    beats: list[int]
+    beat_times_sec: list[float]
+    estimated_bpm: float | None
+
+
+class CaptionWord(TypedDict):
+    text: str
+    start_sec: float
+    end_sec: float
+
+
+class CaptionCue(TypedDict):
+    index: int
+    start_sec: float
+    end_sec: float
+    text: str
+    words: list[CaptionWord]
+
+
+class ParsedCaptions(TypedDict):
+    format: str
+    cue_count: int
+    duration_sec: float
+    cues: list[CaptionCue]
+
+
+class HighlightedToken(TypedDict):
+    text: str
+    color: ColorRgba
+    bold: bool
+    italic: bool
+    underline: bool
+
+
+class HighlightedLine(TypedDict):
+    line_number: int
+    text: str
+    tokens: list[HighlightedToken]
+
+
+class HighlightedCode(TypedDict):
+    language: str
+    theme: str
+    background: ColorRgba
+    foreground: ColorRgba
+    line_count: int
+    lines: list[HighlightedLine]
+
+
+class PreviewInfo(TypedDict):
+    url: str
+    host: str
+    port: int
+    scene_id: str
+    width: int
+    height: int
+    fps: float
+    total_frames: int
+    backend: str
+    has_audio: bool

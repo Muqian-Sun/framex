@@ -7,14 +7,26 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from ._runtime import FramexSession, _invoke_engine
+from ._presets import (
+    emit_audio_visualizer_preset,
+    emit_captions_preset,
+    emit_chart_preset,
+    emit_code_block_preset,
+    heckbert_nice_ticks,
+    monotone_cubic_svg_path,
+)
+from ._runtime import FramexSession, PreviewHandle, _invoke_engine, _start_preview
 from .types import (
+    AudioAnalysisReport,
     BackendPreference,
     FitTextResult,
     GridResult,
+    HighlightedCode,
     HostProbeReport,
     LayoutInspectResult,
+    MediaInfo,
     OutputInput,
+    ParsedCaptions,
     ProgressEvent,
     RenderResult,
     StillResult,
@@ -879,11 +891,37 @@ def _to_mesh_warp_mode(mesh: dict[str, Any], duration: int) -> dict[str, Any]:
 
 
 class SequenceBuilder:
-    def __init__(self, layers: list[dict[str, Any]], from_frame: int, duration: int, next_id: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        layers: list[dict[str, Any]],
+        from_frame: int,
+        duration: int,
+        next_id: Callable[[], str],
+        fps: float = 30.0,
+    ) -> None:
         self._layers = layers
         self._from = from_frame
         self._duration = duration
         self._next_id = next_id
+        self.fps = float(fps)
+
+    @property
+    def duration_frames(self) -> int:
+        return self._duration
+
+    def sub_sequence(
+        self,
+        rel_from: int,
+        sub_duration: int,
+        build: Callable[[SequenceBuilder], None] | None = None,
+    ) -> SequenceBuilder:
+        start = max(0, int(round(rel_from)))
+        dur = max(0, min(self._duration - start, int(round(sub_duration))))
+        child = SequenceBuilder(self._layers, self._from + start, dur, self._next_id, self.fps)
+        if build is not None and dur > 0:
+            build(child)
+            return self
+        return child
 
     def __enter__(self) -> SequenceBuilder:
         return self
@@ -899,7 +937,7 @@ class SequenceBuilder:
             return {"mode": mode, "layer": matte["layer"]}
         build_fn = matte["build"]
         matte_layers: list[dict[str, Any]] = []
-        build_fn(SequenceBuilder(matte_layers, self._from, self._duration, self._next_id))
+        build_fn(SequenceBuilder(matte_layers, self._from, self._duration, self._next_id, self.fps))
         if len(matte_layers) == 1:
             layer = matte_layers[0]
         else:
@@ -1316,7 +1354,7 @@ class SequenceBuilder:
         node = self._common(**common)
         node["kind"] = {"type": "group", "children": children, "preserve_3d": bool(preserve_3d)}
         self._layers.append(node)
-        child_seq = SequenceBuilder(children, self._from, self._duration, self._next_id)
+        child_seq = SequenceBuilder(children, self._from, self._duration, self._next_id, self.fps)
         if build_children is not None:
             build_children(child_seq)
             return self
@@ -1373,7 +1411,7 @@ class SequenceBuilder:
             "children": children,
         }
         self._layers.append(node)
-        child_seq = SequenceBuilder(children, self._from, self._duration, self._next_id)
+        child_seq = SequenceBuilder(children, self._from, self._duration, self._next_id, self.fps)
         if build_children is not None:
             build_children(child_seq)
             return self
@@ -1431,11 +1469,38 @@ class SequenceBuilder:
             "children": children,
         }
         self._layers.append(node)
-        child_seq = SequenceBuilder(children, self._from, self._duration, self._next_id)
+        child_seq = SequenceBuilder(children, self._from, self._duration, self._next_id, self.fps)
         if build_children is not None:
             build_children(child_seq)
             return self
         return child_seq
+
+    def captions(self, cues: Any, **kwargs: Any) -> SequenceBuilder:
+        """Renders karaoke / highlight / typewriter / plain captions from `parse_captions()` cues."""
+        emit_captions_preset(self, cues, **kwargs)
+        return self
+
+    def code_block(self, highlighted: HighlightedCode, **kwargs: Any) -> SequenceBuilder:
+        """Renders a syntax-highlighted code card from `highlight_code()` output."""
+        emit_code_block_preset(self, highlighted, anim=anim, easing=Easing, **kwargs)
+        return self
+
+    def chart(self, *, type: str, width: float, height: float, **kwargs: Any) -> SequenceBuilder:
+        """Renders animated data charts (`bar`, `horizontal_bar`, `line`, `area`, `donut`, `pie`)."""
+        emit_chart_preset(self, chart_type=type, width=width, height=height, anim=anim, easing=Easing, **kwargs)
+        return self
+
+    def audio_visualizer(
+        self,
+        analysis: AudioAnalysisReport,
+        *,
+        width: float,
+        height: float,
+        **kwargs: Any,
+    ) -> SequenceBuilder:
+        """Renders an audio-reactive equalizer / waveform / circular spectrum driven by `analyze_audio()`."""
+        emit_audio_visualizer_preset(self, analysis, width=width, height=height, anim=anim, **kwargs)
+        return self
 
 
 class Composition:
@@ -1660,7 +1725,7 @@ class Composition:
             self._layer_seq += 1
             return f"layer_{self._layer_seq}"
 
-        return SequenceBuilder(self._doc["layers"], int(from_frame), int(duration), _next_id)
+        return SequenceBuilder(self._doc["layers"], int(from_frame), int(duration), _next_id, self._doc["fps"])
 
     def series(
         self,
@@ -2077,6 +2142,28 @@ class Composition:
             on_progress=on_progress,  # type: ignore[arg-type]
         )
 
+    def preview(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        scale: float = 0.5,
+        backend: BackendPreference = "auto",
+        open: bool = False,
+    ) -> PreviewHandle:
+        """Starts a lightweight local interactive Studio preview server for this composition."""
+        return _start_preview(
+            {
+                "op": "preview",
+                "scene": self._doc,
+                "host": host,
+                "port": int(port),
+                "scale": float(scale),
+                "backend": backend,
+            },
+            open_browser=open,
+        )
+
 
 def measure_text(
     text: str = "",
@@ -2175,5 +2262,100 @@ def probe(
 ) -> HostProbeReport:
     return _invoke_engine(  # type: ignore[return-value]
         {"op": "probe"},
+        session=session,
+    )
+
+
+def inspect_media(
+    path: str | Path,
+    *,
+    session: FramexSession | None = None,
+) -> MediaInfo:
+    """Inspects video, audio, static image, SVG, or animated GIF / WebP metadata in-process."""
+    return _invoke_engine(  # type: ignore[return-value]
+        {"op": "inspect_media", "path": str(Path(path).resolve())},
+        session=session,
+    )
+
+
+def analyze_audio(
+    path: str | Path,
+    *,
+    fps: float = 30.0,
+    fft_size: int = 1024,
+    num_bands: int = 32,
+    min_hz: float = 40.0,
+    max_hz: float = 16000.0,
+    min_db: float = -70.0,
+    max_db: float = -6.0,
+    smoothing: float = 0.5,
+    beat_sensitivity: float = 1.4,
+    min_beat_gap_sec: float = 0.18,
+    start_sec: float = 0.0,
+    duration_sec: float | None = None,
+    session: FramexSession | None = None,
+) -> AudioAnalysisReport:
+    """Analyzes an audio (or video) file with SIMD realfft into frame-aligned RMS, bands, and beats."""
+    return _invoke_engine(  # type: ignore[return-value]
+        {
+            "op": "analyze_audio",
+            "path": str(Path(path).resolve()),
+            "fps": float(fps),
+            "fft_size": int(fft_size),
+            "num_bands": int(num_bands),
+            "min_hz": float(min_hz),
+            "max_hz": float(max_hz),
+            "min_db": float(min_db),
+            "max_db": float(max_db),
+            "smoothing": float(smoothing),
+            "beat_sensitivity": float(beat_sensitivity),
+            "min_beat_gap_sec": float(min_beat_gap_sec),
+            "start_sec": float(start_sec),
+            "duration_sec": float(duration_sec) if duration_sec is not None else None,
+        },
+        session=session,
+    )
+
+
+def parse_captions(
+    *,
+    path: str | Path | None = None,
+    content: str | None = None,
+    format: str = "auto",
+    max_words_per_cue: int | None = None,
+    max_chars_per_cue: int | None = None,
+    offset_sec: float = 0.0,
+    session: FramexSession | None = None,
+) -> ParsedCaptions:
+    """Parses SRT, WebVTT (with inline karaoke timestamps), or Whisper JSON into timed word-level cues."""
+    return _invoke_engine(  # type: ignore[return-value]
+        {
+            "op": "parse_captions",
+            "path": str(Path(path).resolve()) if path is not None else None,
+            "content": content,
+            "format": format,
+            "max_words_per_cue": int(max_words_per_cue) if max_words_per_cue is not None else None,
+            "max_chars_per_cue": int(max_chars_per_cue) if max_chars_per_cue is not None else None,
+            "offset_sec": float(offset_sec),
+        },
+        session=session,
+    )
+
+
+def highlight_code(
+    code: str,
+    *,
+    language: str = "txt",
+    theme: str = "OneHalfDark",
+    session: FramexSession | None = None,
+) -> HighlightedCode:
+    """Highlights source code via native Rust syntect + two-face (100+ languages, 30+ themes)."""
+    return _invoke_engine(  # type: ignore[return-value]
+        {
+            "op": "highlight_code",
+            "code": code,
+            "language": language,
+            "theme": theme,
+        },
         session=session,
     )

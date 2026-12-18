@@ -767,6 +767,112 @@ class TestFramexPythonSdk(unittest.TestCase):
                 st = replay.still(st_out, frame=5)
                 self.assertTrue(st_out.is_file() and st["bytes"] > 800)
 
+    def test_m3_media_audio_captions_highlight_presets_and_preview(self) -> None:
+        import urllib.request
+
+        with tempfile.TemporaryDirectory(prefix="framex-py-m3-") as td:
+            tmp = Path(td)
+
+            # 0. Heckbert Nice Numbers & Fritsch-Carlson Monotone Cubic Spline
+            axis = framex.heckbert_nice_ticks(0, 87, 5)
+            self.assertEqual(axis["min"], 0)
+            self.assertEqual(axis["step"], 20)
+            spline = framex.monotone_cubic_svg_path([(0, 100), (50, 100), (100, 0), (150, 0)])
+            self.assertTrue(spline.startswith("M 0.00 100.00 C ") and "150.00 0.00" in spline)
+
+            wav_path = tmp / "tone.wav"
+            write_sine_wav(wav_path, 1.0)
+
+            with FramexSession() as session:
+                # 1. inspect_media + analyze_audio
+                wav_info = framex.inspect_media(wav_path, session=session)
+                self.assertEqual(wav_info["media_type"], "audio")
+                self.assertEqual(wav_info["audio"]["sample_rate"], 44100)  # type: ignore[index]
+
+                analysis = framex.analyze_audio(wav_path, fps=10, num_bands=16, smoothing=0.0, session=session)
+                self.assertEqual(analysis["total_frames"], 10)
+                self.assertEqual(len(analysis["bands"][5]), 16)
+                self.assertGreater(analysis["rms"][5], 0.15)
+
+                # 2. parse_captions (WebVTT inline karaoke timestamps)
+                vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nFramex <00:00:00.300>renders <00:00:00.650>fast\n"
+                caps = framex.parse_captions(content=vtt, format="auto", session=session)
+                self.assertEqual(caps["format"], "vtt")
+                self.assertEqual(len(caps["cues"][0]["words"]), 3)
+
+                # 3. highlight_code (Python + Dracula)
+                hl = framex.highlight_code("def render(fps: int = 60) -> int:\n    return fps * 2\n", language="py", theme="Dracula", session=session)
+                self.assertEqual(hl["language"], "Python")
+                self.assertEqual(hl["theme"], "Dracula")
+                self.assertEqual(hl["line_count"], 2)
+                self.assertGreaterEqual(len(hl["lines"][0]["tokens"]), 3)
+
+                # 4. Compose ALL 4 presets (code_block, chart, audio_visualizer, captions) + audio
+                comp = (
+                    Composition("PyM3Dashboard", 640, 360, 10, 10, background="#0B1120", session=session)
+                    .audio(wav_path, start_frame=0, duration_sec=1.0, volume=0.4)
+                )
+                with comp.sequence(0, 10) as s:
+                    s.code_block(hl, id="code_card", x=16, y=16, width=300, title="render.py", highlight_lines=[1], reveal_mode="lines")
+                    s.chart(
+                        id="bar_chart",
+                        type="bar",
+                        x=332,
+                        y=16,
+                        width=292,
+                        height=156,
+                        title="FPS",
+                        background="#111827",
+                        data=[
+                            {"label": "M1", "value": 34},
+                            {"label": "M2", "value": 50},
+                            {"label": "M3", "value": 60},
+                        ],
+                    )
+                    s.chart(
+                        id="hbar_chart",
+                        type="horizontal_bar",
+                        x=16,
+                        y=184,
+                        width=220,
+                        height=112,
+                        data=[{"label": "CPU", "value": 50}, {"label": "GPU", "value": 95}],
+                    )
+                    s.audio_visualizer(analysis, id="eq_bars", style="bars", x=252, y=188, width=180, height=96, bar_count=16, fill="#22C55E")
+                    s.audio_visualizer(analysis, id="eq_wave", style="waveform", x=444, y=188, width=176, height=96, bar_count=20, fill="#F59E0B")
+                    s.captions(caps, id="sub", mode="karaoke", x=40, y=304, width=560, font_size=22, box_fill="rgba(15,23,42,0.8)")
+
+                comp.validate()
+                out_mp4 = tmp / "m3_py.mp4"
+                res = comp.render(
+                    [{"path": out_mp4, "codec": "h264", "encoder": "software", "preset": "ultrafast"}],
+                    backend="cpu",
+                )
+                self.assertEqual(res["frames_rendered"], 10)
+                mp4_info = framex.inspect_media(out_mp4, session=session)
+                self.assertEqual(mp4_info["media_type"], "video")
+                self.assertEqual(mp4_info["video"]["width"], 640)  # type: ignore[index]
+
+                # 5. Live localhost interactive Studio preview() server E2E
+                with comp.preview(port=0, scale=0.5, backend="cpu") as srv:
+                    self.assertGreater(srv.port, 0)
+                    self.assertTrue(srv.has_audio)
+                    with urllib.request.urlopen(f"{srv.url}/", timeout=5) as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertIn("framex Studio", r.read().decode("utf-8"))
+                    with urllib.request.urlopen(f"{srv.url}/api/meta", timeout=5) as r:
+                        meta = json.loads(r.read().decode("utf-8"))
+                        self.assertEqual(meta["scene_id"], "PyM3Dashboard")
+                    with urllib.request.urlopen(f"{srv.url}/api/frame/4?scale=0.5", timeout=5) as r:
+                        png_bytes = r.read()
+                        self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+                    with urllib.request.urlopen(f"{srv.url}/api/layout/4", timeout=5) as r:
+                        lay = json.loads(r.read().decode("utf-8"))
+                        self.assertGreater(len(lay["frames"][0]["nodes"]), 0)
+                    with urllib.request.urlopen(f"{srv.url}/api/audio", timeout=5) as r:
+                        wav_bytes = r.read()
+                        self.assertTrue(wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE")
+
 
 if __name__ == "__main__":
     unittest.main()

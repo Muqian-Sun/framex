@@ -1007,3 +1007,190 @@ test('TypeScript SDK M2: series, transitionSeries (audio crossfade), backdropBlu
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('TypeScript SDK M3: inspectMedia, analyzeAudio, parseCaptions, highlightCode, presets (captions/codeBlock/chart/audioVisualizer), and live preview()', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-m3-'));
+  const session = new FramexSession();
+  try {
+    // 0. Verify Heckbert Nice Numbers & Fritsch-Carlson Monotone Cubic Spline math helpers
+    const axis = sdk.heckbertNiceTicks(0, 87, 5);
+    assert.equal(axis.min, 0);
+    assert.ok(axis.max >= 87 && axis.step === 20, `expected Heckbert step=20, got ${JSON.stringify(axis)}`);
+    const spline = sdk.monotoneCubicSvgPath([
+      [0, 100],
+      [50, 100],
+      [100, 0],
+      [150, 0],
+    ]);
+    assert.ok(spline.startsWith('M 0.00 100.00 C ') && spline.includes('150.00 0.00'));
+    // Fritsch-Carlson monotonicity guarantees zero overshoot on flat plateaus (control points stay within [0, 100])
+    const cyMatches = [...spline.matchAll(/C [\d.-]+ ([\d.-]+) [\d.-]+ ([\d.-]+)/g)];
+    assert.equal(cyMatches.length, 3);
+    for (const m of cyMatches) {
+      const y1 = Number(m[1]);
+      const y2 = Number(m[2]);
+      assert.ok(y1 >= -1e-3 && y1 <= 100.001 && y2 >= -1e-3 && y2 <= 100.001, `overshoot detected: ${spline}`);
+    }
+
+    // 1. Audio fixture -> inspectMedia + analyzeAudio (realfft SIMD)
+    const wavPath = path.join(tmp, 'tone.wav');
+    writeWav(wavPath, 1.0);
+    const wavInfo = await sdk.inspectMedia(wavPath, { session });
+    assert.equal(wavInfo.media_type, 'audio');
+    assert.equal(wavInfo.audio?.sample_rate, 44100);
+
+    const analysis = await sdk.analyzeAudio(wavPath, { fps: 10, numBands: 16, smoothing: 0, session });
+    assert.equal(analysis.total_frames, 10);
+    assert.equal(analysis.bands.length, 10);
+    assert.equal(analysis.bands[5]!.length, 16);
+    assert.ok(analysis.rms[5]! > 0.15, `expected audible RMS, got ${analysis.rms[5]}`);
+
+    // 2. parseCaptions (WebVTT inline karaoke timestamps + pagination)
+    const vtt =
+      'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nFramex <00:00:00.300>renders <00:00:00.650>fast\n';
+    const caps = await sdk.parseCaptions({ content: vtt, format: 'auto', session });
+    assert.equal(caps.format, 'vtt');
+    assert.equal(caps.cue_count, 1);
+    assert.equal(caps.cues[0]!.words.length, 3);
+
+    // 3. highlightCode (TypeScript + Dracula via pure-Rust syntect + two-face)
+    const hl = await sdk.highlightCode('export const fps: number = 60;\nreturn fps * 2;\n', {
+      language: 'ts',
+      theme: 'Dracula',
+      session,
+    });
+    assert.equal(hl.language, 'TypeScript');
+    assert.equal(hl.theme, 'Dracula');
+    assert.equal(hl.line_count, 2);
+    assert.ok(hl.lines[0]!.tokens.length >= 3);
+
+    // 4. Build full M3 dashboard composition using ALL 4 Agent presets + audio track
+    const comp = new Composition({
+      id: 'TsM3Dashboard',
+      width: 640,
+      height: 360,
+      fps: 10,
+      totalFrames: 10,
+      background: '#0B1120',
+      session,
+    })
+      .audio({ path: wavPath, startFrame: 0, durationSec: 1.0, volume: 0.4 })
+      .sequence(0, 10, (s) => {
+        s.codeBlock({
+          id: 'code_card',
+          highlighted: hl,
+          x: 16,
+          y: 16,
+          width: 300,
+          title: 'engine.ts',
+          highlightLines: [1],
+          revealMode: 'lines',
+        });
+        s.chart({
+          id: 'area_chart',
+          type: 'area',
+          x: 332,
+          y: 16,
+          width: 292,
+          height: 156,
+          title: 'FPS',
+          background: '#111827',
+          labels: ['Q1', 'Q2', 'Q3', 'Q4'],
+          series: [{ name: 'CPU', values: [18, 34, 48, 52], color: '#38BDF8' }],
+        });
+        s.chart({
+          id: 'donut_chart',
+          type: 'donut',
+          x: 16,
+          y: 184,
+          width: 220,
+          height: 112,
+          data: [
+            { label: 'Skia', value: 55 },
+            { label: 'FFmpeg', value: 30 },
+            { label: 'Audio', value: 15 },
+          ],
+        });
+        s.audioVisualizer({
+          id: 'eq_bars',
+          analysis,
+          style: 'mirror_bars',
+          x: 252,
+          y: 188,
+          width: 180,
+          height: 96,
+          barCount: 16,
+          fill: '#22C55E',
+        });
+        s.audioVisualizer({
+          id: 'eq_circle',
+          analysis,
+          style: 'circular',
+          x: 452,
+          y: 182,
+          width: 110,
+          height: 110,
+          barCount: 12,
+          fill: '#F59E0B',
+        });
+        s.captions({
+          id: 'sub',
+          cues: caps,
+          mode: 'highlight',
+          x: 40,
+          y: 304,
+          width: 560,
+          fontSize: 22,
+          boxFill: 'rgba(15,23,42,0.8)',
+        });
+      });
+
+    await comp.validate();
+    const outMp4 = path.join(tmp, 'm3_ts.mp4');
+    const res = await comp.render({
+      backend: 'cpu',
+      outputs: [{ path: outMp4, codec: 'h264', encoder: { mode: 'software' }, preset: 'ultrafast' }],
+    });
+    assert.equal(res.frames_rendered, 10);
+    const mp4Info = await sdk.inspectMedia(outMp4, { session });
+    assert.equal(mp4Info.media_type, 'video');
+    assert.equal(mp4Info.video?.width, 640);
+    assert.equal(mp4Info.video?.height, 360);
+
+    // 5. Live localhost interactive Studio preview() server E2E
+    const srv = await comp.preview({ port: 0, scale: 0.5, backend: 'cpu' });
+    try {
+      assert.ok(srv.port > 0 && srv.url.startsWith('http://127.0.0.1:'));
+      assert.equal(srv.has_audio, true);
+      const htmlResp = await fetch(`${srv.url}/`);
+      assert.equal(htmlResp.status, 200);
+      assert.ok((await htmlResp.text()).includes('framex Studio'));
+
+      const metaResp = await fetch(`${srv.url}/api/meta`);
+      assert.equal(metaResp.status, 200);
+      const metaJson = (await metaResp.json()) as { scene_id: string; total_frames: number };
+      assert.equal(metaJson.scene_id, 'TsM3Dashboard');
+      assert.equal(metaJson.total_frames, 10);
+
+      const frameResp = await fetch(`${srv.url}/api/frame/4?scale=0.5`);
+      assert.equal(frameResp.status, 200);
+      const pngBytes = Buffer.from(await frameResp.arrayBuffer());
+      assert.ok(pngBytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])));
+
+      const layoutResp = await fetch(`${srv.url}/api/layout/4`);
+      assert.equal(layoutResp.status, 200);
+      const layoutJson = (await layoutResp.json()) as { frames: Array<{ nodes: unknown[] }> };
+      assert.ok(layoutJson.frames[0]!.nodes.length > 0);
+
+      const audioResp = await fetch(`${srv.url}/api/audio`);
+      assert.equal(audioResp.status, 200);
+      const wavBuf = Buffer.from(await audioResp.arrayBuffer());
+      assert.ok(wavBuf.subarray(0, 4).equals(Buffer.from('RIFF')) && wavBuf.subarray(8, 12).equals(Buffer.from('WAVE')));
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -585,4 +585,48 @@ mod tests {
             "expected INVALID_CONTAINER for wrong gif/webp extensions, got {bad_ext_diags:?}"
         );
     }
+
+    #[test]
+    fn m3_protocol_commands_roundtrip_with_defaults() {
+        let cmds = vec![
+            serde_json::json!({ "op": "inspect_media", "path": "/tmp/demo.mp4" }),
+            serde_json::json!({ "op": "analyze_audio", "path": "/tmp/music.wav" }),
+            serde_json::json!({ "op": "parse_captions", "content": "1\n00:00:00,000 --> 00:00:01,000\nHi\n" }),
+            serde_json::json!({ "op": "highlight_code", "code": "const x: number = 1;", "language": "ts" }),
+        ];
+        for cmd in cmds {
+            let req_val = serde_json::json!({
+                "magic": "FRMX",
+                "version": PROTOCOL_VERSION,
+                "sdk_name": "test",
+                "sdk_version": "0.1.0",
+                "command": cmd,
+            });
+            let req: ProtocolRequest = serde_json::from_value(req_val).expect("parse json request");
+            let packed = encode_request(&req).expect("encode msgpack");
+            let decoded = decode_request(&packed).expect("decode msgpack");
+            match decoded.command {
+                RuntimeCommand::InspectMedia { path } => assert_eq!(path, "/tmp/demo.mp4"),
+                RuntimeCommand::AnalyzeAudio { fps, fft_size, num_bands, min_hz, max_hz, smoothing, beat_sensitivity, .. } => {
+                    assert_eq!(fps, 30.0);
+                    assert_eq!(fft_size, 1024);
+                    assert_eq!(num_bands, 32);
+                    assert_eq!(min_hz, 40.0);
+                    assert_eq!(max_hz, 16_000.0);
+                    assert!((smoothing - 0.5).abs() < 1e-6);
+                    assert!((beat_sensitivity - 1.4).abs() < 1e-6);
+                }
+                RuntimeCommand::ParseCaptions { content, offset_sec, .. } => {
+                    assert!(content.unwrap().contains("Hi"));
+                    assert_eq!(offset_sec, 0.0);
+                }
+                RuntimeCommand::HighlightCode { code, language, theme } => {
+                    assert!(code.contains("const x"));
+                    assert_eq!(language, "ts");
+                    assert_eq!(theme, "OneHalfDark");
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    }
 }

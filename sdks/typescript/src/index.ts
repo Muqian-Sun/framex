@@ -1,3 +1,17 @@
 export * from './types.js';
 export { FramexError, FramexSession } from './runtime.js';
 export * from './composition.js';
+export {
+  heckbertNiceTicks,
+  monotoneCubicSvgPath,
+  type AudioVisualizerPresetInput,
+  type AudioVisualizerStyle,
+  type CaptionsPresetInput,
+  type CaptionStyleMode,
+  type ChartDatum,
+  type ChartPresetInput,
+  type ChartSeries,
+  type ChartType,
+  type CodeBlockPresetInput,
+  type NiceAxisScale,
+} from './presets.js';

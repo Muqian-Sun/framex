@@ -8,8 +8,9 @@ pub mod layout;
 pub mod lottie;
 
 pub use assets::{
-    validate_scene_lotties, validate_scene_sksl, AssetPool, CachedLayerEntry, DecodedVideoFrame,
-    RenderError, SharedImageSequenceCache, SharedLayerCache, SharedRgbaImage,
+    inspect_image_file, validate_scene_lotties, validate_scene_sksl, AssetPool, CachedLayerEntry,
+    DecodedVideoFrame, ImageInspectInfo, RenderError, SharedImageSequenceCache, SharedLayerCache,
+    SharedRgbaImage,
 };
 pub use backend::{probe_gpu, ActiveBackend, AsyncYuvFrame, GpuProbeInfo, RenderSession};
 pub use layout::{fit_text_size, inspect_scene_layout, measure_text_metrics};

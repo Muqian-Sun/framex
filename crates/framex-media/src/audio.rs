@@ -22,6 +22,37 @@ pub struct MixedAudio {
     pub interleaved_f32: Vec<f32>,
 }
 
+impl MixedAudio {
+    /// Encodes the mixed stereo f32 buffer as a standard 16-bit PCM RIFF/WAVE payload for browser preview playback.
+    pub fn to_wav_bytes(&self) -> Vec<u8> {
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let n_i16 = self.interleaved_f32.len();
+        let data_bytes = (n_i16 * 2) as u32;
+        let byte_rate = self.sample_rate * (channels as u32) * ((bits_per_sample / 8) as u32);
+        let block_align = channels * (bits_per_sample / 8);
+
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36u32.saturating_add(data_bytes)).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&self.sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in &self.interleaved_f32 {
+            let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
 /// Decodes and mixes all active AudioTracks for `[start_frame, start_frame + frame_count)` into stereo PCM.
 pub fn mix_audio_tracks(
     tracks: &[AudioTrack],

@@ -5,11 +5,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import http from 'node:http';
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { encode } from '@msgpack/msgpack';
-import type { Diagnostic, HostProbeReport, ProgressEvent } from './types.js';
+import type { Diagnostic, HostProbeReport, PreviewHandle, PreviewReadyInfo, ProgressEvent } from './types.js';
 
 const PROTOCOL_MAGIC = 'FRMX';
 const PROTOCOL_VERSION = 1;
@@ -331,6 +332,154 @@ export async function _invokeEngine<T>(
           new FramexError(
             'ENGINE_EXIT',
             `framex native engine exited with code ${code} without result${stderrBuf ? `: ${stderrBuf.trim()}` : ''}`,
+          ),
+        );
+      }
+    });
+
+    child.stdin.end(framed);
+  });
+}
+
+function openBrowserUrl(url: string): void {
+  try {
+    if (process.platform === 'darwin') {
+      spawn('open', [url], { stdio: 'ignore', detached: true }).unref();
+    } else if (process.platform === 'win32') {
+      spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', detached: true }).unref();
+    } else {
+      spawn('xdg-open', [url], { stdio: 'ignore', detached: true }).unref();
+    }
+  } catch {
+    // Best-effort browser open
+  }
+}
+
+/** @internal */
+export async function _startPreview(
+  command: Record<string, unknown>,
+  opts: { open?: boolean } = {},
+): Promise<PreviewHandle> {
+  const bin = _resolveEngineBinary();
+  const framed = encodeEnvelope(command);
+
+  return new Promise<PreviewHandle>((resolve, reject) => {
+    const child = spawn(bin, ['--sdk-ipc'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let readySettled = false;
+    let closed = false;
+
+    const closePromise = new Promise<void>((resClose) => {
+      child.once('close', () => {
+        closed = true;
+        resClose();
+      });
+    });
+
+    const handleLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let msg: any;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (msg.event === 'preview_ready' && !readySettled) {
+        readySettled = true;
+        const info: PreviewReadyInfo = {
+          url: msg.url,
+          host: msg.host,
+          port: msg.port,
+          scene_id: msg.scene_id,
+          width: msg.width,
+          height: msg.height,
+          fps: msg.fps,
+          total_frames: msg.total_frames,
+          backend: msg.backend,
+          has_audio: Boolean(msg.has_audio),
+        };
+        if (opts.open) {
+          openBrowserUrl(info.url);
+        }
+        const close = async (): Promise<void> => {
+          if (closed) return;
+          await new Promise<void>((resReq) => {
+            const req = http.request(
+              {
+                hostname: info.host,
+                port: info.port,
+                path: '/api/shutdown',
+                method: 'POST',
+                timeout: 1500,
+              },
+              (resp) => {
+                resp.resume();
+                resp.on('end', () => resReq());
+              },
+            );
+            req.on('error', () => resReq());
+            req.on('timeout', () => {
+              req.destroy();
+              resReq();
+            });
+            req.end();
+          });
+          await Promise.race([
+            closePromise,
+            new Promise<void>((resT) =>
+              setTimeout(() => {
+                if (!closed) child.kill();
+                resT();
+              }, 2000).unref(),
+            ),
+          ]);
+        };
+        const handle: PreviewHandle = {
+          ...info,
+          close,
+          async [Symbol.asyncDispose]() {
+            await close();
+          },
+        };
+        resolve(handle);
+      } else if (msg.event === 'error' && !readySettled) {
+        readySettled = true;
+        reject(new FramexError(msg.code ?? 'ENGINE_ERROR', msg.message ?? 'preview error', msg.diagnostics ?? []));
+      }
+    };
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      let nl = stdoutBuf.indexOf('\n');
+      while (nl >= 0) {
+        const line = stdoutBuf.slice(0, nl);
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        handleLine(line);
+        nl = stdoutBuf.indexOf('\n');
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrBuf += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      if (!readySettled) {
+        readySettled = true;
+        reject(new FramexError('SPAWN_ERROR', `Failed to start framex preview server: ${err.message}`));
+      }
+    });
+
+    child.on('close', (code) => {
+      if (stdoutBuf.trim()) handleLine(stdoutBuf);
+      if (!readySettled) {
+        readySettled = true;
+        reject(
+          new FramexError(
+            'PREVIEW_EXIT',
+            `framex preview server exited with code ${code} before becoming ready${stderrBuf ? `: ${stderrBuf.trim()}` : ''}`,
           ),
         );
       }
