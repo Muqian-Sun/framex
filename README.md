@@ -14,6 +14,7 @@
   - **玻璃拟态、遮罩、特效与着色器**：原生 **`backdropBlur` 毛玻璃（Skia `SaveLayerRec::backdrop`）**、四角独立圆角（`radius: [tl, tr, br, bl]`）、渐变/纹理/SkSL 描边（`stroke.fill`）、动画可反转裁剪（Rect/Circle/SVG Path）、**Alpha / Luma / Inverted Mattes**、**SkSL `RuntimeEffect`** 自定义片元着色器（支持 `u_time`/`u_frame`/`u_resolution` 与图像 uniform，校验期 fail-closed 编译检查）、色彩矩阵调色（`brightness/contrast/saturation/hueRotate/exposure/matrix`）、形态学描边（`outline`）、高斯模糊、投影、25 种混合模式。
   - **动态矢量、路径运动、Lottie 与动图**：原生 **`MotionPath`**（基于 Skia `PathMeasure::pos_tan` 沿 SVG 曲线自动定位与切线旋转）、SVG 动态路径与 **路径修剪（`trimStart/End/Offset`）** + 虚线相位动画、**ThorVG 原生跨平台 Lottie**（带帧级 LRU 缓存与按需 GPU 纹理提升）、Sprite Sheet 裁剪、字节预算 LRU 流式 **ImageSequence**，以及 **动图 GIF / Animated WebP 原生输入解码与透明导出**。
   - **影视快门运动模糊 & 音频 DSP**：全局或按图层选择性 **Shutter-Angle Motion Blur**（2–32 子采样，支持快门角度/相位）、嵌套视频画中画 + 多轨 48 kHz 立体声混音（动态音量包络、W3C 立体声声像 `pan`、实时动态 `biquad` 低通/高通滤波器）、单遍多规格并发输出（MP4 / WebM / ProRes / GIF / WebP）、透明通道视频与动图（**WebM VP9 `yuva420p`** + **ProRes 4444 `.mov`** + **透明 GIF / 透明 Animated WebP**）。
+  - **媒体分析、字幕卡拉 OK、Agent 组件预设与本地预览**：进程内 **`inspectMedia`**（视频/音频/图片/SVG/动图元信息探测）、SIMD **`analyzeAudio`**（`realfft` 逐帧 RMS / 对数频带频谱 / Spectral Flux 节拍与 BPM 检测）、**`parseCaptions` + `captions`**（`subtp` 原生解析 SRT / WebVTT 含行内时间戳 / Whisper JSON + CJK 分词分页与卡拉 OK 胶囊高亮）、**`highlightCode` + `codeBlock`**（纯 Rust `syntect` + `two-face` 100+ 语言与 30+ 主题代码卡片）、**`chart`**（Heckbert 刻度 + Fritsch-Carlson 单调三次样条柱状/折线/面积/环饼图）、**`audioVisualizer`**（频谱柱/镜像柱/波形/环形），以及零打包内置 **`comp.preview()`** 本地交互 Studio（内存直出 PNG 帧 + 同步混音试听 + 实时 `inspectLayout` 边界框与溢出告警叠加）。
 
 ---
 

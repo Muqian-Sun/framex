@@ -4,13 +4,24 @@
  */
 
 import path from 'node:path';
-import { FramexSession, _invokeEngine } from './runtime.js';
+import { FramexSession, _invokeEngine, _startPreview } from './runtime.js';
+import {
+  emitAudioVisualizerPreset,
+  emitCaptionsPreset,
+  emitChartPreset,
+  emitCodeBlockPreset,
+  type AudioVisualizerPresetInput,
+  type CaptionsPresetInput,
+  type ChartPresetInput,
+  type CodeBlockPresetInput,
+} from './presets.js';
 import type {
   AnimatedColor,
   AnimatedNumber,
   AnimatedPoint2,
   AnimatedPoint3,
   AnimatedString,
+  AudioAnalysisReport,
   AudioTrack,
   BackendPreference,
   BlendMode,
@@ -34,6 +45,7 @@ import type {
   GridLineSpec,
   GridPlacementSpec,
   GridResult,
+  HighlightedCode,
   HostProbeReport,
   ImageTileMode,
   LayerFilter,
@@ -51,6 +63,7 @@ import type {
   Light25dSpec,
   MatteMode,
   MatteSpec,
+  MediaInfo,
   MeshWarpMode,
   MotionBlurSpec,
   MotionPathSpec,
@@ -58,7 +71,9 @@ import type {
   OutlineFilterSpec,
   OutputSpec,
   PaintFill,
+  ParsedCaptions,
   Point2,
+  PreviewHandle,
   ProgressEvent,
   RenderOptions,
   RenderResult,
@@ -1253,12 +1268,28 @@ export class SequenceBuilder {
   private readonly from: number;
   private readonly duration: number;
   private readonly nextId: () => string;
+  readonly fps: number;
 
-  constructor(layers: LayerNode[], from: number, duration: number, nextId: () => string) {
+  constructor(layers: LayerNode[], from: number, duration: number, nextId: () => string, fps = 30) {
     this.layers = layers;
     this.from = from;
     this.duration = duration;
     this.nextId = nextId;
+    this.fps = fps;
+  }
+
+  get durationFrames(): number {
+    return this.duration;
+  }
+
+  /** Emits child layers scoped to a relative sub-interval `[relFrom, relFrom + subDuration)` within this sequence. */
+  subSequence(relFrom: number, subDuration: number, build: (seq: SequenceBuilder) => void): this {
+    const start = Math.max(0, Math.round(relFrom));
+    const dur = Math.max(0, Math.min(this.duration - start, Math.round(subDuration)));
+    if (dur > 0) {
+      build(new SequenceBuilder(this.layers, this.from + start, dur, this.nextId, this.fps));
+    }
+    return this;
   }
 
   private buildMatte(matte: MatteInput | undefined): MatteSpec | null {
@@ -1268,7 +1299,7 @@ export class SequenceBuilder {
       return { mode, layer: matte.layer };
     }
     const matteLayers: LayerNode[] = [];
-    matte.build(new SequenceBuilder(matteLayers, this.from, this.duration, this.nextId));
+    matte.build(new SequenceBuilder(matteLayers, this.from, this.duration, this.nextId, this.fps));
     const layer: LayerNode =
       matteLayers.length === 1
         ? matteLayers[0]!
@@ -1663,7 +1694,7 @@ export class SequenceBuilder {
     buildChildren: (childSeq: SequenceBuilder) => void,
   ): this {
     const children: LayerNode[] = [];
-    buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId));
+    buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId, this.fps));
     this.layers.push({
       ...this.buildCommon(props),
       kind: { type: 'group', children, preserve_3d: props.preserve3d ?? false },
@@ -1693,7 +1724,7 @@ export class SequenceBuilder {
     buildChildren: (childSeq: SequenceBuilder) => void,
   ): this {
     const children: LayerNode[] = [];
-    buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId));
+    buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId, this.fps));
     const rowGap = props.rowGap ?? props.gap;
     const colGap = props.columnGap ?? props.gap;
     const r = splitRadius(props.radius, this.duration);
@@ -1749,7 +1780,7 @@ export class SequenceBuilder {
     buildChildren: (childSeq: SequenceBuilder) => void,
   ): this {
     const children: LayerNode[] = [];
-    buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId));
+    buildChildren(new SequenceBuilder(children, this.from, this.duration, this.nextId, this.fps));
     const rowGap = props.rowGap ?? props.gap;
     const colGap = props.columnGap ?? props.gap;
     const r = splitRadius(props.radius, this.duration);
@@ -1779,6 +1810,30 @@ export class SequenceBuilder {
         children,
       },
     });
+    return this;
+  }
+
+  /** Renders karaoke / pill-highlight / typewriter / plain captions from `parseCaptions()` cues. */
+  captions(props: CaptionsPresetInput): this {
+    emitCaptionsPreset(this, props);
+    return this;
+  }
+
+  /** Renders a syntax-highlighted code card from `highlightCode()` output with chrome, line focus & reveal animation. */
+  codeBlock(props: CodeBlockPresetInput): this {
+    emitCodeBlockPreset(this, props);
+    return this;
+  }
+
+  /** Renders animated data charts (`bar`, `horizontal_bar`, `line`, `area`, `donut`, `pie`). */
+  chart(props: ChartPresetInput): this {
+    emitChartPreset(this, props);
+    return this;
+  }
+
+  /** Renders an audio-reactive equalizer / waveform / circular spectrum driven by `analyzeAudio()`. */
+  audioVisualizer(props: AudioVisualizerPresetInput): this {
+    emitAudioVisualizerPreset(this, props);
     return this;
   }
 }
@@ -1970,7 +2025,7 @@ export class Composition {
   }
 
   sequence(from: number, duration: number, build: (seq: SequenceBuilder) => void): this {
-    const seq = new SequenceBuilder(this.doc.layers, from, duration, () => `layer_${++this.layerSeq}`);
+    const seq = new SequenceBuilder(this.doc.layers, from, duration, () => `layer_${++this.layerSeq}`, this.doc.fps);
     build(seq);
     return this;
   }
@@ -2395,6 +2450,23 @@ export class Composition {
       { session: opts.session ?? this.session, onProgress },
     );
   }
+
+  /** Starts a lightweight local interactive Studio preview server for this composition. */
+  async preview(
+    opts: { host?: string; port?: number; scale?: number; backend?: BackendPreference; open?: boolean } = {},
+  ): Promise<PreviewHandle> {
+    return _startPreview(
+      {
+        op: 'preview',
+        scene: this.doc,
+        host: opts.host ?? '127.0.0.1',
+        port: opts.port ?? 0,
+        scale: opts.scale ?? 0.5,
+        backend: opts.backend ?? 'auto',
+      },
+      { open: opts.open ?? false },
+    );
+  }
 }
 
 export interface MeasureTextInput {
@@ -2496,4 +2568,96 @@ export async function fitText(
 
 export async function probe(opts: { session?: FramexSession } = {}): Promise<HostProbeReport> {
   return _invokeEngine<HostProbeReport>({ op: 'probe' }, opts);
+}
+
+/** Inspects video, audio, static image, SVG, or animated GIF / WebP metadata in-process. */
+export async function inspectMedia(
+  filePath: string,
+  opts: { session?: FramexSession } = {},
+): Promise<MediaInfo> {
+  return _invokeEngine<MediaInfo>({ op: 'inspect_media', path: path.resolve(filePath) }, opts);
+}
+
+export interface AnalyzeAudioInput {
+  fps?: number;
+  fftSize?: number;
+  numBands?: number;
+  minHz?: number;
+  maxHz?: number;
+  minDb?: number;
+  maxDb?: number;
+  smoothing?: number;
+  beatSensitivity?: number;
+  minBeatGapSec?: number;
+  startSec?: number;
+  durationSec?: number;
+  session?: FramexSession;
+}
+
+/** Analyzes an audio (or video) file with SIMD realfft into frame-aligned RMS, frequency bands, and beat frames. */
+export async function analyzeAudio(
+  filePath: string,
+  opts: AnalyzeAudioInput = {},
+): Promise<AudioAnalysisReport> {
+  return _invokeEngine<AudioAnalysisReport>(
+    {
+      op: 'analyze_audio',
+      path: path.resolve(filePath),
+      fps: opts.fps ?? 30,
+      fft_size: opts.fftSize ?? 1024,
+      num_bands: opts.numBands ?? 32,
+      min_hz: opts.minHz ?? 40,
+      max_hz: opts.maxHz ?? 16000,
+      min_db: opts.minDb ?? -70,
+      max_db: opts.maxDb ?? -6,
+      smoothing: opts.smoothing ?? 0.5,
+      beat_sensitivity: opts.beatSensitivity ?? 1.4,
+      min_beat_gap_sec: opts.minBeatGapSec ?? 0.18,
+      start_sec: opts.startSec ?? 0,
+      duration_sec: opts.durationSec ?? null,
+    },
+    { session: opts.session },
+  );
+}
+
+export interface ParseCaptionsInput {
+  path?: string;
+  content?: string;
+  format?: 'auto' | 'srt' | 'vtt' | 'whisper';
+  maxWordsPerCue?: number;
+  maxCharsPerCue?: number;
+  offsetSec?: number;
+  session?: FramexSession;
+}
+
+/** Parses SRT, WebVTT (with inline karaoke timestamps), or Whisper JSON into timed word-level cues. */
+export async function parseCaptions(opts: ParseCaptionsInput): Promise<ParsedCaptions> {
+  return _invokeEngine<ParsedCaptions>(
+    {
+      op: 'parse_captions',
+      path: opts.path !== undefined ? path.resolve(opts.path) : null,
+      content: opts.content ?? null,
+      format: opts.format ?? 'auto',
+      max_words_per_cue: opts.maxWordsPerCue ?? null,
+      max_chars_per_cue: opts.maxCharsPerCue ?? null,
+      offset_sec: opts.offsetSec ?? 0,
+    },
+    { session: opts.session },
+  );
+}
+
+/** Highlights source code via native Rust syntect + two-face (100+ languages, 30+ themes). */
+export async function highlightCode(
+  code: string,
+  opts: { language?: string; theme?: string; session?: FramexSession } = {},
+): Promise<HighlightedCode> {
+  return _invokeEngine<HighlightedCode>(
+    {
+      op: 'highlight_code',
+      code,
+      language: opts.language ?? 'txt',
+      theme: opts.theme ?? 'OneHalfDark',
+    },
+    { session: opts.session },
+  );
 }

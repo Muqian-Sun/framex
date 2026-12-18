@@ -822,3 +822,116 @@ export interface FrameLayoutReport {
 export interface LayoutInspectResult {
   frames: FrameLayoutReport[];
 }
+
+export interface VideoStreamInfo {
+  width: number;
+  height: number;
+  fps: number;
+  codec: string;
+  pix_fmt: string;
+  has_alpha: boolean;
+  bit_rate: number | null;
+  frame_count: number | null;
+  rotation_deg: number;
+  is_animated: boolean;
+}
+
+export interface AudioStreamInfo {
+  codec: string;
+  sample_rate: number;
+  channels: number;
+  bit_rate: number | null;
+  duration_sec: number | null;
+}
+
+export interface MediaInfo {
+  path: string;
+  media_type: 'video' | 'audio' | 'image' | string;
+  format_name: string;
+  size_bytes: number;
+  duration_sec: number | null;
+  bit_rate: number | null;
+  video: VideoStreamInfo | null;
+  audio: AudioStreamInfo | null;
+}
+
+export interface AudioAnalysisReport {
+  path: string;
+  sample_rate: number;
+  channels: number;
+  duration_sec: number;
+  fps: number;
+  total_frames: number;
+  fft_size: number;
+  num_bands: number;
+  rms: number[];
+  peak: number[];
+  db: number[];
+  bands: number[][];
+  onset_strength: number[];
+  beats: number[];
+  beat_times_sec: number[];
+  estimated_bpm: number | null;
+}
+
+export interface CaptionWord {
+  text: string;
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface CaptionCue {
+  index: number;
+  start_sec: number;
+  end_sec: number;
+  text: string;
+  words: CaptionWord[];
+}
+
+export interface ParsedCaptions {
+  format: string;
+  cue_count: number;
+  duration_sec: number;
+  cues: CaptionCue[];
+}
+
+export interface HighlightedToken {
+  text: string;
+  color: ColorRgba;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+}
+
+export interface HighlightedLine {
+  line_number: number;
+  text: string;
+  tokens: HighlightedToken[];
+}
+
+export interface HighlightedCode {
+  language: string;
+  theme: string;
+  background: ColorRgba;
+  foreground: ColorRgba;
+  line_count: number;
+  lines: HighlightedLine[];
+}
+
+export interface PreviewReadyInfo {
+  url: string;
+  host: string;
+  port: number;
+  scene_id: string;
+  width: number;
+  height: number;
+  fps: number;
+  total_frames: number;
+  backend: string;
+  has_audio: boolean;
+}
+
+export interface PreviewHandle extends PreviewReadyInfo {
+  close(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+}
