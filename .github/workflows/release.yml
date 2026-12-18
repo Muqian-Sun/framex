@@ -150,7 +150,7 @@ jobs:
           python ../../scripts/verify_wheel.py ../../release-artifacts
 
       - name: Verify zero standalone binary leak & list packaged SDKs
-        run: ls -lh release-artifacts/
+        run: python scripts/verify_wheel.py --verify-artifacts-dir release-artifacts
 
       - name: Upload platform SDK packages
         uses: actions/upload-artifact@v4
