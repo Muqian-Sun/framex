@@ -18,8 +18,8 @@ use framex_media::{
     MediaError, MixedAudio, VideoDecoderPool, VideoStreamEncoder,
 };
 use framex_render::{
-    compose_grid_png, encode_rgba_png, probe_gpu, validate_scene_lotties, validate_scene_models_3d,
-    validate_scene_sksl, ActiveBackend, AssetPool, DecodedVideoFrame, RenderError, RenderSession,
+    compose_grid_png, encode_rgba_png, probe_gpu, validate_scene_lotties, validate_scene_sksl,
+    ActiveBackend, AssetPool, DecodedVideoFrame, RenderError, RenderSession,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -163,15 +163,6 @@ fn asset_fingerprint(scene: &SceneDocument, cache_budget_mb: usize) -> String {
             .unwrap_or(0);
         parts.push(format!("lot:{}={}@{}", lot.id, lot.path, mtime));
     }
-    for m3 in &scene.models_3d {
-        let mtime = fs::metadata(&m3.path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        parts.push(format!("m3d:{}={}@{}", m3.id, m3.path, mtime));
-    }
     for font in &scene.fonts {
         let mtime = fs::metadata(&font.path)
             .and_then(|m| m.modified())
@@ -208,7 +199,6 @@ pub fn validate_document(scene: &SceneDocument, check_files: bool) -> Vec<Diagno
     diags.extend(validate_scene_sksl(scene));
     if check_files {
         diags.extend(validate_scene_lotties(scene));
-        diags.extend(validate_scene_models_3d(scene));
     }
     diags
 }
@@ -2588,167 +2578,5 @@ mod tests {
         .unwrap();
         assert_eq!(res.frames_rendered, 10);
         assert!(res.outputs[0].bytes > 1000);
-    }
-
-    #[test]
-    fn p2_6_scene3d_live_video_texture_on_3d_device_screen() {
-        let dir = tempdir().unwrap();
-        // 10-frame clip: f0..5 red, f5..10 green
-        let src_clip = SceneDocument {
-            id: "screen-clip".into(),
-            width: 320,
-            height: 180,
-            fps: 30.0,
-            total_frames: 10,
-            background: Some(ColorRgba::BLACK),
-            layers: vec![
-                LayerNode {
-                    id: "red".into(),
-                    from: 0,
-                    duration: 5,
-                    kind: LayerKind::Rect {
-                        width: AnimatedNumber::constant(320.0),
-                        height: AnimatedNumber::constant(180.0),
-                        radius: AnimatedNumber::constant(0.0),
-                        fill: Some(PaintFill::Solid {
-                            color: AnimatedColor::solid(ColorRgba::new(235, 25, 25, 255)),
-                        }),
-                        stroke: None,
-                    },
-                    ..Default::default()
-                },
-                LayerNode {
-                    id: "green".into(),
-                    from: 5,
-                    duration: 5,
-                    kind: LayerKind::Rect {
-                        width: AnimatedNumber::constant(320.0),
-                        height: AnimatedNumber::constant(180.0),
-                        radius: AnimatedNumber::constant(0.0),
-                        fill: Some(PaintFill::Solid {
-                            color: AnimatedColor::solid(ColorRgba::new(25, 235, 35, 255)),
-                        }),
-                        stroke: None,
-                    },
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        let clip_mp4 = dir.path().join("screen_src.mp4");
-        render_video::<fn(ProgressEvent)>(
-            &src_clip,
-            &RenderOptions {
-                scale: 1.0,
-                start_frame: None,
-                end_frame: None,
-                backend: BackendPreference::Cpu,
-                workers: Some(2),
-                chunks: Some(1),
-                muted: true,
-                cache_budget_mb: Some(32),
-                outputs: vec![OutputSpec {
-                    output_path: clip_mp4.to_string_lossy().into(),
-                    codec: VideoCodec::H264,
-                    encoder: EncoderPreference::Software,
-                    alpha: false,
-                    width: None,
-                    height: None,
-                    crop: None,
-                    bitrate: None,
-                    crf: Some(16),
-                    gop: Some(2),
-                    preset: Some("ultrafast".into()),
-                    audio_bitrate: None,
-                    audio_sample_rate: None,
-                }],
-            },
-            None,
-        )
-        .unwrap();
-
-        let scene3d_video = SceneDocument {
-            id: "device3d-video".into(),
-            width: 320,
-            height: 180,
-            fps: 30.0,
-            total_frames: 10,
-            background: Some(ColorRgba::new(10, 12, 18, 255)),
-            videos: vec![VideoAsset {
-                id: "screen_vid".into(),
-                path: clip_mp4.to_string_lossy().into(),
-            }],
-            layers: vec![LayerNode {
-                id: "device_3d".into(),
-                from: 0,
-                duration: 10,
-                kind: LayerKind::Scene3d {
-                    width: AnimatedNumber::constant(320.0),
-                    height: AnimatedNumber::constant(180.0),
-                    camera: Camera3dSpec {
-                        position: AnimatedPoint3::constant(0.0, 0.0, 3.8),
-                        target: AnimatedPoint3::constant(0.0, 0.0, 0.0),
-                        ..Default::default()
-                    },
-                    ambient_color: AnimatedColor::solid(ColorRgba::WHITE),
-                    ambient_intensity: AnimatedNumber::constant(0.9),
-                    environment_intensity: AnimatedNumber::constant(0.2),
-                    lights: vec![],
-                    contact_shadow: None,
-                    msaa: 4,
-                    nodes: vec![Node3dSpec {
-                        id: "slab".into(),
-                        visible: true,
-                        transform: Transform3dSpec {
-                            rotation_deg: AnimatedPoint3::constant(0.0, 18.0, 0.0),
-                            ..Default::default()
-                        },
-                        kind: Node3dKind::Mesh {
-                            geometry: Geometry3dSpec::Box {
-                                width: AnimatedNumber::constant(2.0),
-                                height: AnimatedNumber::constant(2.0),
-                                depth: AnimatedNumber::constant(0.2),
-                                radius: AnimatedNumber::constant(0.08),
-                            },
-                            material: Material3dSpec {
-                                base_color: AnimatedColor::solid(ColorRgba::new(40, 45, 55, 255)),
-                                metallic: AnimatedNumber::constant(0.8),
-                                roughness: AnimatedNumber::constant(0.3),
-                                ..Default::default()
-                            },
-                            front_material: Some(Material3dSpec {
-                                base_color: AnimatedColor::solid(ColorRgba::WHITE),
-                                metallic: AnimatedNumber::constant(0.0),
-                                roughness: AnimatedNumber::constant(0.6),
-                                texture_asset_id: Some("screen_vid".into()),
-                                ..Default::default()
-                            }),
-                        },
-                        children: vec![],
-                    }],
-                },
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-
-        assert!(validate_document(&scene3d_video, true).is_empty());
-        let assets = AssetPool::load(&scene3d_video, 32).unwrap();
-        let mut session = RenderSession::new(320, 180, 1.0, BackendPreference::Cpu, assets).unwrap();
-        let mut vpool = VideoDecoderPool::new(&scene3d_video.videos);
-
-        let e1 = evaluate_frame(&scene3d_video, 1);
-        let vf1 = fetch_video_frames_for_eval(&e1, &mut vpool).unwrap();
-        assert_eq!(vf1.len(), 1, "collect_video_requests must prefetch 3D screen video texture");
-        let px1 = session.render_to_rgba(&e1, &vf1, false).unwrap();
-
-        let e8 = evaluate_frame(&scene3d_video, 8);
-        let vf8 = fetch_video_frames_for_eval(&e8, &mut vpool).unwrap();
-        let px8 = session.render_to_rgba(&e8, &vf8, false).unwrap();
-
-        let c1 = &px1[(90 * 320 + 160) * 4..(90 * 320 + 160) * 4 + 4];
-        let c8 = &px8[(90 * 320 + 160) * 4..(90 * 320 + 160) * 4 + 4];
-        assert!(c1[0] > c1[1] + 50, "frame 1 3D device screen must play red video: {c1:?}");
-        assert!(c8[1] > c8[0] + 50, "frame 8 3D device screen must advance to green video: {c8:?}");
     }
 }

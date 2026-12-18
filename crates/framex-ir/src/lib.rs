@@ -94,7 +94,6 @@ mod tests {
             image_sequences: vec![],
             videos: vec![],
             lotties: vec![],
-            models_3d: vec![],
             audio_tracks: vec![],
             frame_keys: Some(vec![None; 10]), // mismatch
             layers: vec![
@@ -271,7 +270,6 @@ mod tests {
             image_sequences: vec![],
             videos: vec![],
             lotties: vec![],
-            models_3d: vec![],
             audio_tracks: vec![AudioTrack {
                 path: "/nonexistent.wav".into(),
                 start_frame: 0,

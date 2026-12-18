@@ -64,13 +64,6 @@ class Point3(TypedDict):
     z: float
 
 
-class ProjectedPoint2d(TypedDict):
-    x: float
-    y: float
-    depth: float
-    visible: bool
-
-
 class CropSpec(TypedDict):
     x: int
     y: int

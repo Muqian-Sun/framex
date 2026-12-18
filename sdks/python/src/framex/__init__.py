@@ -1,4 +1,4 @@
-from .composition import Composition, Easing, SequenceBuilder, anim, parse_color, probe, project_3d
+from .composition import Composition, Easing, SequenceBuilder, anim, parse_color, probe
 from ._runtime import Diagnostic, FramexError, FramexSession
 from .types import (
     BackendPreference,
@@ -16,7 +16,6 @@ from .types import (
     Point2,
     Point3,
     ProgressEvent,
-    ProjectedPoint2d,
     RenderResult,
     StillResult,
     TextAlign,
@@ -46,7 +45,6 @@ __all__ = [
     "Point2",
     "Point3",
     "ProgressEvent",
-    "ProjectedPoint2d",
     "RenderResult",
     "SequenceBuilder",
     "StillResult",
@@ -57,5 +55,4 @@ __all__ = [
     "anim",
     "parse_color",
     "probe",
-    "project_3d",
 ]

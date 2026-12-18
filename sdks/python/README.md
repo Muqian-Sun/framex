@@ -40,8 +40,6 @@ with FramexSession() as session:
 ## Public API
 
 - `Composition`, `SequenceBuilder` — declarative scenes, true 2.5D multiplane (`preserve_3d`, `camera` `look_at`/`fov`/`focus_z`/`aperture` DoF, `anchor_z`, `backface_culling`, `light_25d`), Corner Pin, Mattes, SkSL shaders, Mesh Warp, ThorVG Lottie, Motion Blur, and multi-track Audio DSP
-- Native True 3D (`scene_3d`, `model_3d`) — zero-dependency `.glb`/`.gltf` 2.0 (hierarchy, TRS/slerp keyframe animations, embedded textures) & `.obj` model loader, procedural PBR shapes (`box` with rounded screen UVs & `front_material`, `sphere`, `cylinder`, `torus`, `plane`, SVG `extrude` with holes), live `Image`/`Video` 3D surface textures, 4× RGSS MSAA Cook-Torrance GGX PBR, studio IBL, and soft contact shadows
-- `project_3d` — exact 3D-to-2D screen projection helper matching `scene_3d` camera math for attaching Skia 2D labels and callout graphics onto 3D objects
 - `FramexSession` — warm persistent rendering session for fast `probe -> validate -> still -> grid -> render` loops
 - `anim`, `Easing`, `parse_color` — deterministic interpolation, analytical spring curves, color keyframes, and per-frame Python callbacks
 - `probe` — inspect host GPU backends, CPU cores, and hardware/software media codecs

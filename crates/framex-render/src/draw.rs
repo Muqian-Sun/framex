@@ -272,7 +272,6 @@ pub struct ThreadDrawState {
     parsed_paths: LruCache<String, Path>,
     paragraphs: LruCache<ParagraphCacheKey, CachedParagraph>,
     compiled_effects: LruCache<String, RuntimeEffect>,
-    scene3d_cache: crate::scene3d::Scene3dThreadCache,
 }
 
 impl ThreadDrawState {
@@ -296,7 +295,6 @@ impl ThreadDrawState {
             parsed_paths: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
             paragraphs: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
             compiled_effects: LruCache::new(NonZeroUsize::new(64).expect("non-zero")),
-            scene3d_cache: crate::scene3d::Scene3dThreadCache::new(),
         }
     }
 
@@ -797,7 +795,6 @@ fn fast_layer_sample_bounds(layer: &EvaluatedLayer) -> Rect {
         | EvaluatedLayerKind::ImageSequence { width, height, .. }
         | EvaluatedLayerKind::Video { width, height, .. }
         | EvaluatedLayerKind::Lottie { width, height, .. } => Rect::from_wh(*width, *height),
-        EvaluatedLayerKind::Scene3d(s3d) => Rect::from_wh(s3d.width, s3d.height),
         EvaluatedLayerKind::Circle { radius, .. } => {
             Rect::from_ltrb(-*radius, -*radius, *radius, *radius)
         }
@@ -1597,7 +1594,6 @@ fn compute_layer_local_bounds(
         | EvaluatedLayerKind::ImageSequence { width, height, .. }
         | EvaluatedLayerKind::Video { width, height, .. }
         | EvaluatedLayerKind::Lottie { width, height, .. } => Rect::from_wh(*width, *height),
-        EvaluatedLayerKind::Scene3d(s3d) => Rect::from_wh(s3d.width, s3d.height),
         EvaluatedLayerKind::MeshWarp { mesh, .. } => {
             let pts: &[Point2] = match mesh {
                 EvaluatedMeshWarpMode::CoonsPatch { cubics, .. } => cubics.as_slice(),
@@ -2233,18 +2229,6 @@ fn draw_layer_local_content(
                     }
                 }
             }
-        }
-        EvaluatedLayerKind::Scene3d(s3d) => {
-            crate::scene3d::draw_scene_3d(
-                canvas,
-                s3d,
-                fctx.scale,
-                &layer.id,
-                assets,
-                &mut state.scene3d_cache,
-                video_frames,
-                gpu_ctx.as_deref_mut(),
-            );
         }
     }
 

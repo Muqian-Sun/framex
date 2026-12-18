@@ -626,28 +626,12 @@ test('TypeScript SDK P1 #6-#9: MeshWarp (CoonsPatch & Grid), ThorVG Lottie, Came
   }
 });
 
-test('TypeScript SDK Phase A+B: Multiplane 2.5D (preserve3d, card flip, DoF, light25d) & True 3D Scene3d + project3d', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-3d-'));
+test('TypeScript SDK Multiplane 2.5D: preserve3d, card flip, DoF, and light25d', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-25d-'));
   const session = new FramexSession();
   try {
-    const screenImg = path.join(tmp, 'screen.png');
-    await new Composition({ id: 'scr', width: 128, height: 128, fps: 30, totalFrames: 2, background: '#38BDF8', session })
-      .sequence(0, 2, (s) => {
-        s.circle({ x: 64, y: 64, radius: 42, fill: '#FACC15' });
-      })
-      .still(screenImg, { frame: 0 });
-
-    // project3d sanity check matches perspective camera projection
-    const centerProj = sdk.project3d([0, 0, 0], { position: [0, 0, 5], target: [0, 0, 0], fov: 45 }, { width: 640, height: 360 });
-    assert.equal(centerProj.visible, true);
-    assert.ok(Math.abs(centerProj.x - 320) < 1e-4 && Math.abs(centerProj.y - 180) < 1e-4);
-
-    const rightProj = sdk.project3d([1.2, 0.4, 0], { position: [0, 0, 5], target: [0, 0, 0], fov: 45 }, { width: 640, height: 360 });
-    assert.equal(rightProj.visible, true);
-    assert.ok(rightProj.x > 320 && rightProj.y < 180);
-
     const comp = new Composition({
-      id: 'TsPhaseAB3d',
+      id: 'TsMultiplane25d',
       width: 640,
       height: 360,
       fps: 30,
@@ -655,7 +639,6 @@ test('TypeScript SDK Phase A+B: Multiplane 2.5D (preserve3d, card flip, DoF, lig
       background: '#090F1D',
       session,
     })
-      .image('screen', screenImg)
       .preserve3d(true)
       .light25d({ direction: [-0.4, -0.6, 1.0], ambient: 0.65, diffuse: 0.45, specular: 0.3 })
       .camera({
@@ -667,8 +650,8 @@ test('TypeScript SDK Phase A+B: Multiplane 2.5D (preserve3d, card flip, DoF, lig
       .sequence(0, 12, (s) => {
         // Two-sided 2.5D card flip with backfaceCulling + anchorZ
         s.rect({
-          x: 40,
-          y: 70,
+          x: 250,
+          y: 80,
           z: -40,
           width: 140,
           height: 200,
@@ -680,8 +663,8 @@ test('TypeScript SDK Phase A+B: Multiplane 2.5D (preserve3d, card flip, DoF, lig
           fill: '#22C55E',
         });
         s.rect({
-          x: 40,
-          y: 70,
+          x: 250,
+          y: 80,
           z: -40,
           width: 140,
           height: 200,
@@ -692,53 +675,19 @@ test('TypeScript SDK Phase A+B: Multiplane 2.5D (preserve3d, card flip, DoF, lig
           backfaceCulling: true,
           fill: '#EC4899',
         });
-
-        // True 3D sub-scene: beveled 3D device slab + extruded SVG star + metallic torus + contact shadow
-        s.scene3d({
-          x: 180,
-          y: 0,
-          z: 40,
-          width: 460,
-          height: 360,
-          camera: { position: [0, 0.4, 5.2], target: [0, 0, 0], fov: 42 },
-          contactShadow: { y: -1.35, opacity: 0.4, blur: 1.4 },
-          nodes: [
-            {
-              id: 'device',
-              position: [-0.7, 0.1, 0],
-              rotation: [0, anim.interpolate([0, 11], [-28, 28]), 0],
-              geometry: { shape: 'box', width: 1.5, height: 2.2, depth: 0.18, radius: 0.08 },
-              material: { baseColor: '#1E293B', metallic: 0.85, roughness: 0.28 },
-              frontMaterial: { baseColor: '#FFFFFF', metallic: 0.05, roughness: 0.3, textureAssetId: 'screen' },
-            },
-            {
-              id: 'badge3d',
-              position: [1.0, 0.15, 0.2],
-              rotation: [anim.interpolate([0, 11], [-15, 15]), anim.interpolate([0, 11], [0, 60]), 0],
-              geometry: {
-                shape: 'extrude',
-                d: 'M 50 5 L 61 38 L 96 38 L 68 59 L 79 92 L 50 72 L 21 92 L 32 59 L 4 38 L 39 38 Z',
-                depth: 0.32,
-                bevel: 0.06,
-                curveScale: 0.016,
-              },
-              material: { baseColor: '#F59E0B', metallic: 0.9, roughness: 0.22 },
-            },
-          ],
-        });
       });
 
     await comp.validate();
-    const stillOut = path.join(tmp, 'scene3d_still.png');
+    const stillOut = path.join(tmp, 'multiplane_25d_still.png');
     const st = await comp.still(stillOut, { frame: 6 });
-    assert.ok(fs.existsSync(stillOut) && st.bytes > 2000);
+    assert.ok(fs.existsSync(stillOut) && st.bytes > 1000);
 
-    const outMp4 = path.join(tmp, 'phase_ab_3d.mp4');
+    const outMp4 = path.join(tmp, 'multiplane_25d.mp4');
     const res = await comp.render({
       outputs: [{ path: outMp4, codec: 'h264', encoder: { mode: 'software' }, preset: 'ultrafast' }],
     });
     assert.equal(res.frames_rendered, 12);
-    assert.ok(fs.existsSync(outMp4) && fs.statSync(outMp4).size > 2000);
+    assert.ok(fs.existsSync(outMp4) && fs.statSync(outMp4).size > 1000);
   } finally {
     await session.close();
     fs.rmSync(tmp, { recursive: true, force: true });
