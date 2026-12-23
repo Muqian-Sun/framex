@@ -27,7 +27,7 @@ use crate::assets::{
     AnimatedRasterAsset, ArcBytes, AssetPool, CachedLayerEntry, DecodedVideoFrame, SharedRgbaImage,
     StoredImageAsset,
 };
-use crate::layout::{solve_layout_tree, ComputedLayoutBox, SolvedLayoutTree};
+use crate::layout::{effective_text_max_width, solve_layout_tree, ComputedLayoutBox, SolvedLayoutTree};
 use crate::lottie::LottieInstance;
 
 #[derive(Debug, Clone, Copy)]
@@ -345,9 +345,17 @@ impl ThreadDrawState {
             if let Some(tex) = skia_safe::gpu::ganesh::images::texture_from_image(
                 gpu_ctx,
                 img,
-                Mipmapped::No,
+                Mipmapped::Yes,
                 Budgeted::Yes,
-            ) {
+            )
+            .or_else(|| {
+                skia_safe::gpu::ganesh::images::texture_from_image(
+                    gpu_ctx,
+                    img,
+                    Mipmapped::No,
+                    Budgeted::Yes,
+                )
+            }) {
                 *img = tex;
             }
         }
@@ -454,9 +462,17 @@ fn maybe_promote_to_gpu(img: Image, gpu_ctx: Option<&mut DirectContext>) -> Imag
         skia_safe::gpu::ganesh::images::texture_from_image(
             ctx,
             &img,
-            Mipmapped::No,
+            Mipmapped::Yes,
             Budgeted::Yes,
         )
+        .or_else(|| {
+            skia_safe::gpu::ganesh::images::texture_from_image(
+                ctx,
+                &img,
+                Mipmapped::No,
+                Budgeted::Yes,
+            )
+        })
         .unwrap_or(img)
     } else {
         img
@@ -1323,7 +1339,7 @@ fn draw_layers_ordered(
         return;
     }
 
-    let mut order: Vec<(usize, f32)> = Vec::with_capacity(layers.len());
+    let mut order: Vec<(usize, i64)> = Vec::with_capacity(layers.len());
     for (idx, layer) in layers.iter().enumerate() {
         let mp_sample = layer
             .transform
@@ -1336,16 +1352,15 @@ fn draw_layers_ordered(
         let cy = (bounds.top + bounds.bottom) * 0.5;
         let vm = fctx.cam_view.mul(&fctx.parent_rigid).mul(&rigid);
         let v = vm.mul_vec4(cx, cy, 0.0, 1.0);
-        // Smaller `z_cam` is farther from the viewer; draw back-to-front.
-        order.push((idx, v[2]));
-    }
-    order.sort_by(|a, b| {
-        if (a.1 - b.1).abs() <= 1e-4 {
-            a.0.cmp(&b.0)
+        // Quantize to 1e-4 units so the sort key defines a strict total order (drift-sort safe).
+        let z_key = if v[2].is_finite() {
+            (v[2] as f64 * 1e4).round() as i64
         } else {
-            a.1.total_cmp(&b.1)
-        }
-    });
+            i64::MIN
+        };
+        order.push((idx, z_key));
+    }
+    order.sort_by_key(|&(idx, z_key)| (z_key, idx));
 
     for (idx, _) in order {
         draw_layer(
@@ -1692,6 +1707,7 @@ fn draw_layer(
         }
         if let Some((entry, sk_img)) = state.cached_layers.get(&scaled_key) {
             let mut p = Paint::default();
+            p.set_anti_alias(true);
             p.set_blend_mode(to_sk_blend(layer.blend_mode));
             p.set_alpha_f(layer.transform.opacity.clamp(0.0, 1.0));
             let mut dyn_filter = None;
@@ -1699,15 +1715,18 @@ fn draw_layer(
                 dyn_filter = image_filters::color_filter(lf, dyn_filter, None);
             }
             if dof_blur > 0.01 {
-                dyn_filter = image_filters::blur((dof_blur, dof_blur), None, dyn_filter, None);
+                // Compensate for `canvas.scale(1/entry.scale)` so DoF blur matches logical pixel radius.
+                let s = dof_blur * entry.scale;
+                dyn_filter = image_filters::blur((s, s), None, dyn_filter, None);
             }
             if let Some(df) = dyn_filter {
                 p.set_image_filter(df);
             }
+            let sampling = SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear);
             canvas.save();
             canvas.translate((entry.origin_x, entry.origin_y));
             canvas.scale((1.0 / entry.scale, 1.0 / entry.scale));
-            canvas.draw_image(sk_img, (0.0, 0.0), Some(&p));
+            canvas.draw_image_with_sampling_options(sk_img, (0.0, 0.0), sampling, Some(&p));
             canvas.restore();
             canvas.restore();
             return;
@@ -1943,7 +1962,7 @@ pub(crate) fn compute_layer_local_bounds(
             max_lines,
             ellipsis,
         } => {
-            let eff_mw = layout_size.map(|s| s.0.max(1.0)).or(*max_width);
+            let eff_mw = effective_text_max_width(layout_size, *max_width);
             if eff_mw.is_none() && *align != TextAlign::Left {
                 return None;
             }
@@ -2551,7 +2570,7 @@ fn draw_layer_local_content(
             max_lines,
             ellipsis,
         } => {
-            let eff_mw = layout_size.map(|s| s.0.max(1.0)).or(*max_width);
+            let eff_mw = effective_text_max_width(layout_size, *max_width);
             let has_shader_stroke = stroke.as_ref().is_some_and(|s| s.fill.is_some())
                 || runs.iter().any(|r| r.stroke.as_ref().is_some_and(|s| s.fill.is_some()));
             let params = ParagraphParams {
@@ -3037,7 +3056,9 @@ fn draw_fitted_image(
         SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear)
     };
     let src_arg = src_rect.as_ref().map(|r| (r, SrcRectConstraint::Strict));
-    canvas.draw_image_rect_with_sampling_options(img, src_arg, dst, sampling, &Paint::default());
+    let mut paint = Paint::default();
+    paint.set_anti_alias(true);
+    canvas.draw_image_rect_with_sampling_options(img, src_arg, dst, sampling, &paint);
 }
 
 fn to_sk_decoration(dec: TextDecoration) -> SkTextDecoration {

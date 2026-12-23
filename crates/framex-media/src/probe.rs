@@ -42,8 +42,6 @@ const KNOWN_HW_ENCODERS: &[&str] = &[
     "hevc_nvenc",
     "h264_qsv",
     "hevc_qsv",
-    "h264_vaapi",
-    "hevc_vaapi",
     "h264_amf",
     "hevc_amf",
     "h264_mf",
@@ -147,9 +145,6 @@ pub fn probe_hw_encoder_usable(name: &str) -> bool {
     }
     if name.ends_with("_qsv") {
         return hw_device_usable(ffi::AV_HWDEVICE_TYPE_QSV);
-    }
-    if name.ends_with("_vaapi") {
-        return hw_device_usable(ffi::AV_HWDEVICE_TYPE_VAAPI);
     }
     if name.ends_with("_amf") {
         return cfg!(target_os = "windows") && hw_device_usable(ffi::AV_HWDEVICE_TYPE_AMF);

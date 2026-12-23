@@ -46,12 +46,14 @@ enum EncoderBackend {
 
 struct FfmpegEncoderState {
     pix_fmt: ffi::AVPixelFormat,
+    alpha: bool,
     has_crop: bool,
     octx: AVFormatContextOutput,
     video_stream_index: usize,
     video_ctx: AVCodecContext,
     video_frame: AVFrame,
     converter: FrameConverter,
+    scratch_rgba: Vec<u8>,
     audio_writer: Option<AudioStreamWriter>,
     has_encoded_frame: bool,
 }
@@ -125,7 +127,13 @@ impl GifEncoderState {
         Ok(())
     }
 
-    fn encode_rgba(&mut self, rgba: &[u8], src_w: u32, src_h: u32) -> Result<(), MediaError> {
+    fn encode_rgba(
+        &mut self,
+        rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        rgba_is_straight: bool,
+    ) -> Result<(), MediaError> {
         self.flush_pending()?;
 
         copy_or_scale_rgba(
@@ -140,11 +148,7 @@ impl GifEncoderState {
             &mut self.scratch_rgba,
         )?;
 
-        if !self.alpha {
-            for px in self.scratch_rgba.chunks_exact_mut(4) {
-                px[3] = 255;
-            }
-        }
+        normalize_rgba_alpha(&mut self.scratch_rgba, self.alpha, rgba_is_straight);
 
         let mut gframe = gif::Frame::from_rgba_speed(
             self.width as u16,
@@ -253,6 +257,51 @@ fn copy_or_scale_rgba(
     Ok(())
 }
 
+/// Normalizes RGBA8888 pixel buffer alpha representation in-place to match encoder expectations:
+/// - `want_alpha == true`: ensures straight (non-premultiplied) RGBA.
+/// - `want_alpha == false`: ensures opaque RGB premultiplied/composited over black with `a = 255`.
+pub(crate) fn normalize_rgba_alpha(rgba: &mut [u8], want_alpha: bool, input_is_straight: bool) {
+    match (want_alpha, input_is_straight) {
+        (true, true) => {}
+        (true, false) => {
+            for px in rgba.chunks_exact_mut(4) {
+                let a = px[3];
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else if a < 255 {
+                    let a16 = a as u16;
+                    let half = a16 / 2;
+                    px[0] = (((px[0] as u16) * 255 + half) / a16).min(255) as u8;
+                    px[1] = (((px[1] as u16) * 255 + half) / a16).min(255) as u8;
+                    px[2] = (((px[2] as u16) * 255 + half) / a16).min(255) as u8;
+                }
+            }
+        }
+        (false, true) => {
+            for px in rgba.chunks_exact_mut(4) {
+                let a = px[3] as u16;
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else if a < 255 {
+                    px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+                    px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+                    px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+                }
+                px[3] = 255;
+            }
+        }
+        (false, false) => {
+            for px in rgba.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+    }
+}
+
 struct WebpEncoderState {
     output_path: String,
     width: u32,
@@ -312,7 +361,13 @@ impl WebpEncoderState {
         })
     }
 
-    fn encode_rgba(&mut self, rgba: &[u8], src_w: u32, src_h: u32) -> Result<(), MediaError> {
+    fn encode_rgba(
+        &mut self,
+        rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        rgba_is_straight: bool,
+    ) -> Result<(), MediaError> {
         copy_or_scale_rgba(
             rgba,
             src_w,
@@ -325,27 +380,7 @@ impl WebpEncoderState {
             &mut self.scratch_rgba,
         )?;
 
-        if !self.alpha {
-            for px in self.scratch_rgba.chunks_exact_mut(4) {
-                px[3] = 255;
-            }
-        } else {
-            // Skia outputs premultiplied RGBA8888; webp-lossy expects straight non-premultiplied RGBA.
-            for px in self.scratch_rgba.chunks_exact_mut(4) {
-                let a = px[3];
-                if a == 0 {
-                    px[0] = 0;
-                    px[1] = 0;
-                    px[2] = 0;
-                } else if a < 255 {
-                    let a16 = a as u16;
-                    let half = a16 / 2;
-                    px[0] = (((px[0] as u16) * 255 + half) / a16).min(255) as u8;
-                    px[1] = (((px[1] as u16) * 255 + half) / a16).min(255) as u8;
-                    px[2] = (((px[2] as u16) * 255 + half) / a16).min(255) as u8;
-                }
-            }
-        }
+        normalize_rgba_alpha(&mut self.scratch_rgba, self.alpha, rgba_is_straight);
 
         let mut ts_ms = ((self.frame_count as f64) * 1000.0 / self.fps).round() as u32;
         if self.frame_count > 0 {
@@ -535,12 +570,14 @@ impl VideoStreamEncoder {
             alpha: spec.alpha,
             backend: EncoderBackend::Ffmpeg(Box::new(FfmpegEncoderState {
                 pix_fmt: used_pix_fmt,
+                alpha: spec.alpha,
                 has_crop: spec.crop.is_some(),
                 octx,
                 video_stream_index,
                 video_ctx,
                 video_frame,
                 converter,
+                scratch_rgba: Vec::new(),
                 audio_writer,
                 has_encoded_frame: false,
             })),
@@ -648,17 +685,24 @@ impl VideoStreamEncoder {
         ff.drain_video_packets()
     }
 
-    /// Converts RGBA directly into the encoder's pixel format (YUV/YUVA/BGRA/GIF) and encodes it in-process.
+    /// Converts RGBA directly into the encoder's pixel format (YUV/YUVA/BGRA/GIF/WebP) and encodes it.
+    /// `rgba_is_straight` must be `true` when the buffer was read with `AlphaType::Unpremul`
+    /// and `false` when premultiplied (`AlphaType::Premul`).
     pub fn encode_rgba(
         &mut self,
         pts: i64,
         rgba: &[u8],
         src_w: u32,
         src_h: u32,
+        rgba_is_straight: bool,
     ) -> Result<(), MediaError> {
         match &mut self.backend {
-            EncoderBackend::Gif(gif_state) => gif_state.encode_rgba(rgba, src_w, src_h),
-            EncoderBackend::Webp(webp_state) => webp_state.encode_rgba(rgba, src_w, src_h),
+            EncoderBackend::Gif(gif_state) => {
+                gif_state.encode_rgba(rgba, src_w, src_h, rgba_is_straight)
+            }
+            EncoderBackend::Webp(webp_state) => {
+                webp_state.encode_rgba(rgba, src_w, src_h, rgba_is_straight)
+            }
             EncoderBackend::Ffmpeg(ff) => {
                 ff.video_frame
                     .make_writable()
@@ -666,8 +710,25 @@ impl VideoStreamEncoder {
                         context: "video_frame.make_writable",
                         detail: e.to_string(),
                     })?;
-                ff.converter
-                    .convert_into(rgba, src_w, src_h, &mut ff.video_frame)?;
+                if ff.alpha != rgba_is_straight {
+                    let needed = (src_w as usize) * (src_h as usize) * 4;
+                    if rgba.len() < needed {
+                        return Err(MediaError::Convert(format!(
+                            "RGBA input too small: got {}, need {needed}",
+                            rgba.len()
+                        )));
+                    }
+                    if ff.scratch_rgba.len() != needed {
+                        ff.scratch_rgba.resize(needed, 0);
+                    }
+                    ff.scratch_rgba.copy_from_slice(&rgba[..needed]);
+                    normalize_rgba_alpha(&mut ff.scratch_rgba, ff.alpha, rgba_is_straight);
+                    ff.converter
+                        .convert_into(&ff.scratch_rgba, src_w, src_h, &mut ff.video_frame)?;
+                } else {
+                    ff.converter
+                        .convert_into(rgba, src_w, src_h, &mut ff.video_frame)?;
+                }
                 ff.video_frame.set_pts(pts);
                 ff.video_ctx
                     .send_frame(Some(&ff.video_frame))

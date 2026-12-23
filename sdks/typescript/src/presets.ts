@@ -187,35 +187,49 @@ export interface CaptionsPresetInput extends CommonLayerProps {
 }
 
 export function emitCaptionsPreset(seq: SequenceBuilder, props: CaptionsPresetInput): void {
-  const cues: CaptionCue[] = Array.isArray(props.cues) ? props.cues : props.cues.cues;
+  const {
+    cues: rawCues,
+    mode: rawMode,
+    fps: rawFps,
+    width: rawWidth,
+    fontFamily: rawFontFamily,
+    fontSize: rawFontSize,
+    fontWeight: rawFontWeight,
+    lineHeight,
+    align: rawAlign,
+    color: rawColor,
+    spokenColor: rawSpokenColor,
+    activeColor: rawActiveColor,
+    activeBg: rawActiveBg,
+    boxFill,
+    boxPaddingX,
+    boxPaddingY,
+    boxRadius,
+    stroke,
+    textShadow,
+    ...restLayerProps
+  } = props;
+
+  const cues: CaptionCue[] = Array.isArray(rawCues) ? rawCues : rawCues.cues;
   if (cues.length === 0) return;
 
-  const fps = props.fps ?? seq.fps;
-  const mode: CaptionStyleMode = props.mode ?? 'karaoke';
-  const fontFamily = props.fontFamily ?? 'sans-serif';
-  const fontSize = props.fontSize ?? 44;
-  const fontWeight = props.fontWeight ?? 800;
-  const align: TextAlign = props.align ?? 'center';
-  const maxWidth = props.width ?? 900;
-  const color = props.color ?? '#E2E8F0';
-  const spokenColor = props.spokenColor ?? '#FFFFFF';
-  const activeColor = props.activeColor ?? '#FACC15';
-  const activeBg = props.activeBg ?? '#2563EB';
+  const fps = rawFps ?? seq.fps;
+  const mode: CaptionStyleMode = rawMode ?? 'karaoke';
+  const fontFamily = rawFontFamily ?? 'sans-serif';
+  const fontSize = rawFontSize ?? 44;
+  const fontWeight = rawFontWeight ?? 800;
+  const align: TextAlign = rawAlign ?? 'center';
+  const maxWidth = rawWidth ?? 900;
+  const color = rawColor ?? '#E2E8F0';
+  const spokenColor = rawSpokenColor ?? '#FFFFFF';
+  const activeColor = rawActiveColor ?? '#FACC15';
+  const activeBg = rawActiveBg ?? '#2563EB';
   const seqDur = seq.durationFrames;
 
   const commonBox: CommonLayerProps = {
-    x: props.x ?? 0,
-    y: props.y ?? 0,
-    z: props.z,
-    opacity: props.opacity,
-    scaleX: props.scaleX,
-    scaleY: props.scaleY,
-    rotation: props.rotation,
-    blur: props.blur,
-    backdropBlur: props.backdropBlur,
-    shadow: props.shadow,
-    clip: props.clip,
-    layout: props.layout,
+    ...restLayerProps,
+    x: restLayerProps.x ?? 0,
+    y: restLayerProps.y ?? 0,
   };
 
   const wordGap = (words: CaptionWord[], idx: number): string => {
@@ -399,9 +413,10 @@ export function emitCodeBlockPreset(seq: SequenceBuilder, props: CodeBlockPreset
   const codeX = padding + gutterWidth;
   const codeMaxW = Math.max(40, width - codeX - padding);
 
+  const { shadow: cardShadow, ...groupProps } = props;
   seq.group(
     {
-      ...props,
+      ...groupProps,
       id: props.id,
     },
     (g) => {
@@ -412,7 +427,7 @@ export function emitCodeBlockPreset(seq: SequenceBuilder, props: CodeBlockPreset
         radius,
         fill: bg,
         stroke: { color: borderColor, width: 1.5 },
-        shadow: props.shadow ?? { offsetX: 0, offsetY: 16, blur: 32, color: 'rgba(0,0,0,0.45)' },
+        shadow: cardShadow ?? { offsetX: 0, offsetY: 16, blur: 32, color: 'rgba(0,0,0,0.45)' },
       });
 
       // macOS window chrome header
@@ -450,19 +465,26 @@ export function emitCodeBlockPreset(seq: SequenceBuilder, props: CodeBlockPreset
         let lineOpacity: number | ReturnType<typeof anim.interpolate> = baseAlpha;
         let lineClip: CommonLayerProps['clip'];
         if (revealMode === 'lines') {
-          const f0 = Math.round((i / nLines) * revealDur);
-          const f1 = Math.min(seq.durationFrames - 1, Math.max(f0 + 1, f0 + 5));
-          lineOpacity = anim.interpolate([f0, f1], [0, baseAlpha], { easing: Easing.cubicOut });
+          if (seq.durationFrames > 1) {
+            const f0 = Math.min(seq.durationFrames - 2, Math.round((i / nLines) * revealDur));
+            const f1 = Math.max(f0 + 1, Math.min(seq.durationFrames - 1, f0 + 5));
+            lineOpacity = anim.interpolate([f0, f1], [0, baseAlpha], { easing: Easing.cubicOut });
+          }
         } else if (revealMode === 'typewriter') {
-          const f0 = Math.round((i / nLines) * revealDur);
-          const f1 = Math.max(f0 + 1, Math.round(((i + 1) / nLines) * revealDur));
-          lineClip = {
-            kind: 'rect',
-            x: 0,
-            y: -4,
-            width: anim.interpolate([f0, f1], [0, codeMaxW + 8], { easing: Easing.linear }),
-            height: lineStepPx + 8,
-          };
+          if (seq.durationFrames > 1) {
+            const f0 = Math.min(seq.durationFrames - 2, Math.round((i / nLines) * revealDur));
+            const f1 = Math.max(
+              f0 + 1,
+              Math.min(seq.durationFrames - 1, Math.round(((i + 1) / nLines) * revealDur)),
+            );
+            lineClip = {
+              kind: 'rect',
+              x: 0,
+              y: -4,
+              width: anim.interpolate([f0, f1], [0, codeMaxW + 8], { easing: Easing.linear }),
+              height: lineStepPx + 8,
+            };
+          }
         }
 
         if (hasFocus && focusSet.has(line.line_number)) {

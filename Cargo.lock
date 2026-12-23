@@ -439,6 +439,7 @@ dependencies = [
  "framex-ir",
  "framex-media",
  "framex-render",
+ "lru",
  "rayon",
  "serde",
  "serde_json",

@@ -6,14 +6,14 @@
 
 use std::io::{self, BufReader, Read, Write};
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use framex_engine::{
     analyze_audio_file, fit_text, highlight_code, inspect_layout_with_cache, inspect_media,
     measure_text, parse_captions, probe_host, render_grid_with_cache, render_still_with_cache,
-    render_video_with_cache, run_preview_server, validate_document, AudioAnalysisOptions,
-    EngineError, PreviewReadyInfo, SessionAssetCache,
+    render_video_with_cache_with_cancel, run_preview_server, validate_document,
+    AudioAnalysisOptions, EngineError, PreviewReadyInfo, SessionAssetCache,
 };
 use framex_ir::{decode_request, Diagnostic, ProtocolRequest, RuntimeCommand};
 use serde::Serialize;
@@ -56,12 +56,15 @@ enum RuntimeEvent<T: Serialize> {
     },
 }
 
-fn emit_json_line<T: Serialize>(val: &T) {
+fn emit_json_line<T: Serialize>(val: &T) -> bool {
     let mut out = io::stdout().lock();
-    if let Ok(line) = serde_json::to_string(val) {
-        let _ = writeln!(out, "{line}");
-        let _ = out.flush();
+    let Ok(line) = serde_json::to_string(val) else {
+        return false;
+    };
+    if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+        return false;
     }
+    true
 }
 
 fn emit_error(code: &str, message: String, diagnostics: Vec<Diagnostic>) {
@@ -231,15 +234,25 @@ fn dispatch_request(req: ProtocolRequest, asset_cache: Option<&mut SessionAssetC
             Err(e) => handle_engine_error(e),
         },
         RuntimeCommand::Render { scene, options } => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_cb = Arc::clone(&cancel);
             let cb = |ev: framex_engine::ProgressEvent| {
-                emit_json_line(&RuntimeEvent::<()>::Progress {
+                if !emit_json_line(&RuntimeEvent::<()>::Progress {
                     done: ev.done,
                     total: ev.total,
                     fps: ev.fps,
                     backend: ev.backend,
-                });
+                }) {
+                    cancel_cb.store(true, Ordering::Relaxed);
+                }
             };
-            match render_video_with_cache(&scene, &options, Some(cb), asset_cache) {
+            match render_video_with_cache_with_cancel(
+                &scene,
+                &options,
+                Some(cb),
+                asset_cache,
+                Some(&cancel),
+            ) {
                 Ok(res) => {
                     emit_json_line(&RuntimeEvent::Result {
                         ok: true,

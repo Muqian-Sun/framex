@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::motion::Easing;
 use crate::scene::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,6 +232,24 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
             }
         }
         validate_anim_num(&audio.pan, &format!("{p}.pan"), &mut diags);
+        if let AnimatedNumber::Constant { value } = audio.pan {
+            if !value.is_finite() || !(-1.0..=1.0).contains(&value) {
+                diags.push(Diagnostic::new(
+                    format!("{p}.pan"),
+                    "INVALID_PAN",
+                    "audio pan must be finite and in [-1.0, 1.0]",
+                ));
+            }
+        }
+        if let Some(dur_sec) = audio.duration_sec {
+            if !dur_sec.is_finite() || dur_sec <= 0.0 {
+                diags.push(Diagnostic::new(
+                    format!("{p}.duration_sec"),
+                    "INVALID_DURATION",
+                    "audio duration_sec must be finite and > 0",
+                ));
+            }
+        }
         if let Some(lp) = &audio.lowpass_hz {
             validate_anim_num(lp, &format!("{p}.lowpass_hz"), &mut diags);
             if let AnimatedNumber::Constant { value } = *lp {
@@ -307,13 +326,37 @@ fn validate_anim_num(val: &AnimatedNumber, path: &str, diags: &mut Vec<Diagnosti
         AnimatedNumber::Interpolate {
             input_range,
             output_range,
+            easing,
             ..
         } => {
+            if let Easing::CubicBezier { x1, y1, x2, y2 } = easing {
+                if !x1.is_finite()
+                    || !y1.is_finite()
+                    || !x2.is_finite()
+                    || !y2.is_finite()
+                    || !(0.0..=1.0).contains(x1)
+                    || !(0.0..=1.0).contains(x2)
+                {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.easing"),
+                        "INVALID_CUBIC_BEZIER",
+                        "cubic_bezier requires finite control points with x1, x2 in [0.0, 1.0]",
+                    ));
+                }
+            }
             if input_range.len() < 2 || input_range.len() != output_range.len() {
                 diags.push(Diagnostic::new(
                     path,
                     "INVALID_INTERPOLATE_RANGE",
                     "input_range and output_range must match with length >= 2",
+                ));
+            } else if input_range.iter().any(|v| !v.is_finite())
+                || output_range.iter().any(|v| !v.is_finite())
+            {
+                diags.push(Diagnostic::new(
+                    path,
+                    "NON_FINITE_NUMBER",
+                    "interpolate input_range and output_range must be finite",
                 ));
             } else {
                 for i in 1..input_range.len() {
@@ -328,8 +371,25 @@ fn validate_anim_num(val: &AnimatedNumber, path: &str, diags: &mut Vec<Diagnosti
                 }
             }
         }
-        AnimatedNumber::Spring { config, .. } => {
-            if config.mass <= 0.0 || config.stiffness <= 0.0 || config.damping < 0.0 {
+        AnimatedNumber::Spring {
+            from,
+            to,
+            delay,
+            config,
+        } => {
+            if !from.is_finite()
+                || !to.is_finite()
+                || !delay.is_finite()
+                || !config.mass.is_finite()
+                || !config.stiffness.is_finite()
+                || !config.damping.is_finite()
+            {
+                diags.push(Diagnostic::new(
+                    path,
+                    "NON_FINITE_NUMBER",
+                    "spring parameters must be finite",
+                ));
+            } else if config.mass <= 0.0 || config.stiffness <= 0.0 || config.damping < 0.0 {
                 diags.push(Diagnostic::new(
                     path,
                     "INVALID_SPRING_CONFIG",
@@ -340,6 +400,12 @@ fn validate_anim_num(val: &AnimatedNumber, path: &str, diags: &mut Vec<Diagnosti
         AnimatedNumber::Samples { values } => {
             if values.is_empty() {
                 diags.push(Diagnostic::new(path, "EMPTY_SAMPLES", "samples cannot be empty"));
+            } else if values.iter().any(|v| !v.is_finite()) {
+                diags.push(Diagnostic::new(
+                    path,
+                    "NON_FINITE_NUMBER",
+                    "samples values must be finite",
+                ));
             }
         }
     }
@@ -348,12 +414,37 @@ fn validate_anim_num(val: &AnimatedNumber, path: &str, diags: &mut Vec<Diagnosti
 fn validate_anim_color(val: &AnimatedColor, path: &str, diags: &mut Vec<Diagnostic>) {
     match val {
         AnimatedColor::Solid { .. } => {}
-        AnimatedColor::Keyframes { frames, colors, .. } => {
+        AnimatedColor::Keyframes {
+            frames,
+            colors,
+            easing,
+        } => {
+            if let Easing::CubicBezier { x1, y1, x2, y2 } = easing {
+                if !x1.is_finite()
+                    || !y1.is_finite()
+                    || !x2.is_finite()
+                    || !y2.is_finite()
+                    || !(0.0..=1.0).contains(x1)
+                    || !(0.0..=1.0).contains(x2)
+                {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.easing"),
+                        "INVALID_CUBIC_BEZIER",
+                        "cubic_bezier requires finite control points with x1, x2 in [0.0, 1.0]",
+                    ));
+                }
+            }
             if frames.len() < 2 || frames.len() != colors.len() {
                 diags.push(Diagnostic::new(
                     path,
                     "INVALID_COLOR_KEYFRAMES",
                     "color keyframes require matching frames/colors with length >= 2",
+                ));
+            } else if frames.iter().any(|f| !f.is_finite()) {
+                diags.push(Diagnostic::new(
+                    path,
+                    "NON_FINITE_NUMBER",
+                    "color keyframe frames must be finite",
                 ));
             } else {
                 for i in 1..frames.len() {
@@ -1093,19 +1184,55 @@ fn validate_layer(
             validate_stroke(stroke, &format!("{path}.stroke"), image_ids, diags);
         }
         LayerKind::Text {
+            max_width,
+            line_height,
             font_size,
             color,
             background_color,
+            letter_spacing,
             runs,
             stroke,
             shadow,
+            max_lines,
             ..
         } => {
-            if *font_size <= 0.0 {
+            if !font_size.is_finite() || *font_size <= 0.0 {
                 diags.push(Diagnostic::new(
                     format!("{path}.font_size"),
                     "INVALID_FONT_SIZE",
-                    "font_size must be > 0",
+                    "font_size must be finite and > 0",
+                ));
+            }
+            if let Some(mw) = max_width {
+                if !mw.is_finite() || *mw <= 0.0 {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.max_width"),
+                        "INVALID_MAX_WIDTH",
+                        "max_width must be finite and > 0",
+                    ));
+                }
+            }
+            if let Some(lh) = line_height {
+                if !lh.is_finite() || *lh <= 0.0 {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.line_height"),
+                        "INVALID_LINE_HEIGHT",
+                        "line_height must be finite and > 0",
+                    ));
+                }
+            }
+            if !letter_spacing.is_finite() {
+                diags.push(Diagnostic::new(
+                    format!("{path}.letter_spacing"),
+                    "NON_FINITE_NUMBER",
+                    "letter_spacing must be finite",
+                ));
+            }
+            if matches!(max_lines, Some(0)) {
+                diags.push(Diagnostic::new(
+                    format!("{path}.max_lines"),
+                    "INVALID_MAX_LINES",
+                    "max_lines must be >= 1",
                 ));
             }
             validate_anim_color(color, &format!("{path}.color"), diags);
@@ -1115,11 +1242,18 @@ fn validate_layer(
             validate_stroke(stroke, &format!("{path}.stroke"), image_ids, diags);
             validate_shadow(shadow, &format!("{path}.shadow"), diags);
             for (i, r) in runs.iter().enumerate() {
-                if r.font_size <= 0.0 {
+                if !r.font_size.is_finite() || r.font_size <= 0.0 {
                     diags.push(Diagnostic::new(
                         format!("{path}.runs[{i}].font_size"),
                         "INVALID_FONT_SIZE",
-                        "run font_size must be > 0",
+                        "run font_size must be finite and > 0",
+                    ));
+                }
+                if !r.letter_spacing.is_finite() {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.runs[{i}].letter_spacing"),
+                        "NON_FINITE_NUMBER",
+                        "run letter_spacing must be finite",
                     ));
                 }
                 validate_anim_color(&r.color, &format!("{path}.runs[{i}].color"), diags);
@@ -1222,6 +1356,7 @@ fn validate_layer(
             corner_radii,
             trim_start_sec,
             playback_rate,
+            audio_volume,
             ..
         } => {
             if !video_ids.contains(asset_id.as_str()) {
@@ -1231,11 +1366,11 @@ fn validate_layer(
                     format!("video asset '{asset_id}' is not declared in scene.videos"),
                 ));
             }
-            if *trim_start_sec < 0.0 {
+            if !trim_start_sec.is_finite() || *trim_start_sec < 0.0 {
                 diags.push(Diagnostic::new(
                     format!("{path}.trim_start_sec"),
                     "INVALID_TRIM",
-                    "trim_start_sec must be >= 0",
+                    "trim_start_sec must be finite and >= 0",
                 ));
             }
             if *playback_rate <= 0.0 || !playback_rate.is_finite() {
@@ -1243,6 +1378,13 @@ fn validate_layer(
                     format!("{path}.playback_rate"),
                     "INVALID_PLAYBACK_RATE",
                     "playback_rate must be > 0",
+                ));
+            }
+            if !audio_volume.is_finite() || *audio_volume < 0.0 {
+                diags.push(Diagnostic::new(
+                    format!("{path}.audio_volume"),
+                    "INVALID_VOLUME",
+                    "video audio_volume must be finite and >= 0",
                 ));
             }
             validate_anim_num(width, &format!("{path}.width"), diags);

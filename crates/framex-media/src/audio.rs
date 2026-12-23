@@ -106,19 +106,53 @@ pub fn mix_audio_tracks(
             continue;
         }
 
-        let mut decoded =
-            decode_track_to_f32_stereo(&track.path, src_start_sec, max_samples, sample_rate, rate)?;
+        let decoded = if track.loop_audio && seek_extra > 0.0 {
+            // Decode from `trim_start_sec` with `phase_samples + max_samples` ceiling so sliced/chunked
+            // renders wrap cleanly around the full track period even past 1x source duration.
+            let phase_samples = (seek_extra * (sample_rate as f64)).round() as usize;
+            let raw = decode_track_to_f32_stereo(
+                &track.path,
+                track.trim_start_sec,
+                phase_samples.saturating_add(max_samples),
+                sample_rate,
+                rate,
+            )?;
+            let cycle_frames = raw.len() / 2;
+            if cycle_frames == 0 {
+                Vec::new()
+            } else if cycle_frames >= phase_samples + max_samples {
+                raw[phase_samples * 2..(phase_samples + max_samples) * 2].to_vec()
+            } else {
+                let mut tiled = Vec::with_capacity(max_samples * 2);
+                let mut pos = phase_samples % cycle_frames;
+                while tiled.len() / 2 < max_samples {
+                    let take_frames = (cycle_frames - pos).min(max_samples - tiled.len() / 2);
+                    tiled.extend_from_slice(&raw[pos * 2..(pos + take_frames) * 2]);
+                    pos = 0;
+                }
+                tiled
+            }
+        } else {
+            let mut raw = decode_track_to_f32_stereo(
+                &track.path,
+                src_start_sec,
+                max_samples,
+                sample_rate,
+                rate,
+            )?;
+            if track.loop_audio && !raw.is_empty() && raw.len() / 2 < max_samples {
+                let single_len = raw.len();
+                let target_len = max_samples * 2;
+                raw.reserve(target_len.saturating_sub(single_len));
+                while raw.len() < target_len {
+                    let take = (target_len - raw.len()).min(single_len);
+                    raw.extend_from_within(0..take);
+                }
+            }
+            raw
+        };
         if decoded.is_empty() {
             continue;
-        }
-        if track.loop_audio && decoded.len() / 2 < max_samples {
-            let single_len = decoded.len();
-            let target_len = max_samples * 2;
-            decoded.reserve(target_len.saturating_sub(single_len));
-            while decoded.len() < target_len {
-                let take = (target_len - decoded.len()).min(single_len);
-                decoded.extend_from_within(0..take);
-            }
         }
         any_audio = true;
 
@@ -414,6 +448,31 @@ fn decode_track_to_f32_stereo(
     }
     let _ = dctx.send_packet(None);
     let _ = drain_frames(&mut dctx, &mut out)?;
+
+    // Flush SwrContext internal delay buffer so final track samples are preserved cleanly
+    if out.len() / 2 < max_samples {
+        let rem = unsafe { ffi::swr_get_delay(swr.as_mut_ptr(), out_rate as i64) }.max(0) as usize;
+        let max_out_nb = rem.min(max_samples.saturating_sub(out.len() / 2));
+        if max_out_nb > 0 {
+            if tmp.len() < max_out_nb * 2 {
+                tmp.resize(max_out_nb * 2, 0.0);
+            }
+            let flushed = unsafe {
+                let mut out_ptr = tmp.as_mut_ptr() as *mut u8;
+                ffi::swr_convert(
+                    swr.as_mut_ptr(),
+                    &mut out_ptr,
+                    max_out_nb as i32,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if flushed > 0 {
+                let take_n = (flushed as usize).min(max_samples.saturating_sub(out.len() / 2));
+                out.extend_from_slice(&tmp[..take_n * 2]);
+            }
+        }
+    }
 
     Ok(out)
 }

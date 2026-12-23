@@ -2878,4 +2878,236 @@ mod tests {
         assert!(c2[1] > 200 && c2[0] < 40, "GIF frame 2 (0.10s) must be green: {c2:?}");
         assert!(c4[0] > 200 && c4[1] < 40, "GIF frame 4 (0.20s) must loop back to red: {c4:?}");
     }
+
+    #[test]
+    fn m4_preserve_3d_sort_transitivity_cache_dof_scale_parity_and_taffy_text_max_width() {
+        // 1. 60 layers: non-monotonic 7e-5 chain + 0.00420 vs 0.00412 epsilon trap must sort strictly by (z_key, idx)
+        let mut layers_3d = Vec::with_capacity(60);
+        for i in 0..60 {
+            let z = match i {
+                0 => 0.00420_f32,
+                1 => 0.00412_f32,
+                _ => (((i * 29) % 58) as f32) * 7e-5,
+            };
+            layers_3d.push(LayerNode {
+                id: format!("p3d_{i}"),
+                from: 0,
+                duration: 2,
+                transform: TransformSpec {
+                    x: AnimatedNumber::constant(20.0),
+                    y: AnimatedNumber::constant(20.0),
+                    z: AnimatedNumber::constant(z as f64),
+                    ..Default::default()
+                },
+                kind: LayerKind::Rect {
+                    width: AnimatedNumber::constant(40.0),
+                    height: AnimatedNumber::constant(40.0),
+                    radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
+                    fill: Some(PaintFill::Solid {
+                        color: AnimatedColor::solid(ColorRgba::new(if i == 0 { 250 } else { 10 }, 50, 50, 255)),
+                    }),
+                    stroke: None,
+                },
+                ..Default::default()
+            });
+        }
+        let mut scene_3d = empty_scene(100, 100, 2, layers_3d);
+        scene_3d.preserve_3d = true;
+        scene_3d.camera = Some(CameraSpec {
+            x: AnimatedNumber::constant(0.0),
+            y: AnimatedNumber::constant(0.0),
+            z: AnimatedNumber::constant(0.0),
+            zoom: AnimatedNumber::constant(1.0),
+            rotation_deg: AnimatedNumber::constant(0.0),
+            rotate_x_deg: AnimatedNumber::constant(0.0),
+            rotate_y_deg: AnimatedNumber::constant(0.0),
+            perspective: AnimatedNumber::constant(1000.0),
+            pivot_x: None,
+            pivot_y: None,
+            look_at: None,
+            fov_deg: Some(AnimatedNumber::constant(45.0)),
+            focus_z: AnimatedNumber::constant(0.0),
+            aperture: AnimatedNumber::constant(0.0),
+            max_dof_blur: 0.0,
+        });
+        let assets_3d = AssetPool::load(&scene_3d, 32).unwrap();
+        let mut sess_3d = RenderSession::new(100, 100, 1.0, BackendPreference::Cpu, assets_3d).unwrap();
+        let px_3d = sess_3d
+            .render_to_rgba(&evaluate_frame(&scene_3d, 0), &HashMap::new(), false)
+            .unwrap();
+        // Layer i=0 has z=0.00420 (z_key=42), strictly in front of i=1 (z=0.00412, z_key=41), so painted last (red=250)
+        let center_3d = px_at(&px_3d, 100, 40, 40);
+        assert!(center_3d[0] > 200, "frontmost preserve_3d layer must paint last: {center_3d:?}");
+
+        // 2. cache_key + dof_blur at scale=2.0 must match uncached rendering (logical px blur radius)
+        let make_dof_scene = |cache_key: Option<&str>| {
+            let mut s = empty_scene(
+                120,
+                120,
+                2,
+                vec![LayerNode {
+                    id: "dof_card".into(),
+                    from: 0,
+                    duration: 2,
+                    cache_key: cache_key.map(str::to_string),
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(30.0),
+                        y: AnimatedNumber::constant(30.0),
+                        z: AnimatedNumber::constant(-150.0),
+                        ..Default::default()
+                    },
+                    kind: LayerKind::Rect {
+                        width: AnimatedNumber::constant(60.0),
+                        height: AnimatedNumber::constant(60.0),
+                        radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
+                        fill: Some(PaintFill::Solid {
+                            color: AnimatedColor::solid(ColorRgba::new(0, 200, 255, 255)),
+                        }),
+                        stroke: None,
+                    },
+                    ..Default::default()
+                }],
+            );
+            s.camera = Some(CameraSpec {
+                x: AnimatedNumber::constant(0.0),
+                y: AnimatedNumber::constant(0.0),
+                z: AnimatedNumber::constant(0.0),
+                zoom: AnimatedNumber::constant(1.0),
+                rotation_deg: AnimatedNumber::constant(0.0),
+                rotate_x_deg: AnimatedNumber::constant(0.0),
+                rotate_y_deg: AnimatedNumber::constant(0.0),
+                perspective: AnimatedNumber::constant(1000.0),
+                pivot_x: None,
+                pivot_y: None,
+                look_at: None,
+                fov_deg: None,
+                focus_z: AnimatedNumber::constant(0.0),
+                aperture: AnimatedNumber::constant(0.08),
+                max_dof_blur: 24.0,
+            });
+            s
+        };
+        let uncached_scene = make_dof_scene(None);
+        let cached_scene = make_dof_scene(Some("dof_card_cached"));
+        let a_unc = AssetPool::load(&uncached_scene, 32).unwrap();
+        let a_cac = AssetPool::load(&cached_scene, 32).unwrap();
+        let mut s_unc = RenderSession::new(120, 120, 2.0, BackendPreference::Cpu, a_unc).unwrap();
+        let mut s_cac = RenderSession::new(120, 120, 2.0, BackendPreference::Cpu, a_cac).unwrap();
+        let px_unc = s_unc
+            .render_to_rgba(&evaluate_frame(&uncached_scene, 0), &HashMap::new(), false)
+            .unwrap();
+        let px_cac = s_cac
+            .render_to_rgba(&evaluate_frame(&cached_scene, 0), &HashMap::new(), false)
+            .unwrap();
+        // Verify non-vacuously that the cyan card and its blurred DoF halo actually rendered at scale=2.0 (240px wide)
+        let center_unc = px_at(&px_unc, 240, 120, 120);
+        assert!(center_unc[2] > 120, "expected cyan DoF card center at (120, 120), got {center_unc:?}");
+        let halo_unc = px_at(&px_unc, 240, 50, 120)[2];
+        assert!(
+            halo_unc > 20 && halo_unc < 200,
+            "expected blurred cyan DoF halo at (50, 120), got blue={halo_unc}"
+        );
+        // Compare blurred halo pixels right outside the rect edge at scale=2.0 (240px wide)
+        let mut max_diff = 0i32;
+        for (a, b) in px_unc.iter().zip(px_cac.iter()) {
+            max_diff = max_diff.max((*a as i32 - *b as i32).abs());
+        }
+        assert!(
+            max_diff <= 12,
+            "cached vs uncached dof_blur at scale=2.0 diverged (max channel diff = {max_diff})"
+        );
+
+        // 3. Text max_width inside a wider flex slot must wrap consistently in layout, inspect, and draw
+        let layout_scene = empty_scene(
+            420,
+            240,
+            2,
+            vec![LayerNode {
+                id: "flex_box".into(),
+                from: 0,
+                duration: 2,
+                transform: TransformSpec {
+                    x: AnimatedNumber::constant(10.0),
+                    y: AnimatedNumber::constant(10.0),
+                    ..Default::default()
+                },
+                kind: LayerKind::Layout {
+                    display: LayoutDisplay::Flex,
+                    width: LayoutLength::Px {
+                        value: AnimatedNumber::constant(400.0),
+                    },
+                    height: LayoutLength::Auto,
+                    padding: LayoutEdges::default(),
+                    row_gap: AnimatedNumber::constant(0.0),
+                    column_gap: AnimatedNumber::constant(0.0),
+                    flex_direction: FlexDirection::Column,
+                    flex_wrap: FlexWrap::NoWrap,
+                    justify_content: LayoutAlignContent::Normal,
+                    align_items: LayoutAlignItems::FlexStart,
+                    justify_items: LayoutAlignItems::Normal,
+                    align_content: LayoutAlignContent::Normal,
+                    grid_template_columns: vec![],
+                    grid_template_rows: vec![],
+                    radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
+                    fill: None,
+                    stroke: None,
+                    clip_content: false,
+                    children: vec![LayerNode {
+                        id: "wrapped_text".into(),
+                        from: 0,
+                        duration: 2,
+                        kind: LayerKind::Text {
+                            text: AnimatedString::static_str(
+                                "This long sentence must wrap at max_width 110 inside a 400px flex slot",
+                            ),
+                            runs: vec![],
+                            max_width: Some(110.0),
+                            line_height: None,
+                            font_family: "sans-serif".into(),
+                            font_size: 20.0,
+                            font_weight: 400,
+                            italic: false,
+                            color: AnimatedColor::solid(ColorRgba::WHITE),
+                            background_color: None,
+                            decoration: TextDecoration::None,
+                            align: TextAlign::Left,
+                            letter_spacing: 0.0,
+                            stroke: None,
+                            shadow: None,
+                            max_lines: None,
+                            ellipsis: None,
+                        },
+                        ..Default::default()
+                    }],
+                },
+                ..Default::default()
+            }],
+        );
+        let a_lay = AssetPool::load(&layout_scene, 32).unwrap();
+        let rep = inspect_scene_layout(&layout_scene, &[0], &a_lay);
+        let text_node = rep.frames[0]
+            .nodes
+            .iter()
+            .find(|n| n.id == "wrapped_text")
+            .unwrap();
+        assert!(
+            text_node.width <= 112.0 && text_node.height > 40.0,
+            "wrapped_text must wrap within max_width=110 inside 400px flex container: {text_node:?}"
+        );
+        let mut s_lay = RenderSession::new(420, 240, 1.0, BackendPreference::Cpu, a_lay).unwrap();
+        let px_lay = s_lay
+            .render_to_rgba(&evaluate_frame(&layout_scene, 0), &HashMap::new(), false)
+            .unwrap();
+        // Verify nothing was drawn past x=140 (because max_width=110 wrapped the text!)
+        let right_half_nonblack = (0..240).any(|y| {
+            (150..410).any(|x| {
+                let p = px_at(&px_lay, 420, x, y);
+                p[0] > 10 || p[1] > 10 || p[2] > 10
+            })
+        });
+        assert!(!right_half_nonblack, "wrapped text painted past max_width=110 inside 400px slot");
+    }
 }
