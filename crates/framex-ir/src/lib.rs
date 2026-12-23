@@ -629,4 +629,156 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m4_validation_rejects_nan_inf_and_invalid_ranges() {
+        let mut scene = SceneDocument {
+            id: "m4_nan_test".into(),
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            total_frames: 30,
+            background: Some(ColorRgba::BLACK),
+            camera: None,
+            preserve_3d: false,
+            light_25d: None,
+            motion_blur: None,
+            fonts: vec![],
+            images: vec![],
+            image_sequences: vec![],
+            videos: vec![VideoAsset {
+                id: "v1".into(),
+                path: "/tmp/dummy.mp4".into(),
+            }],
+            lotties: vec![],
+            audio_tracks: vec![AudioTrack {
+                path: "/tmp/dummy.wav".into(),
+                start_frame: 0,
+                volume: AnimatedNumber::constant(1.0),
+                pan: AnimatedNumber::constant(1.5), // out of [-1, 1]
+                lowpass_hz: None,
+                highpass_hz: None,
+                filter_q: 0.707,
+                trim_start_sec: 0.0,
+                duration_sec: Some(f64::NAN),
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                playback_rate: 1.0,
+                loop_audio: false,
+            }],
+            frame_keys: None,
+            layers: vec![
+                LayerNode {
+                    id: "bad_interp".into(),
+                    from: 0,
+                    duration: 30,
+                    visible: true,
+                    cache_key: None,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::Interpolate {
+                            input_range: vec![0.0, f64::NAN, 10.0],
+                            output_range: vec![0.0, 50.0, 100.0],
+                            easing: Easing::CubicBezier {
+                                x1: 1.5,
+                                y1: 0.0,
+                                x2: 0.5,
+                                y2: 1.0,
+                            },
+                            extrapolate_left: Extrapolation::Clamp,
+                            extrapolate_right: Extrapolation::Clamp,
+                        },
+                        y: AnimatedNumber::Spring {
+                            from: 0.0,
+                            to: f64::INFINITY,
+                            delay: 0.0,
+                            config: SpringConfig::default(),
+                        },
+                        opacity: AnimatedNumber::Samples {
+                            values: vec![1.0, f64::NAN],
+                        },
+                        ..Default::default()
+                    },
+                    blend_mode: BlendMode::SrcOver,
+                    filter: None,
+                    clip: None,
+                    matte: None,
+                    motion_blur: None,
+                    receive_light: true,
+                    layout: None,
+                    kind: LayerKind::Text {
+                        text: AnimatedString::static_str("hi"),
+                        runs: vec![],
+                        max_width: Some(-10.0),
+                        line_height: None,
+                        font_family: "sans-serif".into(),
+                        font_size: f32::NAN,
+                        font_weight: 400,
+                        italic: false,
+                        color: AnimatedColor::Solid {
+                            color: ColorRgba::WHITE,
+                        },
+                        background_color: None,
+                        decoration: TextDecoration::None,
+                        align: TextAlign::Left,
+                        letter_spacing: f32::NAN,
+                        stroke: None,
+                        shadow: None,
+                        max_lines: Some(0),
+                        ellipsis: None,
+                    },
+                },
+                LayerNode {
+                    id: "bad_vid".into(),
+                    from: 0,
+                    duration: 30,
+                    visible: true,
+                    cache_key: None,
+                    transform: TransformSpec::default(),
+                    blend_mode: BlendMode::SrcOver,
+                    filter: None,
+                    clip: None,
+                    matte: None,
+                    motion_blur: None,
+                    receive_light: true,
+                    layout: None,
+                    kind: LayerKind::Video {
+                        asset_id: "v1".into(),
+                        width: AnimatedNumber::constant(320.0),
+                        height: AnimatedNumber::constant(180.0),
+                        fit: FitMode::Contain,
+                        radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
+                        trim_start_sec: f64::NAN,
+                        playback_rate: 1.0,
+                        overflow: VideoOverflow::Hold,
+                        include_audio: false,
+                        audio_volume: -0.5,
+                    },
+                },
+            ],
+        };
+        let diags = validate_scene(&scene, false);
+        let codes: std::collections::HashSet<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        for expected in [
+            "INVALID_PAN",
+            "INVALID_DURATION",
+            "INVALID_CUBIC_BEZIER",
+            "NON_FINITE_NUMBER",
+            "INVALID_FONT_SIZE",
+            "INVALID_MAX_WIDTH",
+            "INVALID_MAX_LINES",
+            "INVALID_TRIM",
+            "INVALID_VOLUME",
+        ] {
+            assert!(
+                codes.contains(expected),
+                "expected diagnostic {expected}, got {diags:?}"
+            );
+        }
+
+        // Valid scene passes cleanly
+        scene.audio_tracks.clear();
+        scene.layers.clear();
+        assert!(validate_scene(&scene, false).is_empty());
+    }
 }
