@@ -157,11 +157,11 @@ pub struct CachedLayerEntry {
 
 /// Byte-budgeted LRU cache for baked `cache_key` static layers, shared across all render threads.
 pub struct SharedLayerCache {
-    budget_bytes: usize,
     inner: Mutex<LayerCacheInner>,
 }
 
 struct LayerCacheInner {
+    budget_bytes: usize,
     used_bytes: usize,
     hits: u64,
     misses: u64,
@@ -172,13 +172,21 @@ impl SharedLayerCache {
     pub fn new(budget_bytes: usize) -> Self {
         let cap = NonZeroUsize::new(4096).expect("non-zero");
         Self {
-            budget_bytes: budget_bytes.max(16 * 1024 * 1024),
             inner: Mutex::new(LayerCacheInner {
+                budget_bytes: budget_bytes.max(16 * 1024 * 1024),
                 used_bytes: 0,
                 hits: 0,
                 misses: 0,
                 lru: LruCache::new(cap),
             }),
+        }
+    }
+
+    pub fn ensure_min_budget(&self, min_bytes: usize) {
+        let mut guard = self.inner.lock().expect("layer cache poisoned");
+        let target = min_bytes.max(16 * 1024 * 1024);
+        if target > guard.budget_bytes {
+            guard.budget_bytes = target;
         }
     }
 
@@ -195,15 +203,15 @@ impl SharedLayerCache {
 
     pub fn insert(&self, key: String, entry: Arc<CachedLayerEntry>) {
         let bytes = entry.image.byte_len();
-        if bytes > self.budget_bytes {
+        let mut guard = self.inner.lock().expect("layer cache poisoned");
+        if bytes > guard.budget_bytes {
             return;
         }
-        let mut guard = self.inner.lock().expect("layer cache poisoned");
         if let Some(old) = guard.lru.put(key, entry) {
             guard.used_bytes = guard.used_bytes.saturating_sub(old.image.byte_len());
         }
         guard.used_bytes += bytes;
-        while guard.used_bytes > self.budget_bytes {
+        while guard.used_bytes > guard.budget_bytes {
             if let Some((_, evicted)) = guard.lru.pop_lru() {
                 guard.used_bytes = guard.used_bytes.saturating_sub(evicted.image.byte_len());
             } else {
@@ -221,11 +229,11 @@ impl SharedLayerCache {
 /// Thread-safe byte-budgeted LRU cache for streaming `ImageSequence` frames (on-demand decode,
 /// avoiding eagerly loading hundreds of sequence frames into RAM).
 pub struct SharedImageSequenceCache {
-    budget_bytes: usize,
     inner: Mutex<SeqCacheInner>,
 }
 
 struct SeqCacheInner {
+    budget_bytes: usize,
     used_bytes: usize,
     hits: u64,
     misses: u64,
@@ -236,13 +244,21 @@ impl SharedImageSequenceCache {
     pub fn new(budget_bytes: usize) -> Self {
         let cap = NonZeroUsize::new(2048).expect("non-zero");
         Self {
-            budget_bytes: budget_bytes.max(32 * 1024 * 1024),
             inner: Mutex::new(SeqCacheInner {
+                budget_bytes: budget_bytes.max(32 * 1024 * 1024),
                 used_bytes: 0,
                 hits: 0,
                 misses: 0,
                 lru: LruCache::new(cap),
             }),
+        }
+    }
+
+    pub fn ensure_min_budget(&self, min_bytes: usize) {
+        let mut guard = self.inner.lock().expect("sequence cache poisoned");
+        let target = min_bytes.max(32 * 1024 * 1024);
+        if target > guard.budget_bytes {
+            guard.budget_bytes = target;
         }
     }
 
@@ -260,16 +276,16 @@ impl SharedImageSequenceCache {
 
     pub fn insert(&self, asset_id: String, index: usize, img: Arc<SharedRgbaImage>) {
         let bytes = img.byte_len();
-        if bytes > self.budget_bytes {
+        let mut guard = self.inner.lock().expect("sequence cache poisoned");
+        if bytes > guard.budget_bytes {
             return;
         }
-        let mut guard = self.inner.lock().expect("sequence cache poisoned");
         let key = (asset_id, index);
         if let Some(old) = guard.lru.put(key, img) {
             guard.used_bytes = guard.used_bytes.saturating_sub(old.byte_len());
         }
         guard.used_bytes += bytes;
-        while guard.used_bytes > self.budget_bytes {
+        while guard.used_bytes > guard.budget_bytes {
             if let Some((_, evicted)) = guard.lru.pop_lru() {
                 guard.used_bytes = guard.used_bytes.saturating_sub(evicted.byte_len());
             } else {
@@ -494,6 +510,13 @@ impl AssetPool {
             layer_cache: SharedLayerCache::new(budget_bytes),
             sequence_cache: SharedImageSequenceCache::new(budget_bytes),
         }))
+    }
+
+    /// Raises internal cache budgets dynamically when reused across larger operations (e.g. inspect -> render).
+    pub fn ensure_min_budget(&self, min_budget_mb: usize) {
+        let bytes = min_budget_mb.saturating_mul(1024 * 1024);
+        self.layer_cache.ensure_min_budget(bytes);
+        self.sequence_cache.ensure_min_budget(bytes);
     }
 
     /// Loads (or retrieves from byte-budgeted LRU cache) one frame of a declared `ImageSequence`.

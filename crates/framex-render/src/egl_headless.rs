@@ -55,15 +55,22 @@ mod linux_impl {
             let Some(nv_lib) = NVIDIA_EGL_VENDOR_LIBS.iter().copied().find(|p| Path::new(p).exists()) else {
                 return;
             };
-            let manifest_path = std::env::temp_dir().join("framex_10_nvidia_egl.json");
+            let pid = std::process::id();
+            let manifest_path = std::env::temp_dir().join(format!("framex_10_nvidia_egl_{pid}.json"));
+            let tmp_manifest = std::env::temp_dir().join(format!("framex_10_nvidia_egl_{pid}.json.tmp"));
             let content = format!(
                 "{{\n  \"file_format_version\": \"1.0.0\",\n  \"ICD\": {{\n    \"library_path\": \"{nv_lib}\"\n  }}\n}}\n"
             );
             let needs_write = std::fs::read_to_string(&manifest_path)
                 .map(|existing| existing != content)
                 .unwrap_or(true);
-            if needs_write && std::fs::write(&manifest_path, &content).is_err() {
-                return;
+            if needs_write {
+                if std::fs::write(&tmp_manifest, &content).is_err()
+                    || std::fs::rename(&tmp_manifest, &manifest_path).is_err()
+                {
+                    let _ = std::fs::remove_file(&tmp_manifest);
+                    return;
+                }
             }
             // SAFETY: Called via `Once` during `probe_gpu()` / session init on the main thread before
             // libglvnd initializes or worker threads read environment variables.

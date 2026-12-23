@@ -210,9 +210,17 @@ impl LottieInstance {
                     if let Some(tex) = skia_safe::gpu::ganesh::images::texture_from_image(
                         ctx,
                         cached,
-                        Mipmapped::No,
+                        Mipmapped::Yes,
                         Budgeted::Yes,
-                    ) {
+                    )
+                    .or_else(|| {
+                        skia_safe::gpu::ganesh::images::texture_from_image(
+                            ctx,
+                            cached,
+                            Mipmapped::No,
+                            Budgeted::Yes,
+                        )
+                    }) {
                         *cached = tex;
                         *promoted = true;
                     }

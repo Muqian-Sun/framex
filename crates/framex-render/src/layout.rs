@@ -23,6 +23,18 @@ pub struct ComputedLayoutBox {
     pub height: f32,
 }
 
+pub(crate) fn effective_text_max_width(
+    layout_size: Option<(f32, f32)>,
+    max_width: Option<f32>,
+) -> Option<f32> {
+    match (layout_size.map(|s| s.0.max(1.0)), max_width) {
+        (Some(lw), Some(mw)) => Some(lw.min(mw).max(1.0)),
+        (Some(lw), None) => Some(lw),
+        (None, Some(mw)) => Some(mw.max(1.0)),
+        (None, None) => None,
+    }
+}
+
 /// Solved layout tree mirroring an `EvaluatedLayoutContainer` subtree index-for-index.
 #[derive(Debug, Clone)]
 pub struct SolvedLayoutTree {
@@ -891,7 +903,10 @@ pub fn inspect_scene_layout(
                     max_lines,
                     ellipsis,
                 } => {
-                    let eff_mw = slot.map(|(b, _)| b.width.max(1.0)).or(*max_width);
+                    let eff_mw = effective_text_max_width(
+                        slot.map(|(b, _)| (b.width, b.height)),
+                        *max_width,
+                    );
                     let params = ParagraphParams {
                         text,
                         runs,
