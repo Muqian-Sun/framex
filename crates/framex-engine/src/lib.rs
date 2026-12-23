@@ -16,6 +16,7 @@ pub use preview::{run_preview_server, PreviewReadyInfo};
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -112,15 +113,30 @@ pub struct RenderResult {
 }
 
 /// Optional warm asset cache carried across requests in persistent `--sdk-session` mode so
-/// AI Agents running `validate -> grid -> still -> render` skip repeated image/font decoding.
-#[derive(Default)]
+/// AI Agents running `inspectLayout -> grid -> still -> render -> preview` skip repeated decoding.
 pub struct SessionAssetCache {
-    entries: HashMap<String, Arc<AssetPool>>,
+    entries: lru::LruCache<String, Arc<AssetPool>>,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for SessionAssetCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SessionAssetCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: lru::LruCache::new(NonZeroUsize::new(4).expect("non-zero")),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
     }
 
     pub fn get_or_load(
@@ -128,62 +144,66 @@ impl SessionAssetCache {
         scene: &SceneDocument,
         cache_budget_mb: usize,
     ) -> Result<Arc<AssetPool>, RenderError> {
-        let key = asset_fingerprint(scene, cache_budget_mb);
+        let key = asset_fingerprint(scene);
         if let Some(pool) = self.entries.get(&key) {
+            self.hits += 1;
+            pool.ensure_min_budget(cache_budget_mb);
             return Ok(Arc::clone(pool));
         }
+        self.misses += 1;
         let pool = AssetPool::load(scene, cache_budget_mb)?;
-        // Cap warm session entries to avoid unbounded memory growth across unrelated scenes
-        if self.entries.len() >= 4 {
-            self.entries.clear();
-        }
-        self.entries.insert(key, Arc::clone(&pool));
+        self.entries.put(key, Arc::clone(&pool));
         Ok(pool)
     }
 }
 
-fn asset_fingerprint(scene: &SceneDocument, cache_budget_mb: usize) -> String {
+fn file_stamp(path: &str) -> (u128, u64) {
+    match fs::metadata(path) {
+        Ok(m) => {
+            let mtime_ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (mtime_ns, m.len())
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn asset_fingerprint(scene: &SceneDocument) -> String {
     let mut parts = Vec::with_capacity(
-        scene.images.len() + scene.image_sequences.len() + scene.fonts.len() + 2,
+        scene.images.len() + scene.image_sequences.len() + scene.lotties.len() + scene.fonts.len(),
     );
-    parts.push(format!("b:{cache_budget_mb}"));
     for img in &scene.images {
-        let mtime = fs::metadata(&img.path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        parts.push(format!("i:{}={}@{}", img.id, img.path, mtime));
+        let (ns, len) = file_stamp(&img.path);
+        parts.push(format!("i:{}={}@{}:{}", img.id, img.path, ns, len));
     }
     for seq in &scene.image_sequences {
         let first = seq.resolve_path(0).unwrap_or_default();
         let last = seq.resolve_path(seq.frame_count().saturating_sub(1)).unwrap_or_default();
+        let (f_ns, f_len) = file_stamp(&first);
+        let (l_ns, l_len) = file_stamp(&last);
         parts.push(format!(
-            "seq:{}={}#{}#{}",
+            "seq:{}={}#{}@{}:{}#{}@{}:{}",
             seq.id,
             seq.frame_count(),
             first,
-            last
+            f_ns,
+            f_len,
+            last,
+            l_ns,
+            l_len
         ));
     }
     for lot in &scene.lotties {
-        let mtime = fs::metadata(&lot.path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        parts.push(format!("lot:{}={}@{}", lot.id, lot.path, mtime));
+        let (ns, len) = file_stamp(&lot.path);
+        parts.push(format!("lot:{}={}@{}:{}", lot.id, lot.path, ns, len));
     }
     for font in &scene.fonts {
-        let mtime = fs::metadata(&font.path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        parts.push(format!("f:{}={}@{}", font.family, font.path, mtime));
+        let (ns, len) = file_stamp(&font.path);
+        parts.push(format!("f:{}={}@{}:{}", font.family, font.path, ns, len));
     }
     parts.join("|")
 }
@@ -613,6 +633,9 @@ pub fn render_grid_with_cache(
         None => AssetPool::load(scene, 256)?,
     };
 
+    if backend != BackendPreference::Cpu {
+        let _ = probe_gpu();
+    }
     let (tiles, actual_backend): (Vec<(u32, Vec<u8>)>, String) = if backend == BackendPreference::Gpu {
         let mut session = RenderSession::new(scene.width, scene.height, scale, backend, assets)?;
         let mut vpool = VideoDecoderPool::new(&scene.videos);
@@ -637,18 +660,18 @@ pub fn render_grid_with_cache(
                         scale,
                         BackendPreference::Cpu,
                         assets.clone(),
-                    );
+                    )
+                    .map_err(|e| e.to_string());
                     let vpool = VideoDecoderPool::new(&scene.videos);
                     (sess, vpool)
                 },
                 |(sess_res, vpool), &f| {
                     let session = match sess_res {
                         Ok(s) => s,
-                        Err(_) => {
-                            return Err(EngineError::Render(RenderError::SurfaceInit {
-                                width: tw,
-                                height: th,
-                            }));
+                        Err(msg) => {
+                            return Err(EngineError::Other(format!(
+                                "grid worker RenderSession init failed: {msg}"
+                            )));
                         }
                     };
                     let samples = evaluate_frame_samples(scene, f, Some(vpool))?;
@@ -824,8 +847,27 @@ pub fn render_video_with_cache<F>(
 where
     F: Fn(ProgressEvent) + Send + Sync,
 {
+    render_video_with_cache_with_cancel(scene, options, on_progress, asset_cache, None)
+}
+
+pub fn render_video_with_cache_with_cancel<F>(
+    scene: &SceneDocument,
+    options: &RenderOptions,
+    on_progress: Option<F>,
+    asset_cache: Option<&mut SessionAssetCache>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<RenderResult, EngineError>
+where
+    F: Fn(ProgressEvent) + Send + Sync,
+{
     init_ffmpeg_logging();
     let t0 = Instant::now();
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(EngineError::Other("render cancelled".into()));
+    }
+    if options.backend != BackendPreference::Cpu {
+        let _ = probe_gpu();
+    }
 
     let mut diags = validate_document(scene, true);
     diags.extend(validate_render_options(scene, options));
@@ -911,7 +953,7 @@ where
     let on_prog_ref = on_progress.as_ref();
 
     let (outputs, dedup_hits, active_backend, fallback_reason) = if effective_chunks == 1 {
-        let (outs, hits, b, fb) = render_single_slice(
+        match render_single_slice(
             scene,
             &assets,
             &options.outputs,
@@ -926,8 +968,18 @@ where
             false,
             t0,
             on_prog_ref,
-        )?;
-        (outs, hits, b, fb)
+            cancel,
+        ) {
+            Ok((outs, hits, b, fb)) => (outs, hits, b, fb),
+            Err(e) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    for out in &options.outputs {
+                        let _ = fs::remove_file(&out.output_path);
+                    }
+                }
+                return Err(e);
+            }
+        }
     } else {
         // Multi-chunk parallel encoding + lossless packet concat + continuous audio mux
         let tmp = tempdir()?;
@@ -964,6 +1016,9 @@ where
             ranges
                 .par_iter()
                 .map(|&(c, s, len)| {
+                    if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        return Err(EngineError::Other("render cancelled".into()));
+                    }
                     let gd = global_done.clone();
                     let prev_local = AtomicU32::new(0);
                     let cb = |ev: ProgressEvent| {
@@ -995,11 +1050,15 @@ where
                         true,  // VideoToolbox frames_before/after hints
                         t0,
                         Some(&cb),
+                        cancel,
                     )
                 })
                 .collect();
 
         let slices = slice_results?;
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(EngineError::Other("render cancelled".into()));
+        }
         let total_hits: u32 = slices.iter().map(|s| s.1).sum();
         let backend_name = slices[0].2.clone();
         let fb = slices.iter().find_map(|s| s.3.clone());
@@ -1085,6 +1144,7 @@ impl<'scope, 'env> MultiEncoderSink<'scope, 'env> {
         pixel_w: u32,
         pixel_h: u32,
         is_direct_yuv: bool,
+        rgba_is_straight: bool,
     ) -> Self {
         if encoders.len() == 1 {
             let enc = encoders.into_iter().next().unwrap();
@@ -1118,7 +1178,7 @@ impl<'scope, 'env> MultiEncoderSink<'scope, 'env> {
                             if is_direct_yuv {
                                 enc.encode_prebuilt_yuv(pts, &buf)?;
                             } else {
-                                enc.encode_rgba(pts, &buf, pixel_w, pixel_h)?;
+                                enc.encode_rgba(pts, &buf, pixel_w, pixel_h, rgba_is_straight)?;
                             }
                         }
                         MultiEncMsg::Repeat { pts } => {
@@ -1168,6 +1228,7 @@ impl<'scope, 'env> MultiEncoderSink<'scope, 'env> {
         pixel_w: u32,
         pixel_h: u32,
         is_direct_yuv: bool,
+        rgba_is_straight: bool,
     ) -> Result<FrameSlot, MediaError> {
         if let Some((enc, _)) = &mut self.single {
             match &mut slot {
@@ -1176,7 +1237,7 @@ impl<'scope, 'env> MultiEncoderSink<'scope, 'env> {
                     if is_direct_yuv {
                         enc.encode_prebuilt_yuv(pts, buf)?;
                     } else {
-                        enc.encode_rgba(pts, buf, pixel_w, pixel_h)?;
+                        enc.encode_rgba(pts, buf, pixel_w, pixel_h, rgba_is_straight)?;
                     }
                 }
             }
@@ -1271,6 +1332,7 @@ fn render_single_slice<F>(
     chunk_boundary_hints: bool,
     t0: Instant,
     on_progress: Option<&F>,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(Vec<EncodedOutputInfo>, u32, String, Option<String>), EngineError>
 where
     F: Fn(ProgressEvent) + Send + Sync,
@@ -1313,6 +1375,9 @@ where
         let fallback_reason = session.fallback_reason().map(String::from);
         let mut vpool = VideoDecoderPool::new(&scene.videos);
         for i in 0..frame_count {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(EngineError::Other("render cancelled".into()));
+            }
             if is_dedup[i as usize] {
                 for enc in &mut encoders {
                     enc.repeat_last_frame(i as i64)?;
@@ -1324,11 +1389,11 @@ where
                     needs_unpremul,
                     |rgba, w, h| {
                         if encoders.len() == 1 {
-                            encoders[0].encode_rgba(i as i64, rgba, w, h)
+                            encoders[0].encode_rgba(i as i64, rgba, w, h, needs_unpremul)
                         } else {
-                            encoders
-                                .par_iter_mut()
-                                .try_for_each(|enc| enc.encode_rgba(i as i64, rgba, w, h))
+                            encoders.par_iter_mut().try_for_each(|enc| {
+                                enc.encode_rgba(i as i64, rgba, w, h, needs_unpremul)
+                            })
                         }
                     },
                 )?;
@@ -1423,6 +1488,7 @@ where
     let next_idx = AtomicU32::new(0);
     let aborted = AtomicBool::new(false);
     let reported_backend: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
+    let is_aborted = || aborted.load(Ordering::Relaxed) || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
 
     let infos: Vec<EncodedOutputInfo> = std::thread::scope(|scope| -> Result<Vec<EncodedOutputInfo>, EngineError> {
         // Optional Stage 1: Dedicated Sequential Video Prefetcher (only when scene declares video assets)
@@ -1435,7 +1501,7 @@ where
             scope.spawn(move || {
                 let mut vpool = VideoDecoderPool::new(&scene.videos);
                 for &offset in render_offsets_ref {
-                    if aborted_ref.load(Ordering::Relaxed) {
+                    if aborted_ref.load(Ordering::Relaxed) || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         break;
                     }
                     let samples = match evaluate_frame_samples(scene, start_frame + offset, Some(&mut vpool)) {
@@ -1676,7 +1742,9 @@ where
 
                     let mut loop_res: Result<(), EngineError> = Ok(());
                     if let Some(work_rx) = work_rx_gpu {
-                        while !aborted_ref.load(Ordering::Relaxed) {
+                        while !aborted_ref.load(Ordering::Relaxed)
+                            && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        {
                             let Ok((offset, samples)) = work_rx.recv() else {
                                 break;
                             };
@@ -1692,7 +1760,9 @@ where
                         }
                     } else {
                         for &offset in render_offsets_ref {
-                            if aborted_ref.load(Ordering::Relaxed) {
+                            if aborted_ref.load(Ordering::Relaxed)
+                                || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                            {
                                 break;
                             }
                             let samples = evaluate_frame_samples(scene, start_frame + offset, None)
@@ -1823,11 +1893,15 @@ where
                             session.fallback_reason().map(String::from),
                         ));
                     }
-                    while !aborted.load(Ordering::Relaxed) {
+                    while !aborted.load(Ordering::Relaxed)
+                        && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
                         let Ok(mut slot) = free_rx.recv() else {
                             break;
                         };
-                        if aborted.load(Ordering::Relaxed) {
+                        if aborted.load(Ordering::Relaxed)
+                            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        {
                             break;
                         }
                         let (offset, samples) = if let Some(wrx) = &work_rx_clone {
@@ -1902,14 +1976,27 @@ where
             pixel_w,
             pixel_h,
             direct_yuv_fmt.is_some(),
+            needs_unpremul,
         );
 
         let mut pending: BTreeMap<u32, FrameSlot> = BTreeMap::new();
         let mut next_write: u32 = 0;
 
         while next_write < frame_count {
+            if is_aborted() {
+                aborted.store(true, Ordering::Relaxed);
+                drop(done_rx);
+                drop(free_tx);
+                return Err(EngineError::Other("render cancelled".into()));
+            }
             match done_rx.recv() {
                 Ok(Ok((offset, slot))) => {
+                    if is_aborted() {
+                        aborted.store(true, Ordering::Relaxed);
+                        drop(done_rx);
+                        drop(free_tx);
+                        return Err(EngineError::Other("render cancelled".into()));
+                    }
                     pending.insert(offset, slot);
                     while let Some(slot) = pending.remove(&next_write) {
                         let recycled = match sink.submit_slot(
@@ -1918,6 +2005,7 @@ where
                             pixel_w,
                             pixel_h,
                             direct_yuv_fmt.is_some(),
+                            needs_unpremul,
                         ) {
                             Ok(s) => s,
                             Err(e) => {
@@ -3180,5 +3268,288 @@ mod tests {
         assert!(h_shut.contains("200 OK"));
         let final_info = handle.join().unwrap();
         assert_eq!(final_info.port, ready.port);
+    }
+
+    #[test]
+    fn m4_session_cache_cross_stage_reuse_captions_lt_gt_and_mixed_webp_alpha() {
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("swatch.png");
+        {
+            // Minimal valid PNG rendered via framex-render still or raw RGBA PNG helper
+            let mut tmp_scene = make_test_scene(None, false);
+            tmp_scene.width = 32;
+            tmp_scene.height = 32;
+            tmp_scene.total_frames = 2;
+            tmp_scene.frame_keys = None;
+            render_still_with_cache(&tmp_scene, 0, 1.0, BackendPreference::Cpu, img_path.to_str().unwrap(), None)
+                .unwrap();
+        }
+
+        // 1. SessionAssetCache cross-stage hit test: inspect_layout(64) -> still(256) -> grid(256) -> render(512)
+        //    must load AssetPool only ONCE (misses == 1, hits >= 3), then invalidate on same-second file overwrite!
+        let cached_scene = SceneDocument {
+            id: "M4SessionCache".into(),
+            width: 64,
+            height: 64,
+            fps: 10.0,
+            total_frames: 4,
+            background: Some(ColorRgba::BLACK),
+            images: vec![ImageAsset {
+                id: "sw".into(),
+                path: img_path.to_string_lossy().into(),
+            }],
+            layers: vec![LayerNode {
+                id: "img1".into(),
+                from: 0,
+                duration: 4,
+                kind: LayerKind::Image {
+                    asset_id: "sw".into(),
+                    width: AnimatedNumber::constant(32.0),
+                    height: AnimatedNumber::constant(32.0),
+                    fit: FitMode::Contain,
+                    radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
+                    src_rect: None,
+                    sprite_sheet: None,
+                    trim_start_sec: 0.0,
+                    playback_rate: 1.0,
+                    overflow: VideoOverflow::Hold,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut cache = SessionAssetCache::new();
+        inspect_layout_with_cache(&cached_scene, &[0], Some(&mut cache)).unwrap();
+        assert_eq!(cache.stats(), (0, 1));
+        render_still_with_cache(
+            &cached_scene,
+            0,
+            1.0,
+            BackendPreference::Cpu,
+            dir.path().join("st.png").to_str().unwrap(),
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(cache.stats(), (1, 1));
+        render_grid_with_cache(
+            &cached_scene,
+            &[0, 1],
+            2,
+            Some(32),
+            None,
+            4,
+            ColorRgba::BLACK,
+            BackendPreference::Cpu,
+            dir.path().join("gr.png").to_str().unwrap(),
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(cache.stats(), (2, 1));
+        let mp4_out = dir.path().join("sc.mp4");
+        render_video_with_cache(
+            &cached_scene,
+            &RenderOptions {
+                scale: 1.0,
+                start_frame: None,
+                end_frame: None,
+                backend: BackendPreference::Cpu,
+                workers: Some(1),
+                chunks: Some(1),
+                muted: true,
+                cache_budget_mb: Some(512),
+                outputs: vec![OutputSpec {
+                    output_path: mp4_out.to_string_lossy().into(),
+                    codec: VideoCodec::H264,
+                    encoder: EncoderPreference::Software,
+                    alpha: false,
+                    width: None,
+                    height: None,
+                    crop: None,
+                    bitrate: None,
+                    crf: Some(23),
+                    gop: None,
+                    preset: Some("ultrafast".into()),
+                    audio_bitrate: None,
+                    audio_sample_rate: None,
+                }],
+            },
+            None::<fn(ProgressEvent)>,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(cache.stats(), (3, 1), "inspect -> still -> grid -> render must hit SessionAssetCache 3 times with 1 load");
+
+        // Same-second overwrite changing file size must miss cache
+        let mut altered = make_test_scene(None, false);
+        altered.width = 48;
+        altered.height = 48;
+        altered.total_frames = 2;
+        altered.frame_keys = None;
+        render_still_with_cache(&altered, 0, 1.0, BackendPreference::Cpu, img_path.to_str().unwrap(), None).unwrap();
+        inspect_layout_with_cache(&cached_scene, &[0], Some(&mut cache)).unwrap();
+        assert_eq!(cache.stats(), (3, 2), "modified asset file must invalidate SessionAssetCache even within same second");
+
+        // 2. Captions parser preserves literal `<...>` while stripping markup & parsing karaoke tags
+        let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n<b>Check:</b> x < 5 and y > 2 <00:00:01.000><v Alice>ok\n";
+        let cap = parse_captions(None, Some(vtt), Some("vtt"), None, None, 0.0).unwrap();
+        assert!(
+            cap.cues[0].text.contains("x < 5 and y > 2"),
+            "literal angle brackets must be preserved, got: {:?}",
+            cap.cues[0].text
+        );
+        assert!(!cap.cues[0].text.contains("<b>") && !cap.cues[0].text.contains("<v"));
+
+        // 3. End-to-end semi-transparent lossless WebP + opaque MP4 multi-output render (no double unpremul)
+        let alpha_scene = SceneDocument {
+            id: "M4SemiAlphaWebP".into(),
+            width: 64,
+            height: 64,
+            fps: 10.0,
+            total_frames: 2,
+            background: None,
+            layers: vec![LayerNode {
+                id: "semi".into(),
+                from: 0,
+                duration: 2,
+                kind: LayerKind::Rect {
+                    width: AnimatedNumber::constant(64.0),
+                    height: AnimatedNumber::constant(64.0),
+                    radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
+                    fill: Some(PaintFill::Solid {
+                        color: AnimatedColor::solid(ColorRgba::new(100, 160, 200, 128)),
+                    }),
+                    stroke: None,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let webp_out = dir.path().join("semi.webp");
+        let mixed_mp4 = dir.path().join("mixed_opaque.mp4");
+        render_video::<fn(ProgressEvent)>(
+            &alpha_scene,
+            &RenderOptions {
+                scale: 1.0,
+                start_frame: None,
+                end_frame: None,
+                backend: BackendPreference::Cpu,
+                workers: Some(1),
+                chunks: Some(1),
+                muted: true,
+                cache_budget_mb: None,
+                outputs: vec![
+                    OutputSpec {
+                        output_path: webp_out.to_string_lossy().into(),
+                        codec: VideoCodec::Webp,
+                        encoder: EncoderPreference::Auto,
+                        alpha: true,
+                        width: None,
+                        height: None,
+                        crop: None,
+                        bitrate: None,
+                        crf: Some(0), // lossless!
+                        gop: None,
+                        preset: None,
+                        audio_bitrate: None,
+                        audio_sample_rate: None,
+                    },
+                    OutputSpec {
+                        output_path: mixed_mp4.to_string_lossy().into(),
+                        codec: VideoCodec::H264,
+                        encoder: EncoderPreference::Software,
+                        alpha: false,
+                        width: None,
+                        height: None,
+                        crop: None,
+                        bitrate: None,
+                        crf: Some(14),
+                        gop: None,
+                        preset: Some("ultrafast".into()),
+                        audio_bitrate: None,
+                        audio_sample_rate: None,
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+        // Decode WebP back via AssetPool::load (Skia Premul): input straight (100, 160, 200, 128) -> premul (~50, 80, 100, 128).
+        // Double-unpremul bug previously blew G/B up to (100, 128, 128, 128)!
+        let verify_scene = SceneDocument {
+            id: "VerifyWebP".into(),
+            width: 64,
+            height: 64,
+            fps: 10.0,
+            total_frames: 1,
+            images: vec![ImageAsset {
+                id: "wp".into(),
+                path: webp_out.to_string_lossy().into(),
+            }],
+            ..Default::default()
+        };
+        let pool = AssetPool::load(&verify_scene, 32).unwrap();
+        let px = match pool.images.get("wp").unwrap() {
+            framex_render::assets::StoredImageAsset::Animated(a) => &a.frames[0].pixels,
+            framex_render::assets::StoredImageAsset::Raster(r) => &r.pixels,
+            framex_render::assets::StoredImageAsset::Svg(_) => panic!("unexpected svg"),
+        };
+        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+        assert!(
+            (124..=132).contains(&a) && (44..=56).contains(&r) && (72..=88).contains(&g) && (92..=108).contains(&b),
+            "decoded premul WebP pixel must be ~(50, 80, 100, 128) without double-unpremul blowout, got ({r}, {g}, {b}, {a})"
+        );
+        // Verify opaque MP4 in mixed render composited over black (~(50, 80, 100)) instead of straight (100, 160, 200)
+        let mut mp4_pool = VideoDecoderPool::new(&[VideoAsset {
+            id: "m".into(),
+            path: mixed_mp4.to_string_lossy().into(),
+        }]);
+        let df = mp4_pool.fetch_frame("m", 0.0, VideoOverflow::Hold).unwrap().unwrap();
+        assert!(
+            df.rgba[2] < 130,
+            "mixed-alpha opaque MP4 blue channel must composite near ~100, not ~200: {:?}",
+            &df.rgba[..4]
+        );
+
+        // 4. Cancellation abort check
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let cancelled_mp4 = dir.path().join("cancelled.mp4");
+        let cancel_res = render_video_with_cache_with_cancel(
+            &alpha_scene,
+            &RenderOptions {
+                scale: 1.0,
+                start_frame: None,
+                end_frame: None,
+                backend: BackendPreference::Cpu,
+                workers: Some(1),
+                chunks: Some(1),
+                muted: true,
+                cache_budget_mb: None,
+                outputs: vec![OutputSpec {
+                    output_path: cancelled_mp4.to_string_lossy().into(),
+                    codec: VideoCodec::H264,
+                    encoder: EncoderPreference::Software,
+                    alpha: false,
+                    width: None,
+                    height: None,
+                    crop: None,
+                    bitrate: None,
+                    crf: Some(23),
+                    gop: None,
+                    preset: Some("ultrafast".into()),
+                    audio_bitrate: None,
+                    audio_sample_rate: None,
+                }],
+            },
+            None::<fn(ProgressEvent)>,
+            None,
+            Some(&cancel_flag),
+        );
+        assert!(
+            !cancelled_mp4.exists() && cancel_res.is_err(),
+            "pre-cancelled render must abort before finishing output: {cancel_res:?}"
+        );
     }
 }

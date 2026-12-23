@@ -145,7 +145,7 @@ mod tests {
         let mut enc = VideoStreamEncoder::open(&spec, 320, 180, 30.0, 0, true, true, false).unwrap();
         for f in 0..20 {
             let frame = solid_rgba(320, 180, (f * 10) as u8, 80, 200, 255);
-            enc.encode_rgba(f, &frame, 320, 180).unwrap();
+            enc.encode_rgba(f, &frame, 320, 180, false).unwrap();
         }
         for f in 20..30 {
             enc.repeat_last_frame(f).unwrap();
@@ -188,7 +188,7 @@ mod tests {
         let mut wenc = VideoStreamEncoder::open(&webm_spec, 160, 90, 30.0, 2, false, false, false).unwrap();
         let half_alpha = solid_rgba(160, 90, 255, 0, 128, 128);
         for f in 0..8 {
-            wenc.encode_rgba(f, &half_alpha, 160, 90).unwrap();
+            wenc.encode_rgba(f, &half_alpha, 160, 90, true).unwrap();
         }
         wenc.finish(None).unwrap();
         let wp = ffprobe_summary(&webm);
@@ -196,7 +196,7 @@ mod tests {
             wp.contains("codec_name=vp9") && wp.to_ascii_lowercase().contains("alpha_mode=1"),
             "webm probe={wp}"
         );
-        // Verify WebM VP9 genuinely preserved semi-transparency (alpha ~ 128, not 0 or 255)
+        // Verify WebM VP9 genuinely preserved semi-transparency AND premultiplied RGB (r <= a) for Skia
         let mut wpool = VideoDecoderPool::new(&[VideoAsset {
             id: "w".into(),
             path: webm.to_string_lossy().into(),
@@ -205,6 +205,12 @@ mod tests {
         assert!(
             wf.rgba[3] > 90 && wf.rgba[3] < 170,
             "expected preserved VP9 alpha near 128, got {}",
+            wf.rgba[3]
+        );
+        assert!(
+            wf.rgba[0] <= wf.rgba[3].saturating_add(4),
+            "decoded alpha video must be premultiplied for Skia (r={}, a={})",
+            wf.rgba[0],
             wf.rgba[3]
         );
 
@@ -227,7 +233,7 @@ mod tests {
         };
         let mut menc = VideoStreamEncoder::open(&mov_spec, 160, 90, 30.0, 2, false, false, false).unwrap();
         for f in 0..6 {
-            menc.encode_rgba(f, &half_alpha, 160, 90).unwrap();
+            menc.encode_rgba(f, &half_alpha, 160, 90, true).unwrap();
         }
         menc.finish(None).unwrap();
         let mp = ffprobe_summary(&mov);
@@ -240,6 +246,12 @@ mod tests {
         assert!(
             mf.rgba[3] > 100 && mf.rgba[3] < 160,
             "expected preserved ProRes 4444 alpha near 128, got {}",
+            mf.rgba[3]
+        );
+        assert!(
+            mf.rgba[0] <= mf.rgba[3].saturating_add(4),
+            "decoded ProRes alpha video must be premultiplied for Skia (r={}, a={})",
+            mf.rgba[0],
             mf.rgba[3]
         );
 
@@ -266,7 +278,7 @@ mod tests {
             let mut ce = VideoStreamEncoder::open(&cs, 320, 180, 30.0, 2, false, false, true).unwrap();
             let frame = solid_rgba(320, 180, if idx == 0 { 40 } else { 220 }, 100, 150, 255);
             for f in 0..15 {
-                ce.encode_rgba(f, &frame, 320, 180).unwrap();
+                ce.encode_rgba(f, &frame, 320, 180, false).unwrap();
             }
             ce.finish(None).unwrap();
         }
@@ -662,9 +674,9 @@ mod tests {
         let mut genc = VideoStreamEncoder::open(&gif_spec, 95, 63, 10.0, 0, false, true, false).unwrap();
         assert_eq!(genc.encoder_name(), "gif");
         assert!(genc.direct_yuv_format(95, 63).is_none());
-        genc.encode_rgba(0, &frame_red, 95, 63).unwrap();
+        genc.encode_rgba(0, &frame_red, 95, 63, false).unwrap();
         genc.repeat_last_frame(1).unwrap(); // dedup merges delay into frame 0!
-        genc.encode_rgba(2, &frame_green, 95, 63).unwrap();
+        genc.encode_rgba(2, &frame_green, 95, 63, false).unwrap();
         let ginfo = genc.finish(None).unwrap();
         assert_eq!((ginfo.width, ginfo.height, ginfo.alpha), (95, 63, true));
         assert!(ginfo.bytes > 100);
@@ -708,9 +720,9 @@ mod tests {
             };
             let mut wenc = VideoStreamEncoder::open(&webp_spec, 95, 63, 10.0, 2, false, true, false).unwrap();
             assert_eq!(wenc.encoder_name(), "webp");
-            wenc.encode_rgba(0, &frame_red, 95, 63).unwrap();
+            wenc.encode_rgba(0, &frame_red, 95, 63, false).unwrap();
             wenc.repeat_last_frame(1).unwrap(); // merges 100ms + 100ms = 200ms into frame 0!
-            wenc.encode_rgba(2, &frame_green, 95, 63).unwrap();
+            wenc.encode_rgba(2, &frame_green, 95, 63, false).unwrap();
             let winfo = wenc.finish(None).unwrap();
             assert_eq!((winfo.width, winfo.height, winfo.alpha), (95, 63, alpha));
             assert!(winfo.bytes > 100, "{tag} webp bytes={}", winfo.bytes);
@@ -846,7 +858,7 @@ mod tests {
         };
         let mut enc = VideoStreamEncoder::open(&mp4_spec, 64, 48, 30.0, 2, true, true, false).unwrap();
         for f in 0..15 {
-            enc.encode_rgba(f, &frame_rgba, 64, 48).unwrap();
+            enc.encode_rgba(f, &frame_rgba, 64, 48, false).unwrap();
         }
         enc.finish(Some(&mixed)).unwrap();
 
@@ -867,7 +879,7 @@ mod tests {
         };
         let mut wenc = VideoStreamEncoder::open(&webm_spec, 64, 48, 30.0, 2, false, false, false).unwrap();
         for f in 0..6 {
-            wenc.encode_rgba(f, &frame_rgba, 64, 48).unwrap();
+            wenc.encode_rgba(f, &frame_rgba, 64, 48, false).unwrap();
         }
         wenc.finish(None).unwrap();
 
@@ -937,5 +949,145 @@ mod tests {
         let sil_rep = analyze_audio(wav_silent.to_str().unwrap(), &opts).unwrap();
         assert!(sil_rep.rms.iter().all(|&r| r < 1e-4));
         assert!(sil_rep.beats.is_empty(), "silence must produce zero beats, got {:?}", sil_rep.beats);
+    }
+
+    #[test]
+    fn m4_alpha_normalization_mixed_opaque_composite_sliced_loop_audio_and_no_vaapi() {
+        // 1. Verify normalize_rgba_alpha handles all 4 straight/premul x alpha/opaque states accurately
+        let mut buf_st_to_alpha = vec![100u8, 160, 200, 128];
+        encoder::normalize_rgba_alpha(&mut buf_st_to_alpha, true, true);
+        assert_eq!(buf_st_to_alpha, vec![100, 160, 200, 128], "straight->alpha must not double-unpremultiply");
+
+        let mut buf_pm_to_alpha = vec![50u8, 80, 100, 128];
+        encoder::normalize_rgba_alpha(&mut buf_pm_to_alpha, true, false);
+        assert!((98..=102).contains(&buf_pm_to_alpha[0]) && (158..=162).contains(&buf_pm_to_alpha[1]));
+
+        let mut buf_st_to_opaque = vec![200u8, 200, 200, 64];
+        encoder::normalize_rgba_alpha(&mut buf_st_to_opaque, false, true);
+        assert!(
+            (48..=52).contains(&buf_st_to_opaque[0]) && buf_st_to_opaque[3] == 255,
+            "straight->opaque must composite over black (~50), got {buf_st_to_opaque:?}"
+        );
+
+        // 2. Verify straight semi-transparent input encoded into opaque H.264 & opaque GIF composites over black (~50, not ~200)
+        let dir = tempdir().unwrap();
+        let straight_dim = solid_rgba(64, 48, 200, 200, 200, 64);
+        let mp4_path = dir.path().join("mixed_opaque.mp4");
+        let mp4_spec = OutputSpec {
+            output_path: mp4_path.to_string_lossy().into(),
+            codec: VideoCodec::H264,
+            encoder: EncoderPreference::Software,
+            alpha: false,
+            width: None,
+            height: None,
+            crop: None,
+            bitrate: None,
+            crf: Some(12),
+            gop: None,
+            preset: Some("ultrafast".into()),
+            audio_bitrate: None,
+            audio_sample_rate: None,
+        };
+        let mut mp4_enc = VideoStreamEncoder::open(&mp4_spec, 64, 48, 30.0, 2, false, false, false).unwrap();
+        mp4_enc.encode_rgba(0, &straight_dim, 64, 48, true).unwrap();
+        mp4_enc.finish(None).unwrap();
+        let mut pool = VideoDecoderPool::new(&[VideoAsset {
+            id: "o".into(),
+            path: mp4_path.to_string_lossy().into(),
+        }]);
+        let df = pool.fetch_frame("o", 0.0, VideoOverflow::Hold).unwrap().unwrap();
+        assert!(df.rgba[0] < 90, "opaque H.264 from straight alpha=64 must composite near 50, got {}", df.rgba[0]);
+
+        let gif_path = dir.path().join("mixed_opaque.gif");
+        let gif_spec = OutputSpec {
+            output_path: gif_path.to_string_lossy().into(),
+            codec: VideoCodec::Gif,
+            encoder: EncoderPreference::Auto,
+            alpha: false,
+            width: None,
+            height: None,
+            crop: None,
+            bitrate: None,
+            crf: None,
+            gop: None,
+            preset: None,
+            audio_bitrate: None,
+            audio_sample_rate: None,
+        };
+        let mut g_enc = VideoStreamEncoder::open(&gif_spec, 64, 48, 10.0, 0, false, false, false).unwrap();
+        g_enc.encode_rgba(0, &straight_dim, 64, 48, true).unwrap();
+        g_enc.finish(None).unwrap();
+        let mut gdec_opts = gif::DecodeOptions::new();
+        gdec_opts.set_color_output(gif::ColorOutput::RGBA);
+        let mut gdec = gdec_opts.read_info(std::io::Cursor::new(fs::read(&gif_path).unwrap())).unwrap();
+        let gf = gdec.read_next_frame().unwrap().unwrap();
+        assert!(gf.buffer[0] < 80 && gf.buffer[3] == 255, "opaque GIF from straight alpha=64 must composite near 50, got {:?}", &gf.buffer[..4]);
+
+        // 3. Sliced loop_audio starting past 1x source duration (0.4s clip sliced at 0.8s..1.8s)
+        let wav_short = dir.path().join("short_loop.wav");
+        {
+            let sr = 44100u32;
+            let n = (sr as f64 * 0.4) as usize;
+            let mut buf = Vec::with_capacity(44 + n * 2);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&((36 + n * 2) as u32).to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&sr.to_le_bytes());
+            buf.extend_from_slice(&(sr * 2).to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&((n * 2) as u32).to_le_bytes());
+            for i in 0..n {
+                let s = ((2.0 * std::f64::consts::PI * 330.0 * (i as f64) / (sr as f64)).sin() * 14000.0) as i16;
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            fs::write(&wav_short, buf).unwrap();
+        }
+        let looped = mix_audio_tracks(
+            &[AudioTrack {
+                path: wav_short.to_string_lossy().into(),
+                start_frame: 0,
+                volume: AnimatedNumber::constant(1.0),
+                pan: AnimatedNumber::constant(0.0),
+                lowpass_hz: None,
+                highpass_hz: None,
+                filter_q: 0.707,
+                trim_start_sec: 0.0,
+                duration_sec: Some(2.0),
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                playback_rate: 1.0,
+                loop_audio: true,
+            }],
+            30.0,
+            24, // slice starts at 0.8s, strictly past the 0.4s source length!
+            30,
+            48000,
+        )
+        .unwrap()
+        .unwrap();
+        let seg_rms = |start: usize, end: usize| -> f64 {
+            let mut sum = 0.0;
+            for i in start..end {
+                let v = looped.interleaved_f32[i * 2] as f64;
+                sum += v * v;
+            }
+            (sum / ((end - start) as f64)).sqrt()
+        };
+        assert!(seg_rms(0, 12000) > 0.15, "early sliced loop audio must not be silent");
+        assert!(seg_rms(20000, 36000) > 0.15, "mid sliced loop audio must not be silent");
+        assert!(seg_rms(38000, 47500) > 0.15, "late sliced loop audio must not be silent");
+
+        // 4. Probe must never advertise unimplemented VAAPI hardware encoders
+        let caps = probe_media_capabilities();
+        assert!(
+            !caps.available_hardware_encoders.iter().any(|e| e.ends_with("_vaapi")),
+            "unimplemented VAAPI encoders must not be advertised: {:?}",
+            caps.available_hardware_encoders
+        );
     }
 }

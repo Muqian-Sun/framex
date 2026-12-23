@@ -159,8 +159,29 @@ fn parse_vtt_inline_ts(tag: &str) -> Option<f64> {
     }
 }
 
+fn is_known_caption_tag(tag: &str) -> bool {
+    let t = tag.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let body = t.strip_prefix('/').unwrap_or(t).trim_start();
+    let name: String = body
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "b" | "i" | "u" | "s" | "c" | "v" | "lang" | "ruby" | "rt" | "font"
+    ) {
+        return false;
+    }
+    let rest = &body[name.len()..];
+    rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == '.' || c == ':')
+}
+
 /// Strips WebVTT / SRT inline HTML-like markup (`<b>`, `<i>`, `<c.foo>`, `<v Name>`) and optionally
 /// extracts inline WebVTT karaoke `<MM:SS.mmm>` timestamp segments into timed words.
+/// Preserves literal angle brackets such as `"x < 5 and y > 2"`.
 fn parse_inline_vtt_or_plain(raw: &str, start_sec: f64, end_sec: f64) -> (String, Vec<CaptionWord>) {
     let mut segments: Vec<(f64, String)> = Vec::new();
     let mut cur_ts = start_sec;
@@ -180,9 +201,13 @@ fn parse_inline_vtt_or_plain(raw: &str, start_sec: f64, end_sec: f64) -> (String
                     }
                     cur_ts = ts;
                     saw_inline_ts = true;
+                    i += rel_end + 2;
+                    continue;
                 }
-                i += rel_end + 2;
-                continue;
+                if is_known_caption_tag(&tag) {
+                    i += rel_end + 2;
+                    continue;
+                }
             }
         }
         cur_text.push(chars[i]);

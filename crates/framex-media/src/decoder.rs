@@ -372,6 +372,25 @@ impl VideoStreamDecoder {
                 dst_strides.as_ptr(),
             );
         }
+        // FFmpeg sws_scale outputs straight RGBA; Skia Video layers read `AlphaType::Premul`.
+        let src_has_alpha = unsafe {
+            let desc = ffi::av_pix_fmt_desc_get(fmt);
+            !desc.is_null() && ((*desc).flags & (ffi::AV_PIX_FMT_FLAG_ALPHA as u64)) != 0
+        };
+        if src_has_alpha {
+            for px in rgba.chunks_exact_mut(4) {
+                let a = px[3] as u16;
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else if a < 255 {
+                    px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+                    px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+                    px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+                }
+            }
+        }
         Ok(rgba)
     }
 
