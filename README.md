@@ -1,26 +1,125 @@
+<div align="center">
+
 # framex
 
-跨平台（macOS / Linux / Windows）、无 GPU 与 GPU 双轨自适应的高性能原生 Rust 程序化视频渲染引擎，面向 **AI Agent / 代码驱动视频生成** 工作流，彻底替代 Remotion / Headless Chromium，在 **720p / 1080p / 1440p / 4K 全画质** 与各类动效负载下实现原生满速渲染。
+**High-performance native Rust + Skia + FFmpeg 8 programmatic video rendering engine for AI Agents and code-driven video workflows.**
 
-- **纯 SDK 对外封装（内核完全私有）**：原生 Rust + Skia + FFmpeg 8 渲染内核严格私有封装于官方 **TypeScript SDK (`@framex/sdk`)** 与 **Python SDK (`framex`)** 内部，不向 AI Agent 或最终用户暴露任何底层二进制路径、CLI 命令行或传输协议；内置 **`FramexSession`** 常驻热会话复用引擎状态与资产池，消除 Agent `probe → validate → still → grid → render` 迭代冷启动。
-- **零 Chromium · 进程内 FFmpeg 8 FFI**：引擎内部基于 `skia-safe` + `thorvg-sys`（跨平台 Lottie）+ `biquad`（音频 DSP）+ `yuvutils-rs`（ARM NEON / x86 AVX2 SIMD）+ `rsmpeg` 进程内直连 `libavcodec` / `libavformat` / `libswscale` / `libswresample`，在 **720p / 1080p / 1440p / 4K 全画质** 彻底消除浏览器与跨进程管道开销。
-- **有 GPU 吃满 GPU，无 GPU 吃满全核 CPU**：
-  - **有 GPU**：macOS Metal / Linux **Vulkan → Headless EGL（零 X11/Wayland，自动发现容器 NVIDIA GLVND）** / Windows Vulkan 硬件离屏光栅化（自动过滤 `llvmpipe` 等软光栅）+ **三缓冲 GPU 异步 YUV420 着色器直出回读**（PCIe 回读带宽直降 62.5%，免 CPU RGBA→YUV）+ **VRAM 内 `RGBAF16` 运动模糊累加直连异步 YUV420**（4K 8× 运动模糊提速 **12×**）+ 独立顺序视频预解码 + VideoToolbox / NVENC / QSV / AMF / MediaFoundation 硬件编码（支持 `crf` / 码率与原生 NV12）+ 硬件解码；驱动异常自动无感降级 CPU。
-  - **无 GPU**：`Arc` 全局共享素材 + 紧包围盒局部空间 LRU `cacheLayer` & 紧包围盒 Matte 离屏隔离 + 线程级 `Paragraph` 排版缓存 & SVG `Path` 缓存 + `u16` 定点位移零分配运动模糊累加 + `peek_pixels()` 零拷贝读取 + Worker 线程内 SIMD 直写零拷贝 `AVFrame` 环形池 + 独立顺序视频预解码 + 全局 `mimalloc` + 去重加权均衡分片 `libx264` 与进程内无损合流 + 多路输出独立编码线程。
-- **完整影视级 2D / 2.5D 合成、自动排版与多媒体能力**：
-  - **声明式多镜头剪辑与转场（`series` / `transitionSeries`）**：内置 `Transition.fade` / `slide` / `wipe` / `flip`（真 2.5D 背面剔除翻页） / `clockWipe`（SVG 扇形时钟扫过） / `zoom` / `none`，支持多镜头重叠拼接并自动生成**跨转场音频交叉淡化（Audio Crossfade）**。
-  - **纯 Rust W3C Flexbox / CSS Grid 自动排版 & 文字测量自愈**：内置 `taffy` 布局引擎（`flex` / `grid` 容器、百分比/像素/弹性 `fr`/`minmax`/`repeat` 轨道、嵌套容器、`clipContent`、基于 Skia 真实字形塑形的自动换行测量），支持斜体、下划线/删除线/上划线、文本背景胶囊高亮与 `ellipsis` 省略号；提供 `measureText` / `fitText`（单行 & 多行二分自适应字号）以及面向 AI Agent 自检修复的 `inspectLayout`（毫秒级输出节点坐标与 `TEXT_TRUNCATED` / `CONTENT_OVERFLOW` / `OUT_OF_CANVAS` 告警）。
-  - **真 2.5D 多平面合成 & 形变**：统一针孔多平面视差相机（`camera` 平移/缩放/3D 倾角/`lookAt`/`fov` + **景深对焦模糊 DoF** `focusZ`/`aperture`）、`preserve3d` 动态相机空间深度排序、3D 锚点 `anchorZ`、`backfaceCulling` 双面翻转卡片背面剔除、`light25d` Blinn-Phong 表面光照，以及斜切（`skewX/Y`）、四点透视 **Corner Pin**、**Mesh Warp**（Coons Patch 12 控制点曲面 & 任意 `cols×rows` 网格变形）。
-  - **玻璃拟态、遮罩、特效与着色器**：原生 **`backdropBlur` 毛玻璃（Skia `SaveLayerRec::backdrop`）**、四角独立圆角（`radius: [tl, tr, br, bl]`）、渐变/纹理/SkSL 描边（`stroke.fill`）、动画可反转裁剪（Rect/Circle/SVG Path）、**Alpha / Luma / Inverted Mattes**、**SkSL `RuntimeEffect`** 自定义片元着色器（支持 `u_time`/`u_frame`/`u_resolution` 与图像 uniform，校验期 fail-closed 编译检查）、色彩矩阵调色（`brightness/contrast/saturation/hueRotate/exposure/matrix`）、形态学描边（`outline`）、高斯模糊、投影、25 种混合模式。
-  - **动态矢量、路径运动、Lottie 与动图**：原生 **`MotionPath`**（基于 Skia `PathMeasure::pos_tan` 沿 SVG 曲线自动定位与切线旋转）、SVG 动态路径与 **路径修剪（`trimStart/End/Offset`）** + 虚线相位动画、**ThorVG 原生跨平台 Lottie**（带帧级 LRU 缓存与按需 GPU 纹理提升）、Sprite Sheet 裁剪、字节预算 LRU 流式 **ImageSequence**，以及 **动图 GIF / Animated WebP 原生输入解码与透明导出**。
-  - **影视快门运动模糊 & 音频 DSP**：全局或按图层选择性 **Shutter-Angle Motion Blur**（2–32 子采样，支持快门角度/相位）、嵌套视频画中画 + 多轨 48 kHz 立体声混音（动态音量包络、W3C 立体声声像 `pan`、实时动态 `biquad` 低通/高通滤波器）、单遍多规格并发输出（MP4 / WebM / ProRes / GIF / WebP）、透明通道视频与动图（**WebM VP9 `yuva420p`** + **ProRes 4444 `.mov`** + **透明 GIF / 透明 Animated WebP**）。
-  - **媒体分析、字幕卡拉 OK、Agent 组件预设与本地预览**：进程内 **`inspectMedia`**（视频/音频/图片/SVG/动图元信息探测）、SIMD **`analyzeAudio`**（`realfft` 逐帧 RMS / 对数频带频谱 / Spectral Flux 节拍与 BPM 检测）、**`parseCaptions` + `captions`**（`subtp` 原生解析 SRT / WebVTT 含行内时间戳 / Whisper JSON + CJK 分词分页与卡拉 OK 胶囊高亮）、**`highlightCode` + `codeBlock`**（纯 Rust `syntect` + `two-face` 100+ 语言与 30+ 主题代码卡片）、**`chart`**（Heckbert 刻度 + Fritsch-Carlson 单调三次样条柱状/折线/面积/环饼图）、**`audioVisualizer`**（频谱柱/镜像柱/波形/环形），以及零打包内置 **`comp.preview()`** 本地交互 Studio（内存直出 PNG 帧 + 同步混音试听 + 实时 `inspectLayout` 边界框与溢出告警叠加）。
+[![CI](https://github.com/Muqian-Sun/framex/actions/workflows/ci.yml/badge.svg)](https://github.com/Muqian-Sun/framex/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Muqian-Sun/framex?color=38BDF8)](https://github.com/Muqian-Sun/framex/releases)
+[![License: GPL v3+](https://img.shields.io/github/license/Muqian-Sun/framex?color=22C55E)](./LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](./sdks/python)
+[![TypeScript](https://img.shields.io/badge/typescript-Node%2020%2B-3178C6?logo=typescript&logoColor=white)](./sdks/typescript)
+![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-64748B)
+
+**English** · [简体中文](./README.zh-CN.md)
+
+[Why framex](#why-framex) · [Features](#features) · [Installation](#installation) · [Quick Start](#quick-start) · [Platforms and Formats](#platforms-and-formats) · [Benchmarks](#benchmarks) · [Architecture](#architecture) · [Building from Source](#building-from-source)
+
+</div>
 
 ---
 
-## AI Agent 快速上手（`FramexSession` 热会话闭环）
+## Why framex
+
+**framex** replaces Headless Chromium and Remotion-style browser pipelines with an in-process native Rust rendering engine (`skia-safe` + `rsmpeg` FFmpeg 8 FFI + `taffy` + `thorvg-sys`) encapsulated cleanly inside official **Python (`framex`)** and **TypeScript (`@framex/sdk`)** SDKs. No browser runtime, no DOM serialization overhead, and no raw binary paths or wire protocols exposed to user code or AI Agents.
+
+| Capability | Browser-Based Pipelines | framex |
+| --- | --- | --- |
+| **Rendering Core** | Headless Chromium + DOM/Canvas + external FFmpeg pipe | In-process Rust + Skia + FFmpeg 8 FFI + SIMD YUV (`yuvutils-rs`) |
+| **Agent Iteration Loop** | Cold browser launch per preview or render | Persistent warm `FramexSession` across `probe → validate → inspectLayout → still → grid → render` |
+| **GPU & Headless Linux** | Often requires X11/Xvfb or falls back to slow software GL | Auto-probed Metal / Vulkan / Headless EGL (zero X11/Wayland) with seamless CPU multi-core fallback |
+| **Layout Self-Healing** | Manual visual inspection of screenshots | Native `taffy` Flexbox/Grid + `measureText` / `fitText` + sub-millisecond `inspectLayout` overflow/truncation warnings |
+| **Agent Tooling & Presets** | External libraries + webpack/Vite bundler needed for preview | Built-in `inspectMedia`, `analyzeAudio` (FFT/BPM), `parseCaptions`, `highlightCode`, `chart`, `audioVisualizer`, and zero-bundler `preview()` |
+| **Export Pipeline** | Sequential passes per format | Single-pass simultaneous multi-output (`MP4`, `WebM`, `ProRes 4444`, transparent `GIF` / `WebP`) with `frameKeys` deduplication |
+
+---
+
+## Features
+
+- **W3C Auto-Layout & Typography**
+  - Pure-Rust **Flexbox** (`flex`) and **CSS Grid** (`grid`) containers via `taffy` (percentage, pixel, `fr`, `minmax`, and `repeat` tracks, `clipContent`, Skia-shaped multiline text wrapping).
+  - Rich text spans (`runs`), `italic`, `underline` / `line_through` / `overline`, pill `backgroundColor`, `stroke`, `textShadow`, and `ellipsis` truncation.
+  - Exact Skia `measureText` / binary-search `fitText` plus `inspectLayout` returning node bounding boxes and `TEXT_TRUNCATED`, `CONTENT_OVERFLOW`, and `OUT_OF_CANVAS` diagnostics for automated Agent repair.
+
+- **Timeline, Transitions & 2.5D Compositing**
+  - Declarative `series` and overlapping `transitionSeries` (`fade`, `slide`, `wipe`, `flip` with 2.5D backface culling, `clockWipe`, `zoom`, `none`) with automatic audio crossfade.
+  - Deterministic `anim.interpolate`, closed-form analytical `anim.spring`, color keyframes, string samples, and per-frame SDK callbacks.
+  - Unified 2.5D multiplane `camera` (`lookAt`, `fov`, depth-of-field `focusZ` / `aperture`), `preserve3d` depth sorting, `anchorZ`, `backfaceCulling`, Blinn-Phong `light25d`, `skewX` / `skewY`, 4-point perspective `cornerPin`, `meshWarp` (12-point Coons Patch & `cols×rows` grid), and SVG `motionPath` with tangent `autoRotate`.
+
+- **Effects, Vector, Lottie & Audio DSP**
+  - Native `backdropBlur` glassmorphism (`SaveLayerRec::backdrop`), independent per-corner radii `[tl, tr, br, bl]`, gradient/image-pattern/SkSL strokes (`stroke.fill`), and animatable invertible clips (Rect, Circle, SVG Path).
+  - Alpha, Luma, and Inverted Mattes; fail-closed SkSL `RuntimeEffect` fragment shaders (`u_time`, `u_frame`, `u_resolution`, image uniforms); color matrix adjustments; morphological outlines; Gaussian blur; drop shadows; 25 blend modes.
+  - Cross-platform ThorVG Lottie (`lottie`) with frame-level LRU cache; SVG path trimming (`trimStart` / `trimEnd` / `trimOffset`) & dash phase animation; Sprite Sheets, streaming LRU `imageSequence`, and animated GIF/WebP input decoding.
+  - Shutter-angle Motion Blur (2–32 sub-samples), nested video PiP, and 48 kHz multi-track stereo audio mixing with dynamic volume envelopes, stereo `pan`, and real-time `biquad` lowpass/highpass filters.
+
+- **AI Agent Tooling & Zero-Bundler Studio**
+  - `inspectMedia`: in-process metadata inspection for video, audio, static images, SVG, and animated GIF/WebP.
+  - `analyzeAudio`: SIMD `realfft` per-frame RMS, peak, dBFS, logarithmic frequency bands, Spectral Flux onset detection, and BPM estimation.
+  - `parseCaptions` & `s.captions`: native `subtp` parser for SRT, WebVTT (including inline karaoke word timestamps), and Whisper JSON, rendered as karaoke, highlight pill, typewriter, or plain subtitles.
+  - `highlightCode` & `s.codeBlock`: pure-Rust `syntect` + `two-face` syntax highlighting across 100+ languages and 30+ themes with window chrome, focus lines, and reveal animations.
+  - `s.chart` & `s.audioVisualizer`: animated `bar`, `horizontal_bar`, `line`, `area`, `donut`, and `pie` charts (Heckbert nice ticks + Fritsch-Carlson monotone cubic splines), plus equalizer bars, mirror bars, waveform, and circular spectrum visualizers.
+  - `comp.preview()`: zero-bundler local Studio server streaming in-memory PNG frames with synced mixed WAV audio and a live `inspectLayout` bounding-box & overflow warning overlay.
+
+- **Dual-Track GPU/CPU Acceleration**
+  - **GPU path**: macOS Metal, Linux Vulkan → Headless EGL (zero X11/Wayland, auto-discovers container NVIDIA GLVND), and Windows Vulkan (filtering out software rasterizers like `llvmpipe`), with 3-buffer async YUV420 shader readback, VRAM `RGBAF16` motion blur accumulation, and hardware encode/decode.
+  - **CPU path**: Tight-bounds local-space LRU layer caching & mattes, `Paragraph` & SVG `Path` thread caches, fixed-point `u16` motion blur, zero-copy `peek_pixels()` into SIMD `AVFrame` ring buffers, `mimalloc`, and `frameKeys` deduplicated chunked lossless `libx264` concatenation.
+
+---
+
+## Installation
+
+Prebuilt self-contained packages (bundling the native `framex-runtime` engine inside each SDK) are published on [GitHub Releases (`v0.2.0`)](https://github.com/Muqian-Sun/framex/releases/tag/v0.2.0) alongside `SHA256SUMS.txt`.
+
+### Prerequisites
+
+1. **Runtime**: **Python `>= 3.10`** or **Node.js `>= 20`** (tested on Node 22 in CI).
+2. **FFmpeg 8 shared libraries**: The embedded native binary dynamically links FFmpeg 8 (`libavcodec.62`, `libavformat.62`, `libavutil.60`, `libswscale.9`, `libswresample.6`). Ensure FFmpeg 8 shared libraries are available on your system:
+
+| OS | Setup Command / Requirement |
+| --- | --- |
+| **macOS** | `brew install ffmpeg@8` |
+| **Linux (`x86_64`)** | Install an FFmpeg 8.1 GPL shared build (e.g. [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) `ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz` on `LD_LIBRARY_PATH`), plus `fonts-noto-cjk` for CJK text on headless servers |
+| **Windows (`x86_64`)** | Install an FFmpeg 8.1 GPL shared build (e.g. [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) `ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip`) and add its `bin\` directory to `PATH` |
 
 ### Python SDK (`framex`)
+
+Install the prebuilt wheel matching your OS and architecture from [Release `v0.2.0`](https://github.com/Muqian-Sun/framex/releases/tag/v0.2.0):
+
+```bash
+# macOS (Apple Silicon arm64)
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-macosx_11_0_arm64.whl
+
+# Linux (x86_64)
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-manylinux_2_28_x86_64.whl
+
+# Windows (x86_64)
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-win_amd64.whl
+```
+
+### TypeScript SDK (`@framex/sdk`)
+
+Install the prebuilt tarball matching your OS and architecture from [Release `v0.2.0`](https://github.com/Muqian-Sun/framex/releases/tag/v0.2.0):
+
+```bash
+# macOS (Apple Silicon arm64)
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-macos-arm64.tgz
+
+# Linux (x86_64)
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-linux-x86_64.tgz
+
+# Windows (x86_64)
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-windows-x86_64.tgz
+```
+
+> **Note:** macOS Intel (`x86_64`) and Linux `arm64` are supported by [building from source](#building-from-source).
+
+---
+
+## Quick Start
+
+Both SDKs share a symmetrical declarative API centered around `FramexSession` for fast `validate → inspectLayout → grid → render` iteration.
+
+### Python (`framex`)
 
 ```python
 from framex import Composition, Easing, FramexSession, anim
@@ -31,30 +130,38 @@ with FramexSession() as session:
         .motion_blur(samples=8)
     )
     with comp.sequence(0, 120) as s:
-        s.rect(
-            x=anim.interpolate([0, 119], [120, 1280], easing=Easing.expo_out),
-            y=340,
-            width=480,
-            height=280,
-            radius=28,
-            fill="#38BDF8",
-            shadow={"offset_y": 14, "blur": 28, "color": "rgba(56,189,248,0.35)"},
-        )
-        s.text(
-            text="framex · Native Rust + Skia + FFmpeg 8",
+        with s.flex(
             x=120,
             y=160,
-            font_size=56,
-            font_weight=700,
-            color="#F8FAFC",
-        )
+            width=1680,
+            padding=48,
+            direction="column",
+            gap=28,
+            radius=28,
+            fill="#0F172A",
+            stroke={"color": "rgba(56,189,248,0.35)", "width": 2},
+        ) as card:
+            card.text(
+                text="framex · Native Rust Video Engine",
+                font_size=56,
+                font_weight=700,
+                color="#F8FAFC",
+            )
+            card.rect(
+                width=anim.interpolate([0, 119], [160, 1584], easing=Easing.expo_out),
+                height=28,
+                radius=14,
+                fill="#38BDF8",
+            )
 
-    comp.validate()                                                # 1. Fail-closed 静态 + SkSL/Lottie 校验
-    comp.grid("qc_grid.png", [0, 30, 60, 90, 119], cols=3)         # 2. ~0.3s 生成审图拼图供 Agent 视觉自检
-    comp.render([{"path": "out.mp4", "codec": "h264", "crf": 20}]) # 3. 硬件/多核满速出片
+    comp.validate()                                                # 1. Fail-closed static + shader/Lottie checks
+    layout = comp.inspect_layout([0, 60, 119])                     # 2. Sub-millisecond overflow/truncation check
+    assert not any(f["warnings"] for f in layout["frames"])
+    comp.grid("qc_grid.png", [0, 30, 60, 90, 119], cols=3)         # 3. Contact-sheet visual QC (~0.3s)
+    comp.render([{"path": "out.mp4", "codec": "h264", "crf": 20}]) # 4. Hardware/CPU full-speed render
 ```
 
-### TypeScript SDK (`@framex/sdk`)
+### TypeScript (`@framex/sdk`)
 
 ```ts
 import { Composition, Easing, FramexSession, anim } from '@framex/sdk';
@@ -62,22 +169,50 @@ import { Composition, Easing, FramexSession, anim } from '@framex/sdk';
 const session = new FramexSession();
 try {
   const comp = new Composition({
-    id: 'Demo', width: 1920, height: 1080, fps: 30, totalFrames: 120,
-    background: '#090F1D', session,
+    id: 'Demo',
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    totalFrames: 120,
+    background: '#090F1D',
+    session,
   })
     .motionBlur({ samples: 8 })
     .sequence(0, 120, (s) => {
-      s.rect({
-        x: anim.interpolate([0, 119], [120, 1280], { easing: Easing.expoOut }),
-        y: 340, width: 480, height: 280, radius: 28, fill: '#38BDF8',
-      });
-      s.text({
-        text: 'framex · Native Rust + Skia + FFmpeg 8',
-        x: 120, y: 160, fontSize: 56, fontWeight: 700, color: '#F8FAFC',
-      });
+      s.flex(
+        {
+          x: 120,
+          y: 160,
+          width: 1680,
+          padding: 48,
+          direction: 'column',
+          gap: 28,
+          radius: 28,
+          fill: '#0F172A',
+          stroke: { color: 'rgba(56,189,248,0.35)', width: 2 },
+        },
+        (card) => {
+          card.text({
+            text: 'framex · Native Rust Video Engine',
+            fontSize: 56,
+            fontWeight: 700,
+            color: '#F8FAFC',
+          });
+          card.rect({
+            width: anim.interpolate([0, 119], [160, 1584], { easing: Easing.expoOut }),
+            height: 28,
+            radius: 14,
+            fill: '#38BDF8',
+          });
+        },
+      );
     });
 
   await comp.validate();
+  const layout = await comp.inspectLayout([0, 60, 119]);
+  if (layout.frames.some((f) => f.warnings.length > 0)) {
+    throw new Error('Unexpected layout warnings');
+  }
   await comp.grid('qc_grid.png', [0, 30, 60, 90, 119], { cols: 3 });
   await comp.render({ outputs: [{ path: 'out.mp4', codec: 'h264', crf: 20 }] });
 } finally {
@@ -85,83 +220,264 @@ try {
 }
 ```
 
+<details>
+<summary><strong>More Examples: Transitions, Agent Presets &amp; Interactive Studio Preview</strong></summary>
+
+#### 1. Overlapping Scene Transitions (`transition_series`)
+
+```python
+from framex import Composition, FramexSession, Transition
+
+with FramexSession() as session:
+    # Two 60-frame scenes overlapping by 15 frames = 105 total frames
+    comp = Composition("Transitions", 1920, 1080, 30, 105, background="#090F1D", session=session).transition_series(
+        [
+            {
+                "id": "intro",
+                "duration": 60,
+                "transition": Transition.slide(15, direction="from_right"),
+                "build": lambda s: s.text(text="Scene 1 · Intro", x=160, y=480, font_size=72, font_weight=700, color="#F8FAFC"),
+            },
+            {
+                "id": "outro",
+                "duration": 60,
+                "build": lambda s: s.text(text="Scene 2 · Metrics", x=160, y=480, font_size=72, font_weight=700, color="#38BDF8"),
+            },
+        ]
+    )
+    comp.validate()
+    comp.render([{"path": "transitions.mp4", "codec": "h264", "crf": 20}])
+```
+
+#### 2. Built-in Agent Presets (`code_block` & `chart`)
+
+```python
+from framex import Composition, FramexSession, highlight_code
+
+with FramexSession() as session:
+    hl = highlight_code("fn render(fps: u32) -> u32 {\n    fps * 2\n}\n", language="rust", theme="Dracula", session=session)
+    comp = Composition("Presets", 1920, 1080, 30, 90, background="#0B1120", session=session)
+    with comp.sequence(0, 90) as s:
+        s.code_block(hl, x=100, y=220, width=820, title="engine.rs", highlight_lines=[2], reveal_mode="lines")
+        s.chart(
+            type="bar",
+            x=980,
+            y=220,
+            width=840,
+            height=480,
+            title="4K Render Throughput (fps)",
+            background="#111827",
+            data=[
+                {"label": "Linux CI (4 vCPU)", "value": 34.3},
+                {"label": "Colab T4 (EGL)", "value": 53.7},
+                {"label": "Apple M2 (Metal)", "value": 73.2},
+            ],
+        )
+    comp.validate()
+    comp.render([{"path": "presets.mp4", "codec": "h264", "crf": 20}])
+```
+
+#### 3. Zero-Bundler Local Studio (`comp.preview()`)
+
+```python
+with comp.preview(open=True) as studio:
+    print(f"Studio running at {studio.url} ({studio.backend})")
+    input("Press Enter to stop...")
+```
+
+</details>
+
+- Full examples: [sdks/python/examples/showcase.py](./sdks/python/examples/showcase.py) · [sdks/typescript/examples/showcase.ts](./sdks/typescript/examples/showcase.ts)
+- Package docs: [Python SDK README](./sdks/python/README.md) · [TypeScript SDK README](./sdks/typescript/README.md)
+
 ---
 
-## 全画质与多端实测性能
+## Platforms and Formats
 
-### 1. Linux & Windows 云端 CI / 实机 4K (`3840×2160`) 实测
+### Host Platforms
 
-| 平台与实例配置 | 模式 | 耗时（实测） | 吞吐（实测） | 推算 3000 帧 | 说明 |
+| Platform | GPU Raster Backends | Hardware Encoders / Decoders | Prebuilt Release (`v0.2.0`) |
+| --- | --- | --- | --- |
+| **macOS Apple Silicon (`arm64`)** | Metal → CPU | VideoToolbox (`h264`, `hevc`) / HW decode | `.whl` + `.tgz` |
+| **macOS Intel (`x86_64`)** | Metal → CPU | VideoToolbox / HW decode | Build from source |
+| **Linux (`x86_64`)** | Vulkan → Headless EGL → CPU | NVENC, VAAPI, QSV / CUDA, VAAPI, QSV | `.whl` + `.tgz` |
+| **Windows (`x86_64`)** | Vulkan → CPU | NVENC, QSV, AMF, MediaFoundation / D3D11VA, CUDA, QSV | `.whl` + `.tgz` |
+
+> **Headless Linux GPU Auto-Discovery:** On Linux, `framex` probes `Vulkan → Headless EGL → CPU` automatically. Inside container environments such as Google Colab or NVIDIA Docker where a Vulkan ICD (`10_nvidia.json`) may be absent, `framex` discovers `/usr/lib64-nvidia/libEGL_nvidia.so.0` and enables **Headless EGL GPU** rendering with zero X11 or Wayland dependencies. Software Vulkan drivers such as `llvmpipe` are automatically rejected in favor of multi-core Skia CPU.
+
+### Output Codecs & Alpha Support
+
+| Codec ID | Typical Container | Alpha Channel | Encoder Path |
+| --- | --- | --- | --- |
+| `h264` | `.mp4` | No | Hardware (`_videotoolbox`, `_nvenc`, `_qsv`, `_amf`, `_mf`) → `libx264` |
+| `h265` | `.mp4` / `.mov` | No | Hardware (`hevc_videotoolbox`, `hevc_nvenc`, `hevc_qsv`, `hevc_amf`, `hevc_mf`) → `libx265` |
+| `vp9` | `.webm` | Yes (`yuva420p`) | `libvpx-vp9` |
+| `prores4444` | `.mov` | Yes (`yuva444p10le`) | `prores_ks` |
+| `gif` | `.gif` | Yes (delay-merged dedup) | Pure-Rust `gif` (zero FFmpeg dependency) |
+| `webp` | `.webp` | Yes (VP8 / VP8L lossless) | Pure-Rust `webp-lossy` SIMD (zero FFmpeg dependency) |
+
+Audio encoders: `aac`, `libopus`, `pcm_s16le`.
+
+---
+
+## Benchmarks
+
+### Headline Highlights
+
+| Scenario | Platform & Config | Measured Time | Throughput | Notes |
+| --- | --- | ---: | ---: | --- |
+| **720p Standard** (150 frames) | macOS x86_64 i7 (CPU `libx264`) | **0.80 s** | **186.40 fps** | 6.2× real-time |
+| **1080p Auto GPU + HW Enc** (150 frames) | macOS x86_64 i7 + Radeon Pro 5300M (`metal` / `h264_videotoolbox`) | **1.31 s** | **114.60 fps** | 3-buffer async GPU YUV420 readback |
+| **4K CPU-Only CI** (90 frames, `3840×2160`) | Linux 4 vCPU Ubuntu 24.04 (`x264 fast`, `chunks=2`) | **2.63 s** | **34.27 fps** | Exceeds real-time 4K@30fps on 4 vCPUs without a GPU |
+| **4K GPU + HEVC HW Enc** (180 frames) | Apple Silicon M2 8-core (`metal` / `hevc_videotoolbox`) | **2.46 s** | **73.2 fps** | Reaches 99% of M2 HEVC hardware ceiling (`74.0 fps`) |
+| **4K Headless Cloud GPU** (180 frames) | Linux Colab (8 vCPU + Tesla T4, `hevc_nvenc`) | **3.35 s** | **53.72 fps** | Nearly 2× real-time 4K@30fps; 2.80× speedup on heavy blur |
+| **4K 8× Motion Blur** (30 frames) | macOS x86_64 (`metal` VRAM `RGBAF16` / `h264_videotoolbox`) | **0.93 s** | **32.42 fps** | 12.19× faster than per-frame CPU readback |
+| **Agent Warm Session QC** (`still` / 6-frame `grid`) | `FramexSession` (1080p text-heavy) | **0.13 s / 0.34 s** | — | Eliminates cold startup across iterative QC loops |
+
+<details>
+<summary><strong>Detailed Benchmark Matrices &amp; Reproduction Commands</strong></summary>
+
+#### 1. Linux & Windows Cloud CI / Colab 4K (`3840×2160`)
+
+| Platform & Instance | Mode | Elapsed | Throughput | Projected 3000 Frames | Notes |
 | --- | --- | ---: | ---: | ---: | --- |
-| **Linux CI**（4 vCPU Ubuntu 24.04 无 GPU，90 帧） | `x264 fast` (`chunks=2`) | **2.63 s** | **34.27 fps** | ~1.5 min | 4 核无 GPU Linux 超越实时 4K@30fps |
-| **Windows CI**（4 vCPU Server x64 MSVC 无 GPU，90 帧） | `x264 fast` (`chunks=2`) | **2.66 s** | **33.84 fps** | ~1.5 min | 4 核无 GPU Windows 超越实时 4K@30fps |
-| **Linux Colab**（8 vCPU Xeon，同 Remotion 画质，180 帧） | `x264 slow` (`auto chunks=2`) | **7.99 s** | **22.52 fps** | ~2.2 min | 较同款 Xeon 上 Remotion (`3.6 fps`) 快 **6.26×** |
-| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **HEVC NVENC** (CPU-4w / **Headless EGL GPU**) | **3.10 s / 3.35 s** | **58.13 / 53.72 fps** | ~52–56 s | 接近 **2× 实时 4K@30fps** |
-| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **4K 重度模糊光效** (CPU-4w vs **Headless EGL GPU**) | 11.92 s → **4.26 s** | 15.10 → **42.22 fps** | ~71 s | **Headless EGL GPU 较 4 核 CPU 提速 2.80×** |
-| **Linux Colab T4**（8 vCPU + Tesla T4，180 帧） | **4K 嵌套画中画** (`NVDEC` + **EGL GPU** + `NVENC`) | 11.62 s → **8.14 s** | 15.49 → **22.10 fps** | ~2.3 min | **全链路 NVIDIA GPU 较 CPU 再快 42.7%** |
+| **Linux CI** (4 vCPU Ubuntu 24.04, no GPU, 90f) | `x264 fast` (`chunks=2`) | **2.63 s** | **34.27 fps** | ~1.5 min | Exceeds real-time 4K@30fps on 4 vCPUs |
+| **Windows CI** (4 vCPU Server x64 MSVC, no GPU, 90f) | `x264 fast` (`chunks=2`) | **2.66 s** | **33.84 fps** | ~1.5 min | Exceeds real-time 4K@30fps on 4 vCPUs |
+| **Linux Colab** (8 vCPU Xeon, Remotion-equivalent quality, 180f) | `x264 slow` (`auto chunks=2`) | **7.99 s** | **22.52 fps** | ~2.2 min | **6.26× faster** than Remotion (`3.6 fps`) on the same Xeon |
+| **Linux Colab T4** (8 vCPU + Tesla T4, 180f) | HEVC NVENC (CPU-4w / **Headless EGL GPU**) | **3.10 s / 3.35 s** | **58.13 / 53.72 fps** | ~52–56 s | Nearly **2× real-time 4K@30fps** |
+| **Linux Colab T4** (8 vCPU + Tesla T4, 180f) | 4K Heavy Blur & Glow (CPU-4w vs **Headless EGL GPU**) | 11.92 s → **4.26 s** | 15.10 → **42.22 fps** | ~71 s | **2.80× speedup** via Headless EGL GPU |
+| **Linux Colab T4** (8 vCPU + Tesla T4, 180f) | 4K Nested PiP (`NVDEC` + **EGL GPU** + `NVENC`) | 11.62 s → **8.14 s** | 15.49 → **22.10 fps** | ~2.3 min | **42.7% faster** than CPU path |
 
-### 2. macOS Apple Silicon（M2 · 8 核 / 16GB RAM · 4K 180 帧）
+#### 2. macOS Apple Silicon (M2 · 8-core / 16 GB RAM · 4K 180 frames)
 
-| 模式 | 180 帧耗时 | 吞吐 | 推算 3000 帧 | 说明 |
+| Mode | Elapsed | Throughput | Projected 3000 Frames | Notes |
 | --- | ---: | ---: | ---: | --- |
-| **无 GPU 纯 CPU** (`libx264 fast`, `chunks=2`) | **4.23 s** | **42.56–43.99 fps** | ~70 s | 零拷贝 `AVFrame` + 分片无损拼接 |
-| **CPU-4w + H.264 VideoToolbox** (零拷贝 NV12) | **3.54 s** | **50.83 fps** | ~59 s | 达 M2 H.264 硬件上限 (`51.7 fps`) 的 98.3% |
-| **Metal GPU + HEVC VideoToolbox** (零拷贝 NV12) | **2.46 s** | **73.2 fps** | ~41 s | 达 M2 HEVC 硬件上限 (`74.0 fps`) 的 99% |
-| **单遍双路异构并发** (Metal + 4K VT + 1080p x264) | **3.60 s** | **49.97 fps** | ~60 s | GPU + Media Engine + CPU 三路并行 |
+| **Pure CPU** (`libx264 fast`, `chunks=2`) | **4.23 s** | **42.56–43.99 fps** | ~70 s | Zero-copy `AVFrame` + lossless chunked concat |
+| **CPU-4w + H.264 VideoToolbox** (zero-copy NV12) | **3.54 s** | **50.83 fps** | ~59 s | 98.3% of M2 H.264 HW ceiling (`51.7 fps`) |
+| **Metal GPU + HEVC VideoToolbox** (zero-copy NV12) | **2.46 s** | **73.2 fps** | ~41 s | 99% of M2 HEVC HW ceiling (`74.0 fps`) |
+| **Single-Pass Dual Heterogeneous Output** (Metal + 4K VT + 1080p x264) | **3.60 s** | **49.97 fps** | ~60 s | GPU + Media Engine + CPU running concurrently |
 
-### 3. 全画质 + P0/P1 专项矩阵（macOS x86_64 · 12 线程 i7 + Radeon Pro 5300M）
+#### 3. Full-Resolution & Effects Matrix (`scripts/bench_matrix.py`, macOS x86_64 · 12-thread i7 + Radeon Pro 5300M)
 
-| 场景（`scripts/bench_matrix.py`） | 耗时（内核） | 吞吐 | 后端 / 编码器 | 亮点 |
+| Scenario | Kernel Time | Throughput | Backend / Encoder | Highlight |
 | --- | ---: | ---: | --- | --- |
-| **720p 纯 CPU** (150 帧) | **0.80 s** | **186.40 fps** | `cpu` / `libx264` | 6.2× 实时，极速短片渲染 |
-| **1080p 文本密集讲解片** (150 帧) | **1.77 s** | **84.98 fps** | `cpu` / `libx264` | `Paragraph` 缓存 + 惰性包围盒 + 紧 `cacheLayer` |
-| **1080p 自动 GPU + 硬编** (150 帧) | **1.31 s** | **114.60 fps** | `metal` / `h264_videotoolbox` | 三缓冲异步 GPU YUV420 直出 |
-| **1080p 重度模糊光效** (120 帧) | **1.36 s** | **88.33 fps** | `metal` / `h264_videotoolbox` | 较纯 CPU (`42.61 fps`) 提速 **2.07×** |
-| **1080p SkSL 位移着色器** (90 帧) | **0.98 s** | **91.94 fps** | `metal` / `h264_videotoolbox` | `RuntimeEffect` 编译缓存 + GPU 管线 |
-| **1080p ThorVG Lottie (60fps)** (120 帧) | **0.84 s** | **142.19 fps** | `metal` / `h264_videotoolbox` | 帧级 LRU + 懒 GPU 纹理提升 |
-| **1080p 8× 快门运动模糊** (60 帧) | **0.83 s** | **72.31 fps** | `metal` / `h264_videotoolbox` | VRAM `RGBAF16` 累加，较 CPU 回读提速 **7.15×** |
-| **4K 8× 快门运动模糊** (30 帧) | **0.93 s** | **32.42 fps** | `metal` / `h264_videotoolbox` | 超越 4K@30fps 实时，较每帧回读提速 **12.19×** |
-| **4K 4× Alpha/Luma Matte 卡片** (60 帧) | **1.26 s / 2.86 s** | **47.74 / 20.94 fps** | `metal` / `cpu` | 紧包围盒遮罩隔离，纯 CPU 提速 **2.10×** |
-| **Agent 热会话审图 (`still` / `grid` 6 帧)** | **0.13 s / 0.34 s** | — | `FramexSession` | 毫秒级迭代自检闭环 |
-| **1080p 真 2.5D 多平面视差 + DoF + 光照** (90 帧) | **1.03 s / 1.70 s** | **87.46 / 52.84 fps** | `metal` / `cpu` | 统一针孔视差 + `preserve3d` 排序 + Blinn-Phong |
-| **1080p 真 3D PBR 场景 (4× MSAA + 接触阴影)** (90 帧) | **2.91 s / 3.29 s** | **30.90 / 27.36 fps** | `metal` / `cpu` | L1 `32×32` Z-Buffer + GGX PBR + IBL + SVG 3D 挤出 |
-| **4K 真 3D PBR 场景 (4× MSAA + 接触阴影)** (30 帧) | **3.34 s** | **8.98 fps** | `metal` / `h264_videotoolbox` | 紧包围盒裁剪 + 零外部依赖原生 3D 光栅 |
+| **720p pure CPU** (150f) | **0.80 s** | **186.40 fps** | `cpu` / `libx264` | 6.2× real-time short-clip rendering |
+| **1080p text-heavy explainer** (150f) | **1.77 s** | **84.98 fps** | `cpu` / `libx264` | `Paragraph` cache + lazy bounds + tight `cacheLayer` |
+| **1080p auto GPU + HW enc** (150f) | **1.31 s** | **114.60 fps** | `metal` / `h264_videotoolbox` | 3-buffer async GPU YUV420 readback |
+| **1080p heavy blur & glow** (120f) | **1.36 s** | **88.33 fps** | `metal` / `h264_videotoolbox` | **2.07× faster** than pure CPU (`42.61 fps`) |
+| **1080p SkSL displacement shader** (90f) | **0.98 s** | **91.94 fps** | `metal` / `h264_videotoolbox` | Compiled `RuntimeEffect` cache + GPU pipeline |
+| **1080p ThorVG Lottie (60fps)** (120f) | **0.84 s** | **142.19 fps** | `metal` / `h264_videotoolbox` | Frame-level LRU + lazy GPU texture upload |
+| **1080p 8× shutter motion blur** (60f) | **0.83 s** | **72.31 fps** | `metal` / `h264_videotoolbox` | VRAM `RGBAF16` accumulation (**7.15×** over CPU readback) |
+| **4K 8× shutter motion blur** (30f) | **0.93 s** | **32.42 fps** | `metal` / `h264_videotoolbox` | Exceeds 4K@30fps real-time (**12.19×** over per-frame readback) |
+| **4K 4× Alpha/Luma Matte cards** (60f) | **1.26 s / 2.86 s** | **47.74 / 20.94 fps** | `metal` / `cpu` | Tight-bounds matte isolation (**2.10×** pure CPU speedup) |
+| **Agent warm session (`still` / `grid` 6f)** | **0.13 s / 0.34 s** | — | `FramexSession` | Sub-second visual QC iteration loop |
+| **1080p 2.5D multiplane + DoF + lighting** (90f) | **1.03 s / 1.70 s** | **87.46 / 52.84 fps** | `metal` / `cpu` | Unified pinhole parallax + `preserve3d` + Blinn-Phong |
 
-> 注：Linux 端按 `Vulkan → Headless EGL → CPU` 自动探测。在 Google Colab / NVIDIA Docker 等未挂载完整 Vulkan ICD 且缺失 `10_nvidia.json` 的容器里，`framex` 自动发现 `/usr/lib64-nvidia/libEGL_nvidia.so.0` 并零配置点亮 **Headless EGL GPU**（无 X11/Wayland 需求）。
+Reproduce locally after installing or building the Python SDK:
+
+```bash
+python scripts/ci_bench.py       # Cross-platform 4K CPU smoke benchmark
+python scripts/bench_matrix.py   # Full multi-resolution & effects matrix
+```
+
+</details>
 
 ---
 
-## 贡献者本地源码构建与测试
+## Architecture
 
-> 注：终端开发者与 AI Agent 仅需直接安装 `@framex/sdk` 或 `framex` 包（底层原生引擎已自包含封装）；以下仅用于引擎内核源码贡献者开发与验证。
+```mermaid
+flowchart LR
+    SDK["Python & TypeScript SDKs (framex / @framex/sdk)"] -->|"Framed MessagePack IPC (FRMX v1)"| RT["framex-runtime (Bundled Native Binary)"]
+    RT --> ENG["framex-engine (4-Stage Pipeline + SessionAssetCache)"]
+    ENG --> IR["framex-ir (Scene IR, Validation, Animation Eval)"]
+    ENG --> REN["framex-render (Skia Metal/Vulkan/EGL/CPU, Taffy, ThorVG)"]
+    ENG --> MED["framex-media (FFmpeg 8 FFI, SIMD YUV, Audio DSP, GIF/WebP)"]
+    ENG --> OUT["Outputs: MP4 / WebM / ProRes / GIF / WebP / PNG / Studio Preview"]
+```
+
+### Workspace Structure
+
+| Path | Role |
+| --- | --- |
+| [`crates/framex-ir`](./crates/framex-ir) | Scene IR schema, `FRMX` v1 MessagePack protocol, fail-closed validation, deterministic `interpolate` & analytical `spring` evaluation |
+| [`crates/framex-render`](./crates/framex-render) | Dual-track Skia GPU (Metal / Vulkan / Headless EGL) & CPU rasterizer, `taffy` Flexbox/Grid solver, `measureText`/`fitText`/`inspectLayout`, ThorVG Lottie, SkSL shaders, 2.5D multiplane, Mattes, Corner Pin, Mesh Warp |
+| [`crates/framex-media`](./crates/framex-media) | In-process FFmpeg 8 (`rsmpeg`) I/O, HW encoder/decoder probing, SIMD RGBA→YUV (`yuvutils-rs`), pure-Rust `gif` & `webp-lossy` encoders, 48 kHz audio mixer & `biquad` DSP, `inspectMedia`, SIMD `realfft` `analyzeAudio` |
+| [`crates/framex-engine`](./crates/framex-engine) | Overlapped render pipeline, `frameKeys` deduplication, chunked lossless concat, persistent `SessionAssetCache`, `still`/`grid`, `parseCaptions` (`subtp`), `highlightCode` (`syntect` + `two-face`), `tiny_http` Studio `preview()` |
+| [`crates/framex-runtime`](./crates/framex-runtime) | Private native engine entry point (`--sdk-ipc` / `--sdk-session`, `mimalloc` allocator), bundled inside SDK packages |
+| [`sdks/python`](./sdks/python) | Official Python SDK (`framex`) |
+| [`sdks/typescript`](./sdks/typescript) | Official TypeScript SDK (`@framex/sdk`) |
+| [`scripts`](./scripts) | CI smoke benchmark, multi-resolution benchmark suite, and wheel/artifact verification scripts |
+
+---
+
+## Building from Source
+
+Building from source is only required for contributors or unsupported prebuilt architectures (e.g. macOS Intel `x86_64`, Linux `arm64`).
+
+<details>
+<summary><strong>OS Prerequisites: Rust, Node.js, Python &amp; FFmpeg 8 Shared Dev Libraries (mirrors CI)</strong></summary>
+
+- **macOS**
+  ```bash
+  brew install ffmpeg@8 pkg-config
+  FF8_PREFIX="$(brew --prefix ffmpeg@8)"
+  export PATH="$FF8_PREFIX/bin:$PATH"
+  export PKG_CONFIG_PATH="$FF8_PREFIX/lib/pkgconfig"
+  export RUSTFLAGS="-L native=$FF8_PREFIX/lib -C link-arg=-Wl,-rpath,$FF8_PREFIX/lib"
+  ```
+
+- **Linux (Ubuntu 24.04)**
+  ```bash
+  sudo apt-get update
+  sudo apt-get install -y pkg-config clang libclang-dev libvulkan1 libfreetype-dev libfontconfig1-dev libegl-dev libgl-dev libgles-dev libwayland-dev fonts-noto-cjk
+  curl -sL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
+  sudo mkdir -p /opt/ffmpeg8
+  sudo tar -xJf /tmp/ff8.tar.xz --strip-components=1 -C /opt/ffmpeg8
+  for pc in /opt/ffmpeg8/lib/pkgconfig/*.pc; do sudo sed -i 's|^prefix=.*|prefix=/opt/ffmpeg8|' "$pc"; done
+  export PATH="/opt/ffmpeg8/bin:$PATH"
+  export PKG_CONFIG_PATH="/opt/ffmpeg8/lib/pkgconfig"
+  export LD_LIBRARY_PATH="/opt/ffmpeg8/lib"
+  export RUSTFLAGS="-C link-arg=-Wl,--as-needed -C link-arg=-Wl,-rpath,/opt/ffmpeg8/lib"
+  ```
+
+- **Windows (MSVC + PowerShell)**
+  ```powershell
+  $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip"
+  Invoke-WebRequest -Uri $url -OutFile "C:\ff8.zip"
+  Expand-Archive -Path "C:\ff8.zip" -DestinationPath "C:\ff8_unpack" -Force
+  $inner = Get-ChildItem -Path "C:\ff8_unpack" -Directory | Select-Object -First 1
+  Move-Item -Path $inner.FullName -Destination "C:\ffmpeg8"
+  $env:PATH = "C:\ffmpeg8\bin;$env:PATH"
+  $env:FFMPEG_LIBS_DIR = "C:\ffmpeg8\lib"
+  $env:FFMPEG_INCLUDE_DIR = "C:\ffmpeg8\include"
+  $env:FFMPEG_LINK_MODE = "dynamic"
+  # Ensure LLVM/libclang is installed and LIBCLANG_PATH points to LLVM\bin if needed by bindgen
+  ```
+
+</details>
+
+### Build & Test Commands
 
 ```bash
+# 1. Rust workspace & private runtime binary
 cargo test --workspace
-cargo build --release
+cargo build --release -p framex-runtime
+
+# 2. TypeScript SDK (sdks/typescript)
+cd sdks/typescript
+npm ci && npm run typecheck && npm run build && npm test
+
+# 3. Python SDK (sdks/python)
+cd ../python
+python -m pip install -e .
+python -W error -m unittest discover -s tests -v
 ```
 
-### TypeScript SDK (`sdks/typescript`)
+---
 
-```bash
-cd sdks/typescript && npm install && npm run typecheck && npm run build && npm test
-```
+## Contributing and License
 
-完整示例见 [sdks/typescript/examples/showcase.ts](sdks/typescript/examples/showcase.ts)。
+Issues and pull requests are welcome. Before opening a PR, run the Rust workspace tests, TypeScript SDK test suite, and Python SDK unit tests (CI validates all three on macOS Apple Silicon, Ubuntu 24.04 headless, and Windows MSVC).
 
-### Python SDK (`sdks/python`)
-
-```bash
-cd sdks/python && python -m pip install -e . && python -W error -m unittest discover -s tests -v
-```
-
-全画质 + P0/P1 基准矩阵：
-
-```bash
-python scripts/bench_matrix.py
-```
-
-完整示例见 [sdks/python/examples/showcase.py](sdks/python/examples/showcase.py)。
-
-## 开源许可
-
-本项目以 **GNU GPL v3.0 or later** 开源发布，详见 [LICENSE](LICENSE)。
+Licensed under the **GNU General Public License v3.0 or later** — see [LICENSE](./LICENSE).
