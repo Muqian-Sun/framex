@@ -5,6 +5,7 @@ Raw binary paths, protocol framing, and low-level invocation remain private to t
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import stat
@@ -13,8 +14,11 @@ import subprocess
 import sys
 import threading
 import urllib.request
+import weakref
 import webbrowser
+from collections import deque
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,6 +26,65 @@ import msgpack
 
 _PROTOCOL_MAGIC = b"FRMX"
 _PROTOCOL_VERSION = 1
+_MAX_STDERR_BYTES = 65_536
+_CACHED_SDK_VERSION: str | None = None
+_LIVE_HANDLES: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
+def _sdk_version() -> str:
+    global _CACHED_SDK_VERSION
+    if _CACHED_SDK_VERSION is None:
+        try:
+            _CACHED_SDK_VERSION = _pkg_version("framex")
+        except PackageNotFoundError:
+            _CACHED_SDK_VERSION = "0.2.0"
+    return _CACHED_SDK_VERSION
+
+
+def _cleanup_live_handles() -> None:
+    for h in list(_LIVE_HANDLES):
+        try:
+            h.close()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_live_handles)
+
+
+class _StderrDrain:
+    """Continuously drains a child process's stderr into a bounded buffer to prevent pipe deadlocks."""
+
+    def __init__(self, stream: Any, max_bytes: int = _MAX_STDERR_BYTES) -> None:
+        self._chunks: deque[bytes] = deque()
+        self._size = 0
+        self._max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, args=(stream,), daemon=True)
+        self._thread.start()
+
+    def _run(self, stream: Any) -> None:
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                with self._lock:
+                    self._chunks.append(chunk)
+                    self._size += len(chunk)
+                    while self._size > self._max_bytes and len(self._chunks) > 1:
+                        removed = self._chunks.popleft()
+                        self._size -= len(removed)
+        except Exception:
+            pass
+
+    def join(self, timeout: float = 1.0) -> None:
+        self._thread.join(timeout=timeout)
+
+    def text(self) -> str:
+        with self._lock:
+            raw = b"".join(self._chunks)
+        return raw.decode("utf-8", errors="replace").strip()
 
 
 @dataclass(frozen=True)
@@ -84,7 +147,7 @@ def _encode_envelope(command: dict[str, Any]) -> bytes:
         "magic": "FRMX",
         "version": _PROTOCOL_VERSION,
         "sdk_name": "framex-py",
-        "sdk_version": "0.2.0",
+        "sdk_version": _sdk_version(),
         "command": command,
     }
     packed = msgpack.packb(envelope, use_bin_type=True)
@@ -143,18 +206,23 @@ class FramexSession:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr_drain: _StderrDrain | None = None
+        _LIVE_HANDLES.add(self)
 
     def _ensure_started(self) -> subprocess.Popen[bytes]:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         binary = _resolve_engine_binary()
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [str(binary), "--sdk-session"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        return self._proc
+        assert proc.stderr is not None
+        self._proc = proc
+        self._stderr_drain = _StderrDrain(proc.stderr)
+        return proc
 
     def _invoke(
         self,
@@ -167,7 +235,7 @@ class FramexSession:
 
         with self._lock:
             proc = self._ensure_started()
-            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            assert proc.stdin is not None and proc.stdout is not None
             try:
                 proc.stdin.write(frame)
                 proc.stdin.flush()
@@ -175,29 +243,42 @@ class FramexSession:
                 self._reset_locked()
                 raise FramexError("SESSION_WRITE_ERROR", f"failed writing to framex session: {exc}") from exc
 
-            while True:
-                raw_line = proc.stdout.readline()
-                if not raw_line:
-                    stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
-                    rc = proc.wait()
-                    self._reset_locked()
-                    raise FramexError(
-                        "SESSION_CLOSED",
-                        f"framex native engine session exited unexpectedly with code {rc}"
-                        + (f": {stderr_text}" if stderr_text else ""),
-                    )
-                kind, data = _parse_event_line(raw_line, on_progress)
-                if kind == "result":
-                    return data
-                if kind == "error":
-                    raise data
+            try:
+                while True:
+                    raw_line = proc.stdout.readline()
+                    if not raw_line:
+                        rc = proc.wait()
+                        if self._stderr_drain is not None:
+                            self._stderr_drain.join(timeout=1.0)
+                            stderr_text = self._stderr_drain.text()
+                        else:
+                            stderr_text = ""
+                        self._reset_locked()
+                        raise FramexError(
+                            "SESSION_CLOSED",
+                            f"framex native engine session exited unexpectedly with code {rc}"
+                            + (f": {stderr_text}" if stderr_text else ""),
+                        )
+                    kind, data = _parse_event_line(raw_line, on_progress)
+                    if kind == "result":
+                        return data
+                    if kind == "error":
+                        raise data
+            except FramexError:
+                raise
+            except BaseException:
+                # Reset on callback exceptions or KeyboardInterrupt so no stale response leaks into next call
+                self._reset_locked()
+                raise
 
     def probe(self) -> dict[str, Any]:
         return self._invoke({"op": "probe"})
 
     def _reset_locked(self) -> None:
         proc = self._proc
+        drain = self._stderr_drain
         self._proc = None
+        self._stderr_drain = None
         if proc is None:
             return
         try:
@@ -211,6 +292,8 @@ class FramexSession:
             proc.kill()
             proc.wait()
         finally:
+            if drain is not None:
+                drain.join(timeout=1.0)
             if proc.stdout and not proc.stdout.closed:
                 proc.stdout.close()
             if proc.stderr and not proc.stderr.closed:
@@ -257,21 +340,29 @@ def _invoke_engine(
         stderr=subprocess.PIPE,
     ) as proc:
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        stderr_drain = _StderrDrain(proc.stderr)
         try:
             proc.stdin.write(payload)
             proc.stdin.close()
         except BrokenPipeError:
             pass
 
-        for raw_line in proc.stdout:
-            kind, data = _parse_event_line(raw_line, on_progress)
-            if kind == "result":
-                result_data = data
-            elif kind == "error":
-                error_obj = data
+        try:
+            for raw_line in proc.stdout:
+                kind, data = _parse_event_line(raw_line, on_progress)
+                if kind == "result":
+                    result_data = data
+                elif kind == "error":
+                    error_obj = data
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            stderr_drain.join(timeout=1.0)
+            raise
 
-        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
         rc = proc.wait()
+        stderr_drain.join(timeout=1.0)
+        stderr_text = stderr_drain.text()
 
     if error_obj is not None:
         raise error_obj
@@ -290,7 +381,12 @@ class PreviewHandle:
     Supports `with comp.preview() as srv:` context management and explicit `srv.close()`.
     """
 
-    def __init__(self, info: dict[str, Any], proc: subprocess.Popen[bytes]) -> None:
+    def __init__(
+        self,
+        info: dict[str, Any],
+        proc: subprocess.Popen[bytes],
+        stderr_drain: _StderrDrain,
+    ) -> None:
         self.url: str = str(info["url"])
         self.host: str = str(info["host"])
         self.port: int = int(info["port"])
@@ -302,12 +398,16 @@ class PreviewHandle:
         self.backend: str = str(info["backend"])
         self.has_audio: bool = bool(info.get("has_audio", False))
         self._proc: subprocess.Popen[bytes] | None = proc
+        self._stderr_drain: _StderrDrain | None = stderr_drain
         self._lock = threading.Lock()
+        _LIVE_HANDLES.add(self)
 
     def close(self) -> None:
         with self._lock:
             proc = self._proc
+            drain = self._stderr_drain
             self._proc = None
+            self._stderr_drain = None
             if proc is None:
                 return
             try:
@@ -322,6 +422,8 @@ class PreviewHandle:
                 proc.kill()
                 proc.wait()
             finally:
+                if drain is not None:
+                    drain.join(timeout=1.0)
                 if proc.stdout and not proc.stdout.closed:
                     proc.stdout.close()
                 if proc.stderr and not proc.stderr.closed:
@@ -351,6 +453,7 @@ def _start_preview(command: dict[str, Any], *, open_browser: bool = False) -> Pr
         stderr=subprocess.PIPE,
     )
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    stderr_drain = _StderrDrain(proc.stderr)
     try:
         proc.stdin.write(payload)
         proc.stdin.close()
@@ -361,8 +464,9 @@ def _start_preview(command: dict[str, Any], *, open_browser: bool = False) -> Pr
         while True:
             raw_line = proc.stdout.readline()
             if not raw_line:
-                stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
                 rc = proc.wait()
+                stderr_drain.join(timeout=1.0)
+                stderr_text = stderr_drain.text()
                 raise FramexError(
                     "PREVIEW_EXIT",
                     f"framex preview server exited with code {rc} before becoming ready"
@@ -377,7 +481,7 @@ def _start_preview(command: dict[str, Any], *, open_browser: bool = False) -> Pr
                 continue
             ev = msg.get("event")
             if ev == "preview_ready":
-                handle = PreviewHandle(msg, proc)
+                handle = PreviewHandle(msg, proc, stderr_drain)
                 if open_browser:
                     try:
                         webbrowser.open(handle.url)
@@ -389,7 +493,11 @@ def _start_preview(command: dict[str, Any], *, open_browser: bool = False) -> Pr
                     Diagnostic(path=d["path"], code=d["code"], message=d["message"])
                     for d in msg.get("diagnostics", [])
                 ]
-                proc.wait(timeout=2.0)
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
                 raise FramexError(msg.get("code", "ENGINE_ERROR"), msg.get("message", "preview error"), diags)
     except Exception:
         try:
@@ -398,6 +506,7 @@ def _start_preview(command: dict[str, Any], *, open_browser: bool = False) -> Pr
         except Exception:
             pass
         finally:
+            stderr_drain.join(timeout=1.0)
             if proc.stdout and not proc.stdout.closed:
                 proc.stdout.close()
             if proc.stderr and not proc.stderr.closed:

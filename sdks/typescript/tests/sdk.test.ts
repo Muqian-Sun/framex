@@ -1194,3 +1194,106 @@ test('TypeScript SDK M3: inspectMedia, analyzeAudio, parseCaptions, highlightCod
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('TypeScript SDK M4: onProgress recovery, codeBlock single shadow + short durations, and captions prop forwarding', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-m4-'));
+  const session = new FramexSession();
+  try {
+    // 1. onProgress exception rejects cleanly and resets session without wedging subsequent probe()
+    const comp15 = new Composition({
+      id: 'TsM4Abort',
+      width: 64,
+      height: 64,
+      fps: 30,
+      totalFrames: 15,
+      background: '#000000',
+      session,
+    }).sequence(0, 15, (s) => {
+      s.rect({ x: 0, y: 0, width: 32, height: 32, fill: '#38BDF8' });
+    });
+
+    await assert.rejects(
+      comp15.render(
+        {
+          backend: 'cpu',
+          outputs: [{ path: path.join(tmp, 'abort.mp4'), codec: 'h264', encoder: { mode: 'software' }, preset: 'ultrafast' }],
+        },
+        () => {
+          throw new Error('ts callback boom');
+        },
+      ),
+      /ts callback boom/,
+    );
+    const host = await sdk.probe({ session });
+    assert.ok(host.engine_version.length > 0);
+
+    // 2. codeBlock single shadow (card rect only, NOT outer group) + revealMode lines/typewriter on 1 & 3 frames
+    const hl = await sdk.highlightCode('const a = 1;\nconst b = 2;\nconst c = 3;\n', { language: 'ts', session });
+    for (const totalFrames of [1, 3]) {
+      for (const revealMode of ['lines', 'typewriter'] as const) {
+        const cbComp = new Composition({
+          id: `TsM4Code_${totalFrames}_${revealMode}`,
+          width: 320,
+          height: 180,
+          fps: 30,
+          totalFrames,
+          background: '#0B1120',
+          session,
+        }).sequence(0, totalFrames, (s) => {
+          s.codeBlock({
+            id: 'code_box',
+            highlighted: hl,
+            x: 10,
+            y: 10,
+            width: 300,
+            shadow: { offsetX: 0, offsetY: 12, blur: 24, color: '#000000' },
+            revealMode,
+            revealDurationFrames: 50,
+          });
+        });
+        const doc = cbComp.toSceneDocument();
+        const grp = doc.layers[0]!;
+        assert.equal(grp.kind.type, 'group');
+        assert.equal(grp.filter?.shadow ?? null, null, 'codeBlock outer group must NOT apply duplicate shadow');
+        if (grp.kind.type === 'group') {
+          const cardRect = grp.kind.children[0]!;
+          assert.ok(cardRect.filter?.shadow, 'codeBlock inner card rect must retain shadow');
+        }
+        const val = await cbComp.validate();
+        assert.equal(val.valid, true);
+        const st = await cbComp.still(path.join(tmp, `cb_${totalFrames}_${revealMode}.png`), { frame: 0 });
+        assert.ok(st.bytes > 500);
+      }
+    }
+
+    // 3. captions forwards blendMode & cacheKey onto emitted layer
+    const caps = await sdk.parseCaptions({
+      content: 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello world\n',
+      format: 'vtt',
+      session,
+    });
+    const capComp = new Composition({
+      id: 'TsM4CapsProps',
+      width: 320,
+      height: 180,
+      fps: 10,
+      totalFrames: 10,
+      background: '#000000',
+      session,
+    }).sequence(0, 10, (s) => {
+      s.captions({
+        id: 'cap',
+        cues: caps,
+        width: 300,
+        blendMode: 'screen',
+        cacheKey: 'cap_cache_key',
+      });
+    });
+    const capLayer = capComp.toSceneDocument().layers[0]!;
+    assert.equal(capLayer.blend_mode, 'screen');
+    assert.equal(capLayer.cache_key, 'cap_cache_key');
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

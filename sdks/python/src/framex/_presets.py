@@ -349,19 +349,21 @@ def emit_code_block_preset(seq: Any, highlighted: dict[str, Any], *, anim: Any, 
             line_opacity: Any = base_alpha
             line_clip: dict[str, Any] | None = None
             if reveal_mode == "lines":
-                f0 = round((i / n_lines) * reveal_dur)
-                f1 = min(seq.duration_frames - 1, max(f0 + 1, f0 + 5))
-                line_opacity = anim.interpolate([f0, f1], [0.0, base_alpha], easing=easing.cubic_out)
+                if seq.duration_frames > 1:
+                    f0 = min(seq.duration_frames - 2, round((i / n_lines) * reveal_dur))
+                    f1 = max(f0 + 1, min(seq.duration_frames - 1, f0 + 5))
+                    line_opacity = anim.interpolate([f0, f1], [0.0, base_alpha], easing=easing.cubic_out)
             elif reveal_mode == "typewriter":
-                f0 = round((i / n_lines) * reveal_dur)
-                f1 = max(f0 + 1, round(((i + 1) / n_lines) * reveal_dur))
-                line_clip = {
-                    "kind": "rect",
-                    "x": 0.0,
-                    "y": -4.0,
-                    "width": anim.interpolate([f0, f1], [0.0, code_max_w + 8.0], easing=easing.linear),
-                    "height": line_step + 8.0,
-                }
+                if seq.duration_frames > 1:
+                    f0 = min(seq.duration_frames - 2, round((i / n_lines) * reveal_dur))
+                    f1 = max(f0 + 1, min(seq.duration_frames - 1, round(((i + 1) / n_lines) * reveal_dur)))
+                    line_clip = {
+                        "kind": "rect",
+                        "x": 0.0,
+                        "y": -4.0,
+                        "width": anim.interpolate([f0, f1], [0.0, code_max_w + 8.0], easing=easing.linear),
+                        "height": line_step + 8.0,
+                    }
 
             if has_focus and line["line_number"] in focus_set:
                 g.rect(x=0, y=ly - 2, width=width, height=line_step, fill=highlight_fill)

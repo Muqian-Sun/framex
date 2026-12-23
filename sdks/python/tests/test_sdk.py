@@ -873,6 +873,69 @@ class TestFramexPythonSdk(unittest.TestCase):
                         wav_bytes = r.read()
                         self.assertTrue(wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE")
 
+    def test_m4_session_recovery_stderr_drain_and_code_block_edge_durations(self) -> None:
+        import os
+        from framex._runtime import _StderrDrain
+
+        # 1. _StderrDrain handles >256 KiB stderr without pipe deadlock and bounds stored tail
+        r_fd, w_fd = os.pipe()
+        with os.fdopen(r_fd, "rb") as r_stream:
+            drain = _StderrDrain(r_stream)
+            payload = (b"X" * 1023 + b"\n") * 260
+            with os.fdopen(w_fd, "wb") as w_stream:
+                w_stream.write(payload)
+            drain.join(timeout=3.0)
+            drained = drain.text()
+            self.assertGreater(len(drained), 32_000)
+            self.assertLessEqual(len(drained.encode("utf-8")), 65_536)
+
+        with tempfile.TemporaryDirectory(prefix="framex-py-m4-") as td:
+            tmp = Path(td)
+            with FramexSession() as session:
+                # 2. Exception in on_progress must reset session cleanly without poisoning next call
+                comp15 = Composition("PyM4Abort", 64, 64, 30, 15, background="#000000", session=session)
+                with comp15.sequence(0, 15) as s:
+                    s.rect(x=0, y=0, width=32, height=32, fill="#38BDF8")
+
+                def _boom(_ev: Any) -> None:
+                    raise ValueError("user callback boom")
+
+                with self.assertRaisesRegex(ValueError, "user callback boom"):
+                    comp15.render(
+                        [{"path": tmp / "abort.mp4", "codec": "h264", "encoder": "software", "preset": "ultrafast"}],
+                        backend="cpu",
+                        on_progress=_boom,
+                    )
+                host = probe(session=session)
+                self.assertIn("engine_version", host)
+
+                # 3. code_block reveal_mode="lines" / "typewriter" works on 1-frame and 3-frame scenes
+                hl = framex.highlight_code("a = 1\nb = 2\nc = 3\n", language="py", session=session)
+                for n_frames in (1, 3):
+                    for mode in ("lines", "typewriter"):
+                        cb_comp = Composition(
+                            f"PyM4Code_{n_frames}_{mode}",
+                            320,
+                            180,
+                            30,
+                            n_frames,
+                            background="#0B1120",
+                            session=session,
+                        )
+                        with cb_comp.sequence(0, n_frames) as s:
+                            s.code_block(
+                                hl,
+                                x=10,
+                                y=10,
+                                width=300,
+                                reveal_mode=mode,
+                                reveal_duration_frames=50,
+                            )
+                        val = cb_comp.validate()
+                        self.assertTrue(val["valid"], val)
+                        st = cb_comp.still(tmp / f"cb_{n_frames}_{mode}.png", frame=0)
+                        self.assertGreater(st["bytes"], 500)
+
 
 if __name__ == "__main__":
     unittest.main()

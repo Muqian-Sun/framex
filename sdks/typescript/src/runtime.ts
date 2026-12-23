@@ -8,12 +8,55 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { encode } from '@msgpack/msgpack';
 import type { Diagnostic, HostProbeReport, PreviewHandle, PreviewReadyInfo, ProgressEvent } from './types.js';
 
 const PROTOCOL_MAGIC = 'FRMX';
 const PROTOCOL_VERSION = 1;
+const MAX_STDERR_CHARS = 65_536;
+
+let cachedSdkVersion: string | undefined;
+function getSdkVersion(): string {
+  if (cachedSdkVersion === undefined) {
+    try {
+      const pkgUrl = new URL('../package.json', import.meta.url);
+      const parsed = JSON.parse(fs.readFileSync(pkgUrl, 'utf8')) as { version?: string };
+      cachedSdkVersion = parsed.version ?? '0.2.0';
+    } catch {
+      cachedSdkVersion = '0.2.0';
+    }
+  }
+  return cachedSdkVersion;
+}
+
+function appendBoundedStderr(cur: string, chunk: string): string {
+  const combined = cur + chunk;
+  return combined.length > MAX_STDERR_CHARS ? combined.slice(-MAX_STDERR_CHARS) : combined;
+}
+
+const activeChildren = new Set<ChildProcessByStdio<Writable, Readable, Readable>>();
+let exitHookRegistered = false;
+function trackChild(child: ChildProcessByStdio<Writable, Readable, Readable>): void {
+  activeChildren.add(child);
+  child.once('close', () => {
+    activeChildren.delete(child);
+  });
+  if (!exitHookRegistered) {
+    exitHookRegistered = true;
+    process.once('exit', () => {
+      for (const c of activeChildren) {
+        try {
+          c.kill();
+        } catch {
+          // ignore cleanup failures during process exit
+        }
+      }
+      activeChildren.clear();
+    });
+  }
+}
 
 /** Internal symbol used by Composition/probe to dispatch requests through FramexSession. */
 export const INTERNAL_INVOKE = Symbol('framex.internalInvoke');
@@ -77,7 +120,7 @@ function encodeEnvelope(command: Record<string, unknown>): Buffer {
     magic: PROTOCOL_MAGIC,
     version: PROTOCOL_VERSION,
     sdk_name: '@framex/sdk',
-    sdk_version: '0.2.0',
+    sdk_version: getSdkVersion(),
     command,
   };
   const body = encode(envelope);
@@ -98,8 +141,6 @@ interface PendingRequest {
  */
 export class FramexSession {
   private child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
-  private stdoutBuf = '';
-  private stderrBuf = '';
   private active: PendingRequest | null = null;
   private queueTail: Promise<void> = Promise.resolve();
 
@@ -111,11 +152,35 @@ export class FramexSession {
     }
     const bin = _resolveEngineBinary();
     const child = spawn(bin, ['--sdk-session'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    trackChild(child);
     this.child = child;
-    this.stdoutBuf = '';
-    this.stderrBuf = '';
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    const stdoutDec = new StringDecoder('utf8');
+    const stderrDec = new StringDecoder('utf8');
+
+    const abortOnCallbackError = (err: unknown) => {
+      if (this.child === child) this.child = null;
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, 2000).unref();
+      child.once('close', () => clearTimeout(killTimer));
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      throw err;
+    };
 
     const handleLine = (line: string) => {
+      if (this.child !== child) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       let msg: any;
@@ -127,12 +192,21 @@ export class FramexSession {
       const cur = this.active;
       if (!cur) return;
       if (msg.event === 'progress') {
-        cur.onProgress?.({
-          done: msg.done,
-          total: msg.total,
-          fps: msg.fps,
-          backend: msg.backend,
-        });
+        try {
+          cur.onProgress?.({
+            done: msg.done,
+            total: msg.total,
+            fps: msg.fps,
+            backend: msg.backend,
+          });
+        } catch (err) {
+          this.active = null;
+          try {
+            abortOnCallbackError(err);
+          } catch (cbErr) {
+            cur.reject(cbErr instanceof Error ? cbErr : new Error(String(cbErr)));
+          }
+        }
       } else if (msg.event === 'result' && msg.ok) {
         this.active = null;
         cur.resolve(msg.data);
@@ -149,37 +223,43 @@ export class FramexSession {
     };
 
     child.stdout.on('data', (chunk: Buffer) => {
-      this.stdoutBuf += chunk.toString('utf8');
-      let nl = this.stdoutBuf.indexOf('\n');
-      while (nl >= 0) {
-        const line = this.stdoutBuf.slice(0, nl);
-        this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+      if (this.child !== child) return;
+      stdoutBuf += stdoutDec.write(chunk);
+      let nl = stdoutBuf.indexOf('\n');
+      while (nl >= 0 && this.child === child) {
+        const line = stdoutBuf.slice(0, nl);
+        stdoutBuf = stdoutBuf.slice(nl + 1);
         handleLine(line);
-        nl = this.stdoutBuf.indexOf('\n');
+        nl = stdoutBuf.indexOf('\n');
       }
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
-      this.stderrBuf += chunk.toString('utf8');
+      if (this.child !== child) return;
+      stderrBuf = appendBoundedStderr(stderrBuf, stderrDec.write(chunk));
     });
 
     child.on('error', (err) => {
+      if (this.child !== child) return;
+      this.child = null;
       const cur = this.active;
       this.active = null;
-      this.child = null;
       cur?.reject(new FramexError('SPAWN_ERROR', `Failed to start framex native engine session: ${err.message}`));
     });
 
     child.on('close', (code) => {
-      if (this.stdoutBuf.trim()) handleLine(this.stdoutBuf);
+      if (this.child !== child) return;
+      stdoutBuf += stdoutDec.end();
+      stderrBuf = appendBoundedStderr(stderrBuf, stderrDec.end());
+      if (stdoutBuf.trim()) handleLine(stdoutBuf);
+      this.child = null;
       const cur = this.active;
       this.active = null;
-      if (this.child === child) this.child = null;
       if (cur) {
         cur.reject(
           new FramexError(
             'SESSION_CLOSED',
-            `framex native engine session exited with code ${code}${this.stderrBuf ? `: ${this.stderrBuf.trim()}` : ''}`,
+            `framex native engine session exited with code ${code}${stderrBuf ? `: ${stderrBuf.trim()}` : ''}`,
           ),
         );
       }
@@ -203,7 +283,7 @@ export class FramexSession {
       return new Promise<T>((resolve, reject) => {
         this.active = { resolve, reject, onProgress: opts.onProgress };
         child.stdin.write(frame, (err) => {
-          if (err && this.active) {
+          if (err && this.child === child && this.active) {
             const cur = this.active;
             this.active = null;
             cur.reject(new FramexError('SESSION_WRITE_ERROR', `Failed writing session request: ${err.message}`));
@@ -227,6 +307,11 @@ export class FramexSession {
   async close(): Promise<void> {
     const child = this.child;
     this.child = null;
+    if (this.active) {
+      const cur = this.active;
+      this.active = null;
+      cur.reject(new FramexError('SESSION_CLOSED', 'FramexSession closed while request was active'));
+    }
     if (!child) return;
     await new Promise<void>((resolve) => {
       let done = false;
@@ -236,6 +321,10 @@ export class FramexSession {
           resolve();
         }
       };
+      if (child.exitCode !== null) {
+        finish();
+        return;
+      }
       child.once('close', finish);
       try {
         child.stdin.end();
@@ -244,8 +333,11 @@ export class FramexSession {
       }
       setTimeout(() => {
         if (!done) {
-          child.kill();
-          finish();
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            finish();
+          }
         }
       }, 2000).unref();
     });
@@ -273,9 +365,12 @@ export async function _invokeEngine<T>(
 
   return new Promise<T>((resolve, reject) => {
     const child = spawn(bin, ['--sdk-ipc'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    trackChild(child);
     let stdoutBuf = '';
     let stderrBuf = '';
     let settled = false;
+    const stdoutDec = new StringDecoder('utf8');
+    const stderrDec = new StringDecoder('utf8');
 
     const handleLine = (line: string) => {
       const trimmed = line.trim();
@@ -287,12 +382,24 @@ export async function _invokeEngine<T>(
         return;
       }
       if (msg.event === 'progress') {
-        opts.onProgress?.({
-          done: msg.done,
-          total: msg.total,
-          fps: msg.fps,
-          backend: msg.backend,
-        });
+        try {
+          opts.onProgress?.({
+            done: msg.done,
+            total: msg.total,
+            fps: msg.fps,
+            backend: msg.backend,
+          });
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            try {
+              child.kill();
+            } catch {
+              // ignore
+            }
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        }
       } else if (msg.event === 'result' && msg.ok) {
         settled = true;
         resolve(msg.data as T);
@@ -303,7 +410,7 @@ export async function _invokeEngine<T>(
     };
 
     child.stdout.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8');
+      stdoutBuf += stdoutDec.write(chunk);
       let nl = stdoutBuf.indexOf('\n');
       while (nl >= 0) {
         const line = stdoutBuf.slice(0, nl);
@@ -314,7 +421,7 @@ export async function _invokeEngine<T>(
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrBuf += chunk.toString('utf8');
+      stderrBuf = appendBoundedStderr(stderrBuf, stderrDec.write(chunk));
     });
 
     child.on('error', (err) => {
@@ -325,6 +432,8 @@ export async function _invokeEngine<T>(
     });
 
     child.on('close', (code) => {
+      stdoutBuf += stdoutDec.end();
+      stderrBuf = appendBoundedStderr(stderrBuf, stderrDec.end());
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
       if (!settled) {
         settled = true;
@@ -365,10 +474,13 @@ export async function _startPreview(
 
   return new Promise<PreviewHandle>((resolve, reject) => {
     const child = spawn(bin, ['--sdk-ipc'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    trackChild(child);
     let stdoutBuf = '';
     let stderrBuf = '';
     let readySettled = false;
     let closed = false;
+    const stdoutDec = new StringDecoder('utf8');
+    const stderrDec = new StringDecoder('utf8');
 
     const closePromise = new Promise<void>((resClose) => {
       child.once('close', () => {
@@ -451,7 +563,7 @@ export async function _startPreview(
     };
 
     child.stdout.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8');
+      stdoutBuf += stdoutDec.write(chunk);
       let nl = stdoutBuf.indexOf('\n');
       while (nl >= 0) {
         const line = stdoutBuf.slice(0, nl);
@@ -462,7 +574,7 @@ export async function _startPreview(
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrBuf += chunk.toString('utf8');
+      stderrBuf = appendBoundedStderr(stderrBuf, stderrDec.write(chunk));
     });
 
     child.on('error', (err) => {
@@ -473,6 +585,8 @@ export async function _startPreview(
     });
 
     child.on('close', (code) => {
+      stdoutBuf += stdoutDec.end();
+      stderrBuf = appendBoundedStderr(stderrBuf, stderrDec.end());
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
       if (!readySettled) {
         readySettled = true;
