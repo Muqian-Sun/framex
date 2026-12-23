@@ -21,8 +21,8 @@ jobs:
             os: macos-15
             ext: ""
           - target: linux-x86_64
-            py_plat: manylinux_2_28_x86_64
-            os: ubuntu-24.04
+            py_plat: manylinux_2_35_x86_64
+            os: ubuntu-22.04
             ext: ""
           - target: windows-x86_64
             py_plat: win_amd64
@@ -39,20 +39,48 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install FFmpeg 8 & pkg-config (macOS)
+      - name: Cache lean FFmpeg 8.0.1 (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/framex-ffmpeg8
+          key: framex-lean-ffmpeg-8.0.1-macos-arm64-v1
+
+      - name: Build lean FFmpeg 8.0.1 & install codec deps (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install ffmpeg@8 pkg-config
-          FF8_PREFIX="$(brew --prefix ffmpeg@8)"
-          echo "$FF8_PREFIX/bin" >> $GITHUB_PATH
-          echo "PKG_CONFIG_PATH=$FF8_PREFIX/lib/pkgconfig" >> $GITHUB_ENV
-          echo "RUSTFLAGS=-L native=$FF8_PREFIX/lib -C link-arg=-Wl,-rpath,$FF8_PREFIX/lib" >> $GITHUB_ENV
+          brew install pkg-config x264 x265 libvpx opus
+          if [ ! -f /tmp/framex-ffmpeg8/lib/pkgconfig/libavcodec.pc ]; then
+            FF_SRC="/tmp/ff8-src"
+            rm -rf "$FF_SRC" /tmp/framex-ffmpeg8
+            mkdir -p "$FF_SRC"
+            curl -fsSL https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz -o /tmp/ffmpeg-8.0.1.tar.xz
+            tar -xJf /tmp/ffmpeg-8.0.1.tar.xz --strip-components=1 -C "$FF_SRC"
+            (
+              cd "$FF_SRC"
+              ./configure \
+                --prefix=/tmp/framex-ffmpeg8 \
+                --enable-gpl --enable-shared --disable-static \
+                --disable-programs --disable-doc --disable-autodetect \
+                --disable-filters --disable-devices \
+                --enable-avfilter --enable-avdevice \
+                --enable-videotoolbox --enable-audiotoolbox \
+                --enable-libx264 --enable-libx265 --enable-libvpx --enable-libopus \
+                --enable-zlib --enable-bzlib --enable-iconv --enable-lzma
+              make -j"$(sysctl -n hw.ncpu)"
+              make install
+            )
+            rm -rf "$FF_SRC" /tmp/ffmpeg-8.0.1.tar.xz
+          fi
+          echo "PKG_CONFIG_PATH=/tmp/framex-ffmpeg8/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=/tmp/framex-ffmpeg8/lib" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=/tmp/framex-ffmpeg8/lib -C link-arg=-Wl,-dead_strip_dylibs -C link-arg=-Wl,-rpath,@loader_path" >> "$GITHUB_ENV"
 
       - name: Install FFmpeg 8.1 shared dev & system deps (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config clang libclang-dev libvulkan1 libfreetype-dev libfontconfig1-dev libegl-dev libgl-dev libgles-dev libwayland-dev fonts-noto-cjk
+          sudo apt-get install -y pkg-config clang libclang-dev libvulkan1 libfreetype-dev libfontconfig1-dev libegl-dev libgl-dev libgles-dev libwayland-dev fonts-noto-cjk patchelf
           curl -sL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
           sudo mkdir -p /opt/ffmpeg8
           sudo tar -xJf /tmp/ff8.tar.xz --strip-components=1 -C /opt/ffmpeg8
@@ -60,7 +88,7 @@ jobs:
           echo "/opt/ffmpeg8/bin" >> $GITHUB_PATH
           echo "PKG_CONFIG_PATH=/opt/ffmpeg8/lib/pkgconfig" >> $GITHUB_ENV
           echo "LD_LIBRARY_PATH=/opt/ffmpeg8/lib" >> $GITHUB_ENV
-          echo "RUSTFLAGS=-C link-arg=-Wl,--as-needed -C link-arg=-Wl,-rpath,/opt/ffmpeg8/lib" >> $GITHUB_ENV
+          echo 'RUSTFLAGS=-C link-arg=-Wl,--as-needed -C link-arg=-Wl,-rpath,$ORIGIN' >> "$GITHUB_ENV"
 
       - name: Install FFmpeg 8.1 shared dev (Windows)
         if: runner.os == 'Windows'
@@ -85,21 +113,23 @@ jobs:
           cargo test --workspace
           cargo build --release -p framex-runtime
 
-      - name: Stage encapsulated native engine inside SDKs (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p sdks/python/src/framex/bin sdks/typescript/bin
-          cp target/release/framex-runtime sdks/python/src/framex/bin/
-          cp target/release/framex-runtime sdks/typescript/bin/
-          chmod +x sdks/python/src/framex/bin/framex-runtime sdks/typescript/bin/framex-runtime
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
-      - name: Stage encapsulated native engine inside SDKs (Windows)
+      - name: Stage encapsulated native engine & FFmpeg libraries (macOS)
+        if: runner.os == 'macOS'
+        run: python scripts/bundle_runtime.py --binary target/release/framex-runtime --ffmpeg-lib-dir /tmp/framex-ffmpeg8/lib --dest sdks/python/src/framex/bin sdks/typescript/bin
+
+      - name: Stage encapsulated native engine & FFmpeg libraries (Linux)
+        if: runner.os == 'Linux'
+        run: python scripts/bundle_runtime.py --binary target/release/framex-runtime --ffmpeg-lib-dir /opt/ffmpeg8/lib --dest sdks/python/src/framex/bin sdks/typescript/bin
+
+      - name: Stage encapsulated native engine & FFmpeg libraries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path sdks\python\src\framex\bin, sdks\typescript\bin | Out-Null
-          Copy-Item target\release\framex-runtime.exe sdks\python\src\framex\bin\
-          Copy-Item target\release\framex-runtime.exe sdks\typescript\bin\
+        run: python scripts/bundle_runtime.py --binary target\release\framex-runtime.exe --ffmpeg-lib-dir C:\ffmpeg8\bin --dest sdks\python\src\framex\bin sdks\typescript\bin
 
       - name: Setup Node.js & build self-contained @framex/sdk tarball
         uses: actions/setup-node@v4
@@ -135,11 +165,6 @@ jobs:
           Move-Item -Force "..\..\release-artifacts\$pkg" "..\..\release-artifacts\framex-sdk-$ver-${{ matrix.target }}.tgz"
           if (-not (tar -tzf "..\..\release-artifacts\framex-sdk-$ver-${{ matrix.target }}.tgz" | Select-String -Quiet "package/bin/framex-runtime.exe")) { throw "Missing embedded framex-runtime.exe in tarball" }
 
-      - name: Setup Python & build self-contained framex wheel
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: Test & build framex wheel
         working-directory: sdks/python
         run: |
@@ -147,7 +172,51 @@ jobs:
           python -m pip install -e .
           python -W error -m unittest discover -s tests -v
           python -m build --wheel -C--build-option=--plat-name=${{ matrix.py_plat }} --outdir ../../release-artifacts
-          python ../../scripts/verify_wheel.py ../../release-artifacts
+
+      - name: Isolated no-FFmpeg smoke verification (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          restore_ff8() {
+            if [ -d /tmp/framex-ffmpeg8.disabled ] && [ ! -e /tmp/framex-ffmpeg8 ]; then
+              mv /tmp/framex-ffmpeg8.disabled /tmp/framex-ffmpeg8
+            fi
+          }
+          trap restore_ff8 EXIT
+          mv /tmp/framex-ffmpeg8 /tmp/framex-ffmpeg8.disabled
+          unset PKG_CONFIG_PATH DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
+          python scripts/verify_wheel.py release-artifacts
+          python scripts/verify_wheel.py --verify-tgz release-artifacts
+
+      - name: Isolated no-FFmpeg smoke verification (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          restore_ff8() {
+            if [ -d /opt/ffmpeg8.disabled ] && [ ! -e /opt/ffmpeg8 ]; then
+              sudo mv /opt/ffmpeg8.disabled /opt/ffmpeg8
+            fi
+          }
+          trap restore_ff8 EXIT
+          sudo mv /opt/ffmpeg8 /opt/ffmpeg8.disabled
+          unset LD_LIBRARY_PATH PKG_CONFIG_PATH
+          python scripts/verify_wheel.py release-artifacts
+          python scripts/verify_wheel.py --verify-tgz release-artifacts
+
+      - name: Isolated no-FFmpeg smoke verification (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and ($_ -notlike 'C:\ffmpeg8*') }) -join ';'
+          Rename-Item -Path "C:\ffmpeg8" -NewName "ffmpeg8.disabled"
+          try {
+            python scripts/verify_wheel.py release-artifacts
+            if ($LASTEXITCODE -ne 0) { throw "verify_wheel.py (.whl) failed with exit $LASTEXITCODE" }
+            python scripts/verify_wheel.py --verify-tgz release-artifacts
+            if ($LASTEXITCODE -ne 0) { throw "verify_wheel.py (--verify-tgz) failed with exit $LASTEXITCODE" }
+          } finally {
+            if ((Test-Path "C:\ffmpeg8.disabled") -and (-not (Test-Path "C:\ffmpeg8"))) {
+              Rename-Item -Path "C:\ffmpeg8.disabled" -NewName "ffmpeg8"
+            }
+          }
 
       - name: Verify zero standalone binary leak & list packaged SDKs
         run: python scripts/verify_wheel.py --verify-artifacts-dir release-artifacts
