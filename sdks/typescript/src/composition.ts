@@ -4,7 +4,14 @@
  */
 
 import path from 'node:path';
-import { FramexSession, _invokeEngine, _startPreview, type InvokeOptions } from './runtime.js';
+import {
+  FramexError,
+  FramexSession,
+  _invokeEngine,
+  _resolveEngineBinary,
+  _startPreview,
+  type InvokeOptions,
+} from './runtime.js';
 import {
   emitAudioVisualizerPreset,
   emitCaptionsPreset,
@@ -34,6 +41,8 @@ import type {
   CornerPinSpec,
   CornerRadiiSpec,
   Diagnostic,
+  DoctorCheckItem,
+  DoctorReport,
   DropShadowSpec,
   EasingSpec,
   Extrapolation,
@@ -47,6 +56,7 @@ import type {
   GridResult,
   HighlightedCode,
   HostProbeReport,
+  ImageDiffReport,
   ImageTileMode,
   LayerFilter,
   LayerNode,
@@ -83,6 +93,7 @@ import type {
   SourceRectSpec,
   SpringConfig,
   SpriteSheetSpec,
+  StillBytesResult,
   StillResult,
   StringOrAnim,
   StrokeCap,
@@ -1857,9 +1868,59 @@ export class SequenceBuilder {
 }
 
 export class Composition {
-  private readonly doc: SceneDocument;
+  private doc: SceneDocument;
   private readonly session?: FramexSession;
   private layerSeq = 0;
+
+  static fromSceneDocument(
+    doc: SceneDocument,
+    opts: { session?: FramexSession } = {},
+  ): Composition {
+    const cloned = structuredClone(doc);
+    cloned.fonts = cloned.fonts ?? [];
+    cloned.images = cloned.images ?? [];
+    cloned.image_sequences = cloned.image_sequences ?? [];
+    cloned.videos = cloned.videos ?? [];
+    cloned.lotties = cloned.lotties ?? [];
+    cloned.audio_tracks = cloned.audio_tracks ?? [];
+    cloned.layers = cloned.layers ?? [];
+
+    const maxLayerSeq = (nodes: LayerNode[]): number => {
+      let max = 0;
+      for (const node of nodes) {
+        if (typeof node.id === 'string') {
+          const m = /^layer_(\d+)$/.exec(node.id);
+          if (m) {
+            const parsed = Number.parseInt(m[1]!, 10);
+            if (Number.isFinite(parsed) && parsed > max) {
+              max = parsed;
+            }
+          }
+        }
+        if (node.matte?.layer) {
+          const nested = maxLayerSeq([node.matte.layer]);
+          if (nested > max) max = nested;
+        }
+        if (node.kind.type === 'group' || node.kind.type === 'layout') {
+          const nested = maxLayerSeq(node.kind.children ?? []);
+          if (nested > max) max = nested;
+        }
+      }
+      return max;
+    };
+
+    const comp = new Composition({
+      id: cloned.id,
+      width: cloned.width,
+      height: cloned.height,
+      fps: cloned.fps,
+      totalFrames: cloned.total_frames,
+      session: opts.session,
+    });
+    comp.doc = cloned;
+    comp.layerSeq = maxLayerSeq(cloned.layers);
+    return comp;
+  }
 
   constructor(spec: {
     id: string;
@@ -2326,11 +2387,20 @@ export class Composition {
     return this.doc;
   }
 
-  async validate(opts: InvokeOptions = {}): Promise<{ valid: boolean; diagnostics: Diagnostic[] }> {
-    return _invokeEngine(
-      { op: 'validate', scene: this.doc },
-      { session: opts.session ?? this.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
-    );
+  async validate(
+    opts: InvokeOptions & { throwOnError?: boolean } = {},
+  ): Promise<{ valid: boolean; diagnostics: Diagnostic[] }> {
+    try {
+      return await _invokeEngine<{ valid: boolean; diagnostics: Diagnostic[] }>(
+        { op: 'validate', scene: this.doc },
+        { session: opts.session ?? this.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
+      );
+    } catch (err) {
+      if (opts.throwOnError === false && err instanceof FramexError && err.code === 'VALIDATION_FAILED') {
+        return { valid: false, diagnostics: err.diagnostics };
+      }
+      throw err;
+    }
   }
 
   /** Measures text metrics using Skia shaping + fonts registered on this composition. */
@@ -2377,6 +2447,26 @@ export class Composition {
       },
       { session: opts.session ?? this.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
     );
+  }
+
+  /** Renders a single frame to in-memory PNG bytes without touching the filesystem. */
+  async stillBytes(
+    opts: { frame?: number; scale?: number; backend?: BackendPreference } & InvokeOptions = {},
+  ): Promise<StillBytesResult & { png: Uint8Array }> {
+    const res = await _invokeEngine<StillBytesResult>(
+      {
+        op: 'still_bytes',
+        scene: this.doc,
+        frame: opts.frame ?? 0,
+        scale: opts.scale ?? 1,
+        backend: opts.backend ?? 'auto',
+      },
+      { session: opts.session ?? this.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
+    );
+    return {
+      ...res,
+      png: Buffer.from(res.png_base64, 'base64'),
+    };
   }
 
   async grid(
@@ -2680,4 +2770,96 @@ export async function highlightCode(
     },
     { session: opts.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
   );
+}
+
+/** Returns the live JSON Schema Draft 2020-12 generated directly from the Rust IR definitions. */
+export async function sceneSchema(opts: InvokeOptions = {}): Promise<Record<string, unknown>> {
+  return _invokeEngine<Record<string, unknown>>({ op: 'schema' }, opts);
+}
+
+/** Compares two rendered images using IQA SSIM/PSNR and optional per-pixel difference heatmap output. */
+export async function compareImages(
+  pathA: string,
+  pathB: string,
+  opts: { diffOutputPath?: string; channelThreshold?: number } & InvokeOptions = {},
+): Promise<ImageDiffReport> {
+  return _invokeEngine<ImageDiffReport>(
+    {
+      op: 'compare_images',
+      path_a: path.resolve(pathA),
+      path_b: path.resolve(pathB),
+      diff_output_path: opts.diffOutputPath !== undefined ? path.resolve(opts.diffOutputPath) : null,
+      channel_threshold: opts.channelThreshold ?? 1,
+    },
+    { session: opts.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
+  );
+}
+
+/** Inspects native engine binary resolution, runtime probe, FFmpeg encoders, and GPU availability. */
+export async function doctor(opts: InvokeOptions = {}): Promise<DoctorReport> {
+  const checks: DoctorCheckItem[] = [];
+  let binaryPath: string | null = null;
+  try {
+    binaryPath = _resolveEngineBinary();
+    checks.push({ name: 'native_binary', ok: true, detail: binaryPath });
+  } catch (err) {
+    checks.push({
+      name: 'native_binary',
+      ok: false,
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  let report: HostProbeReport | null = null;
+  if (binaryPath !== null) {
+    try {
+      report = await probe(opts);
+      checks.push({
+        name: 'engine_probe',
+        ok: true,
+        detail: `engine=${report.engine_version}, protocol=${report.protocol_version}, backend=${report.gpu_backend}`,
+      });
+    } catch (err) {
+      checks.push({
+        name: 'engine_probe',
+        ok: false,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  } else {
+    checks.push({ name: 'engine_probe', ok: false, detail: 'skipped (missing native binary)' });
+  }
+
+  const ffmpegOk = (report?.media.available_video_encoders.length ?? 0) > 0;
+  checks.push({
+    name: 'ffmpeg_media',
+    ok: ffmpegOk,
+    detail: ffmpegOk
+      ? `encoders=${report!.media.available_video_encoders.slice(0, 6).join(',')}`
+      : 'no available video encoders reported',
+  });
+
+  if (report) {
+    checks.push({
+      name: 'gpu',
+      ok: report.gpu_available,
+      detail: report.gpu_device ? `${report.gpu_backend} (${report.gpu_device})` : report.gpu_backend,
+    });
+  }
+
+  return {
+    ok: binaryPath !== null && report !== null && ffmpegOk,
+    sdk_name: '@framex/sdk',
+    node_version: process.version,
+    platform: process.platform,
+    arch: process.arch,
+    binary_path: binaryPath,
+    engine_version: report?.engine_version ?? null,
+    protocol_version: report?.protocol_version ?? null,
+    gpu_available: report?.gpu_available ?? null,
+    gpu_backend: report?.gpu_backend ?? null,
+    gpu_device: report?.gpu_device ?? null,
+    ffmpeg_ok: ffmpegOk,
+    checks,
+  };
 }

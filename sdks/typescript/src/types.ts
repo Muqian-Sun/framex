@@ -935,3 +935,48 @@ export interface PreviewHandle extends PreviewReadyInfo {
   close(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
 }
+
+export interface StillBytesResult {
+  frame: number;
+  width: number;
+  height: number;
+  bytes: number;
+  png_base64: string;
+  backend: string;
+  fallback_reason: string | null;
+  elapsed_ms: number;
+}
+
+export interface ImageDiffReport {
+  width: number;
+  height: number;
+  identical: boolean;
+  ssim: number;
+  psnr_db: number | null;
+  max_channel_diff: number;
+  mean_abs_diff: number;
+  diff_pixel_ratio: number;
+  diff_output_path: string | null;
+}
+
+export interface DoctorCheckItem {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  sdk_name: string;
+  node_version: string;
+  platform: string;
+  arch: string;
+  binary_path: string | null;
+  engine_version: string | null;
+  protocol_version: number | null;
+  gpu_available: boolean | null;
+  gpu_backend: string | null;
+  gpu_device: string | null;
+  ffmpeg_ok: boolean;
+  checks: DoctorCheckItem[];
+}

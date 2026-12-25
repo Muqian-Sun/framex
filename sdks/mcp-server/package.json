@@ -1,0 +1,48 @@
+{
+  "name": "@framex/mcp-server",
+  "version": "0.3.0",
+  "description": "Official Model Context Protocol (MCP) server for the framex GPU/CPU Rust video rendering engine.",
+  "license": "GPL-3.0-or-later",
+  "keywords": ["mcp", "framex", "video", "rendering", "skia", "ffmpeg", "ai-agent"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Muqian-Sun/framex.git",
+    "directory": "sdks/mcp-server"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "framex-mcp": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "dependencies": {
+    "@framex/sdk": "file:../typescript",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
