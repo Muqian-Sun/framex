@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import math
@@ -1031,6 +1032,158 @@ class TestFramexPythonSdk(unittest.TestCase):
                 with prev_comp.preview(host="127.0.0.1", port=0, scale=0.25, backend="cpu") as prev:
                     with urllib.request.urlopen(f"{prev.url}/api/meta", timeout=2.0) as resp:
                         self.assertEqual(resp.status, 200)
+
+    def test_m5b_schema_doctor_from_doc_validate_still_bytes_compare_async_and_templates(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="framex-py-m5b-") as td:
+            tmp = Path(td)
+            with FramexSession() as session:
+                # 1. Live scene_schema matches schemas/scene-document.schema.json
+                live_schema = framex.scene_schema(session=session)
+                self.assertEqual(live_schema.get("title"), "SceneDocument")
+                schema_file = Path(__file__).resolve().parents[3] / "schemas" / "scene-document.schema.json"
+                committed = json.loads(schema_file.read_text(encoding="utf-8"))
+                self.assertEqual(live_schema, committed)
+
+                # 2. doctor() checks native binary, probe, and ffmpeg encoders
+                doc_report = framex.doctor(session=session)
+                self.assertTrue(doc_report["ok"])
+                self.assertEqual(doc_report["engine_version"], "0.3.0")
+                self.assertTrue(doc_report["ffmpeg_ok"])
+                self.assertIsNotNone(doc_report["binary_path"])
+                self.assertTrue(any(c["name"] == "native_binary" and c["ok"] for c in doc_report["checks"]))
+
+                # 3. from_scene_document deep-clones and prevents layer_<n> collisions across nested trees
+                seed = Composition("SeedPy", 320, 180, 30, 30, background="#0F172A")
+                with seed.sequence(0, 30) as s:
+                    with s.group() as g:
+                        g.rect(id="layer_12", width=80, height=40, fill="#38BDF8")
+                raw_doc = seed.to_scene_document()
+
+                imported = Composition.from_scene_document(raw_doc, session=session)
+                with imported.sequence(0, 30) as s:
+                    s.circle(x=100, y=80, radius=20, fill="#A855F7")
+                imported_doc = imported.to_scene_document()
+                self.assertEqual(len(raw_doc["layers"]), 1)
+                self.assertEqual(len(imported_doc["layers"]), 2)
+                self.assertEqual(imported_doc["layers"][1]["id"], "layer_13")
+
+                # 4. validate(raise_on_error=False) returns dict diagnostics cleanly
+                bad = Composition("InvalidPy", 320, 180, 30, 10, session=session)
+                with bad.sequence(0, 10) as s:
+                    s.image(asset_id="missing_img", width=40, height=40)
+                with self.assertRaises(FramexError) as ctx_v:
+                    bad.validate()
+                self.assertEqual(ctx_v.exception.code, "VALIDATION_FAILED")
+
+                val_report = bad.validate(raise_on_error=False)
+                self.assertFalse(val_report["valid"])
+                self.assertGreater(len(val_report["diagnostics"]), 0)
+                self.assertIsInstance(val_report["diagnostics"][0], dict)
+                self.assertIn("code", val_report["diagnostics"][0])
+
+                # 5. still_bytes & compare_images (identical + diff + heatmap)
+                comp_a = Composition("PyDiffA", 320, 180, 30, 10, background="#0F172A", session=session)
+                with comp_a.sequence(0, 10) as s:
+                    s.rect(x=40, y=40, width=120, height=80, radius=12, fill="#38BDF8")
+                comp_b = Composition("PyDiffB", 320, 180, 30, 10, background="#0F172A", session=session)
+                with comp_b.sequence(0, 10) as s:
+                    s.rect(x=40, y=40, width=120, height=80, radius=12, fill="#F43F5E")
+
+                sb = comp_a.still_bytes(frame=0, scale=1.0, backend="cpu")
+                self.assertEqual(sb["width"], 320)
+                self.assertEqual(sb["height"], 180)
+                self.assertTrue(sb["png"].startswith(b"\x89PNG\r\n\x1a\n"))
+
+                png_a = tmp / "a.png"
+                png_b = tmp / "b.png"
+                diff_png = tmp / "diff.png"
+                comp_a.still(png_a, frame=0, backend="cpu")
+                comp_b.still(png_b, frame=0, backend="cpu")
+
+                same = framex.compare_images(png_a, png_a, session=session)
+                self.assertTrue(same["identical"])
+                self.assertGreaterEqual(same["ssim"], 0.9999)
+                self.assertIsNone(same["psnr_db"])
+
+                diff = framex.compare_images(png_a, png_b, diff_output_path=diff_png, session=session)
+                self.assertFalse(diff["identical"])
+                self.assertLess(diff["ssim"], 0.99)
+                self.assertIsNotNone(diff["psnr_db"])
+                self.assertGreater(diff["diff_pixel_ratio"], 0.0)
+                self.assertTrue(diff_png.exists())
+
+                # 6. All 5 templates list, validate, and render still_bytes
+                self.assertEqual(len(framex.list_templates()), 5)
+                templates = [
+                    framex.build_template(
+                        "explainer_slide",
+                        title="Framex M5-B",
+                        kicker="RELEASE",
+                        subtitle="Agent-native rendering SDK",
+                        bullets=["Live Schema", "In-Memory PNG", "AsyncIO"],
+                        footer="framex 0.3.0",
+                        session=session,
+                    ),
+                    framex.build_template(
+                        "code_walkthrough",
+                        code='comp = framex.explainer_slide(title="Hi")',
+                        language="py",
+                        title="Quickstart",
+                        highlight_lines=[1],
+                        session=session,
+                    ),
+                    framex.build_template(
+                        "metrics_dashboard",
+                        title="Render KPIs",
+                        kpis=[
+                            {"label": "FPS", "value": "142", "delta": "+18%"},
+                            {"label": "SSIM", "value": "0.999", "delta": "Exact"},
+                        ],
+                        chart={
+                            "type": "bar",
+                            "data": [{"label": "CPU", "value": 42}, {"label": "GPU", "value": 142}],
+                        },
+                        session=session,
+                    ),
+                    framex.build_template(
+                        "vertical_karaoke",
+                        title="Framex Captions",
+                        captions_text="1\n00:00:00,000 --> 00:00:02,000\nRender faster in Rust.\n",
+                        captions_format="srt",
+                        session=session,
+                    ),
+                    framex.build_template(
+                        "lower_third_overlay",
+                        name="Framex Studio",
+                        role="Rust + Skia Engine",
+                        badge="v0.3.0",
+                        session=session,
+                    ),
+                ]
+                for tpl in templates:
+                    self.assertTrue(tpl.validate()["valid"])
+                    tpl_sb = tpl.still_bytes(frame=10, scale=0.25, backend="cpu")
+                    self.assertGreater(len(tpl_sb["png"]), 100)
+
+            # 7. AsyncFramexSession + AsyncComposition + async helpers
+            async def _run_async_checks() -> None:
+                async with framex.AsyncFramexSession() as asess:
+                    ap = await framex.async_probe(session=asess)
+                    self.assertEqual(ap["engine_version"], "0.3.0")
+                    ad = await framex.async_doctor(session=asess)
+                    self.assertTrue(ad["ok"])
+                    asch = await framex.async_scene_schema(session=asess)
+                    self.assertEqual(asch.get("title"), "SceneDocument")
+
+                    acomp = framex.AsyncComposition("PyAsync", 320, 180, 30, 10, background="#0F172A", session=asess)
+                    with acomp.sequence(0, 10) as s:
+                        s.rect(x=20, y=20, width=120, height=80, radius=10, fill="#38BDF8")
+                    avr = await acomp.validate()
+                    self.assertTrue(avr["valid"])
+                    asb = await acomp.still_bytes(frame=0, scale=1.0, backend="cpu")
+                    self.assertTrue(asb["png"].startswith(b"\x89PNG\r\n\x1a\n"))
+
+            asyncio.run(_run_async_checks())
 
 
 if __name__ == "__main__":
