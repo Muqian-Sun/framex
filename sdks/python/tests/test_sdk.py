@@ -986,25 +986,30 @@ class TestFramexPythonSdk(unittest.TestCase):
                     probe(session=session, cancel_event=pre_ev)
                 self.assertEqual(ctx_pre.exception.code, "ABORTED")
 
-                heavy = Composition("PyM5ACancel", 640, 360, 30, 90, background="#0F172A", session=session)
-                with heavy.sequence(0, 90) as s:
-                    s.rect(x=20, y=20, width=200, height=120, fill="#38BDF8", blur=12)
+                heavy = Composition("PyM5ACancel", 960, 540, 30, 120, background="#0F172A", session=session).motion_blur(
+                    samples=6
+                )
+                with heavy.sequence(0, 120) as s:
+                    s.rect(
+                        x=anim.interpolate([0, 119], [20, 600]),
+                        y=40,
+                        width=300,
+                        height=200,
+                        fill="#38BDF8",
+                        blur=18,
+                    )
 
                 ev = threading.Event()
-                t = threading.Timer(0.01, ev.set)
-                t.start()
-                try:
-                    with self.assertRaises(FramexError) as ctx_abort:
-                        heavy.render(
-                            [{"path": str(tmp / "abort.mp4"), "codec": "h264", "encoder": "software", "preset": "slow"}],
-                            backend="cpu",
-                            workers=1,
-                            chunks=1,
-                            cancel_event=ev,
-                        )
-                    self.assertEqual(ctx_abort.exception.code, "ABORTED")
-                finally:
-                    t.cancel()
+                with self.assertRaises(FramexError) as ctx_abort:
+                    heavy.render(
+                        [{"path": str(tmp / "abort.mp4"), "codec": "h264", "encoder": "software", "preset": "slow"}],
+                        backend="cpu",
+                        workers=1,
+                        chunks=1,
+                        cancel_event=ev,
+                        on_progress=lambda _p: ev.set(),
+                    )
+                self.assertEqual(ctx_abort.exception.code, "ABORTED")
 
                 with self.assertRaises(FramexError) as ctx_to:
                     heavy.render(
@@ -1020,7 +1025,10 @@ class TestFramexPythonSdk(unittest.TestCase):
                 self.assertEqual(recovered["engine_version"], "0.3.0")
 
                 # 4. PreviewHandle.close() shuts down cleanly using X-Framex-Token
-                with heavy.preview(host="127.0.0.1", port=0, scale=0.25, backend="cpu") as prev:
+                prev_comp = Composition("PyM5APrev", 320, 180, 30, 10, background="#0F172A", session=session)
+                with prev_comp.sequence(0, 10) as s:
+                    s.rect(x=20, y=20, width=100, height=60, fill="#38BDF8")
+                with prev_comp.preview(host="127.0.0.1", port=0, scale=0.25, backend="cpu") as prev:
                     with urllib.request.urlopen(f"{prev.url}/api/meta", timeout=2.0) as resp:
                         self.assertEqual(resp.status, 200)
 

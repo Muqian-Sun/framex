@@ -1330,26 +1330,37 @@ test('m5a: fail-closed env path, parseColor clamp, AbortSignal/timeoutMs recover
     // 4. In-flight AbortSignal and timeoutMs cancel session call and session auto-recovers
     const heavyComp = new Composition({
       id: 'TsM5ACancel',
-      width: 640,
-      height: 360,
+      width: 960,
+      height: 540,
       fps: 30,
-      totalFrames: 90,
+      totalFrames: 120,
       background: '#0F172A',
       session,
-    }).sequence(0, 90, (s) => {
-      s.rect({ x: 20, y: 20, width: 200, height: 120, fill: '#38BDF8', blur: 12 });
-    });
+    })
+      .motionBlur({ samples: 6 })
+      .sequence(0, 120, (s) => {
+        s.rect({
+          x: anim.interpolate([0, 119], [20, 600]),
+          y: 40,
+          width: 300,
+          height: 200,
+          fill: '#38BDF8',
+          blur: 18,
+        });
+      });
 
     const ac2 = new AbortController();
-    setTimeout(() => ac2.abort(), 5);
     await assert.rejects(
-      heavyComp.render({
-        backend: 'cpu',
-        workers: 1,
-        chunks: 1,
-        signal: ac2.signal,
-        outputs: [{ path: path.join(tmp, 'aborted2.mp4'), codec: 'h264', encoder: { mode: 'software' }, preset: 'slow' }],
-      }),
+      heavyComp.render(
+        {
+          backend: 'cpu',
+          workers: 1,
+          chunks: 1,
+          signal: ac2.signal,
+          outputs: [{ path: path.join(tmp, 'aborted2.mp4'), codec: 'h264', encoder: { mode: 'software' }, preset: 'slow' }],
+        },
+        () => ac2.abort(),
+      ),
       (err: unknown) => err instanceof FramexError && err.code === 'ABORTED',
     );
 
@@ -1368,7 +1379,18 @@ test('m5a: fail-closed env path, parseColor clamp, AbortSignal/timeoutMs recover
     assert.equal(recovered.engine_version, '0.3.0');
 
     // 5. PreviewHandle.close() shuts down cleanly with X-Framex-Token
-    const prev = await heavyComp.preview({ host: '127.0.0.1', port: 0, scale: 0.25, backend: 'cpu' });
+    const prevComp = new Composition({
+      id: 'TsM5APrev',
+      width: 320,
+      height: 180,
+      fps: 30,
+      totalFrames: 10,
+      background: '#0F172A',
+      session,
+    }).sequence(0, 10, (s) => {
+      s.rect({ x: 20, y: 20, width: 100, height: 60, fill: '#38BDF8' });
+    });
+    const prev = await prevComp.preview({ host: '127.0.0.1', port: 0, scale: 0.25, backend: 'cpu' });
     const metaResp = await fetch(`${prev.url}/api/meta`);
     assert.equal(metaResp.status, 200);
     await prev.close();

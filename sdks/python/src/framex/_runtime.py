@@ -191,26 +191,32 @@ def _start_watchdog(
     done_ev: threading.Event,
     timeout: float | None,
     cancel_event: threading.Event | None,
-) -> tuple[dict[str, str | None], threading.Thread | None]:
+) -> tuple[dict[str, str | None], float | None, threading.Thread | None]:
     reason: dict[str, str | None] = {"kind": None}
-    if timeout is None and cancel_event is None:
-        return reason, None
     deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+    if deadline is None and cancel_event is None:
+        return reason, None, None
 
     def _watch() -> None:
-        while not done_ev.wait(0.05):
+        while not done_ev.is_set():
             if cancel_event is not None and cancel_event.is_set():
                 reason["kind"] = "ABORTED"
                 _terminate_for_cancel(proc)
                 return
-            if deadline is not None and time.monotonic() >= deadline:
-                reason["kind"] = "TIMEOUT"
-                _terminate_for_cancel(proc)
+            wait_sec = 0.005
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    reason["kind"] = "TIMEOUT"
+                    _terminate_for_cancel(proc)
+                    return
+                wait_sec = remaining if cancel_event is None else min(0.005, remaining)
+            if done_ev.wait(wait_sec):
                 return
 
     th = threading.Thread(target=_watch, daemon=True)
     th.start()
-    return reason, th
+    return reason, deadline, th
 
 
 def _raise_if_cancelled(reason: dict[str, str | None], timeout: float | None) -> None:
@@ -330,7 +336,7 @@ class FramexSession:
                 raise FramexError("SESSION_WRITE_ERROR", f"failed writing to framex session: {exc}") from exc
 
             done_ev = threading.Event()
-            reason, watchdog = _start_watchdog(proc, done_ev, timeout, cancel_event)
+            reason, deadline, watchdog = _start_watchdog(proc, done_ev, timeout, cancel_event)
             try:
                 while True:
                     try:
@@ -355,9 +361,18 @@ class FramexSession:
                             + (f": {stderr_text}" if stderr_text else ""),
                         )
                     kind, data = _parse_event_line(raw_line, on_progress)
-                    if kind == "result":
+                    if kind == "progress":
+                        if cancel_event is not None and cancel_event.is_set():
+                            reason["kind"] = "ABORTED"
+                            self._reset_locked()
+                            _raise_if_cancelled(reason, timeout)
+                        if deadline is not None and time.monotonic() >= deadline:
+                            reason["kind"] = "TIMEOUT"
+                            self._reset_locked()
+                            _raise_if_cancelled(reason, timeout)
+                    elif kind == "result":
                         return data
-                    if kind == "error":
+                    elif kind == "error":
                         raise data
             except FramexError:
                 raise
@@ -476,12 +491,21 @@ def _invoke_engine(
             pass
 
         done_ev = threading.Event()
-        reason, watchdog = _start_watchdog(proc, done_ev, timeout, cancel_event)
+        reason, deadline, watchdog = _start_watchdog(proc, done_ev, timeout, cancel_event)
         try:
             try:
                 for raw_line in proc.stdout:
                     kind, data = _parse_event_line(raw_line, on_progress)
-                    if kind == "result":
+                    if kind == "progress":
+                        if cancel_event is not None and cancel_event.is_set():
+                            reason["kind"] = "ABORTED"
+                            _terminate_for_cancel(proc)
+                            break
+                        if deadline is not None and time.monotonic() >= deadline:
+                            reason["kind"] = "TIMEOUT"
+                            _terminate_for_cancel(proc)
+                            break
+                    elif kind == "result":
                         result_data = data
                     elif kind == "error":
                         error_obj = data
