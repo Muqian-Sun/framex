@@ -68,47 +68,41 @@
 
 ## Installation
 
-Prebuilt self-contained packages (bundling the native `framex-runtime` engine inside each SDK) are published on [GitHub Releases (`v0.2.0`)](https://github.com/Muqian-Sun/framex/releases/tag/v0.2.0) alongside `SHA256SUMS.txt`.
+Prebuilt self-contained packages (bundling the native `framex-runtime` engine and FFmpeg 8 shared libraries inside each SDK) are published on [GitHub Releases (`v0.3.0`)](https://github.com/Muqian-Sun/framex/releases/tag/v0.3.0) alongside `SHA256SUMS.txt`.
 
 ### Prerequisites
 
 1. **Runtime**: **Python `>= 3.10`** or **Node.js `>= 20`** (tested on Node 22 in CI).
-2. **FFmpeg 8 shared libraries**: The embedded native binary dynamically links FFmpeg 8 (`libavcodec.62`, `libavformat.62`, `libavutil.60`, `libswscale.9`, `libswresample.6`). Ensure FFmpeg 8 shared libraries are available on your system:
-
-| OS | Setup Command / Requirement |
-| --- | --- |
-| **macOS** | `brew install ffmpeg@8` |
-| **Linux (`x86_64`)** | Install an FFmpeg 8.1 GPL shared build (e.g. [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) `ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz` on `LD_LIBRARY_PATH`), plus `fonts-noto-cjk` for CJK text on headless servers |
-| **Windows (`x86_64`)** | Install an FFmpeg 8.1 GPL shared build (e.g. [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) `ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip`) and add its `bin\` directory to `PATH` |
+2. **FFmpeg 8 shared libraries (no manual install required for end users in `v0.3.0+`)**: Prebuilt `v0.3.0` wheels and tarballs are fully self-contained and bundle the required FFmpeg 8 shared libraries inside each package (`v0.2.0` required host-installed FFmpeg 8). Manual FFmpeg 8 dev libraries are only needed when [building from source](#building-from-source). On headless Linux servers, installing `fonts-noto-cjk` is recommended for CJK text rendering.
 
 ### Python SDK (`framex`)
 
-Install the prebuilt wheel matching your OS and architecture from [Release `v0.2.0`](https://github.com/Muqian-Sun/framex/releases/tag/v0.2.0):
+Install the prebuilt wheel matching your OS and architecture from [Release `v0.3.0`](https://github.com/Muqian-Sun/framex/releases/tag/v0.3.0):
 
 ```bash
 # macOS (Apple Silicon arm64)
-pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-macosx_11_0_arm64.whl
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-0.3.0-py3-none-macosx_11_0_arm64.whl
 
 # Linux (x86_64)
-pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-manylinux_2_28_x86_64.whl
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-0.3.0-py3-none-manylinux_2_35_x86_64.whl
 
 # Windows (x86_64)
-pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-win_amd64.whl
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-0.3.0-py3-none-win_amd64.whl
 ```
 
 ### TypeScript SDK (`@framex/sdk`)
 
-Install the prebuilt tarball matching your OS and architecture from [Release `v0.2.0`](https://github.com/Muqian-Sun/framex/releases/tag/v0.2.0):
+Install the prebuilt tarball matching your OS and architecture from [Release `v0.3.0`](https://github.com/Muqian-Sun/framex/releases/tag/v0.3.0):
 
 ```bash
 # macOS (Apple Silicon arm64)
-npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-macos-arm64.tgz
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-sdk-0.3.0-macos-arm64.tgz
 
 # Linux (x86_64)
-npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-linux-x86_64.tgz
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-sdk-0.3.0-linux-x86_64.tgz
 
 # Windows (x86_64)
-npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-windows-x86_64.tgz
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-sdk-0.3.0-windows-x86_64.tgz
 ```
 
 > **Note:** macOS Intel (`x86_64`) and Linux `arm64` are supported by [building from source](#building-from-source).
@@ -296,7 +290,7 @@ with comp.preview(open=True) as studio:
 
 ### Host Platforms
 
-| Platform | GPU Raster Backends | Hardware Encoders / Decoders | Prebuilt Release (`v0.2.0`) |
+| Platform | GPU Raster Backends | Hardware Encoders / Decoders | Prebuilt Release (`v0.3.0`) |
 | --- | --- | --- | --- |
 | **macOS Apple Silicon (`arm64`)** | Metal → CPU | VideoToolbox (`h264`, `hevc`) / HW decode | `.whl` + `.tgz` |
 | **macOS Intel (`x86_64`)** | Metal → CPU | VideoToolbox / HW decode | Build from source |
@@ -427,11 +421,11 @@ Building from source is only required for contributors or unsupported prebuilt a
   export RUSTFLAGS="-L native=$FF8_PREFIX/lib -C link-arg=-Wl,-rpath,$FF8_PREFIX/lib"
   ```
 
-- **Linux (Ubuntu 24.04)**
+- **Linux (Ubuntu 22.04 / 24.04)**
   ```bash
   sudo apt-get update
   sudo apt-get install -y pkg-config clang libclang-dev libvulkan1 libfreetype-dev libfontconfig1-dev libegl-dev libgl-dev libgles-dev libwayland-dev fonts-noto-cjk
-  curl -sL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
+  curl -fsSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
   sudo mkdir -p /opt/ffmpeg8
   sudo tar -xJf /tmp/ff8.tar.xz --strip-components=1 -C /opt/ffmpeg8
   for pc in /opt/ffmpeg8/lib/pkgconfig/*.pc; do sudo sed -i 's|^prefix=.*|prefix=/opt/ffmpeg8|' "$pc"; done
@@ -478,6 +472,6 @@ python -W error -m unittest discover -s tests -v
 
 ## Contributing and License
 
-Issues and pull requests are welcome. Before opening a PR, run the Rust workspace tests, TypeScript SDK test suite, and Python SDK unit tests (CI validates all three on macOS Apple Silicon, Ubuntu 24.04 headless, and Windows MSVC).
+Issues and pull requests are welcome. Before opening a PR, run the Rust workspace tests, TypeScript SDK test suite, and Python SDK unit tests (CI validates all three on macOS Apple Silicon, Ubuntu 22.04 headless, and Windows MSVC).
 
-Licensed under the **GNU General Public License v3.0 or later** — see [LICENSE](./LICENSE).
+Licensed under the **GNU General Public License v3.0 or later** — see [LICENSE](./LICENSE) and third-party / FFmpeg notices in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).

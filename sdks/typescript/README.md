@@ -9,35 +9,32 @@
 [![ESM](https://img.shields.io/badge/module-ESM-F59E0B)](https://github.com/Muqian-Sun/framex/blob/main/sdks/typescript/package.json)
 [![License: GPL v3+](https://img.shields.io/github/license/Muqian-Sun/framex?color=22C55E)](https://github.com/Muqian-Sun/framex/blob/main/LICENSE)
 
-[Documentation](https://github.com/Muqian-Sun/framex/blob/main/README.md) · [中文文档](https://github.com/Muqian-Sun/framex/blob/main/README.zh-CN.md) · [Releases](https://github.com/Muqian-Sun/framex/releases/tag/v0.2.0)
+[Documentation](https://github.com/Muqian-Sun/framex/blob/main/README.md) · [中文文档](https://github.com/Muqian-Sun/framex/blob/main/README.zh-CN.md) · [Releases](https://github.com/Muqian-Sun/framex/releases/tag/v0.3.0)
 
 </div>
 
 ---
 
-Each platform tarball embeds the self-contained native `framex-runtime` engine binary directly inside `@framex/sdk` and exposes a strict ESM TypeScript API without leaking raw binary paths, CLI flags, or IPC wire details.
+Each platform tarball embeds the self-contained native `framex-runtime` engine binary and FFmpeg 8 shared libraries directly inside `@framex/sdk` and exposes a strict ESM TypeScript API without leaking raw binary paths, CLI flags, or IPC wire details.
 
 ## Installation
 
 ### Prerequisites
 
 - **Node.js `>= 20`** (tested on Node 22 in CI; `@msgpack/msgpack` is installed automatically)
-- **FFmpeg 8 shared libraries** available on your system:
-  - **macOS**: `brew install ffmpeg@8`
-  - **Linux (`x86_64`)**: FFmpeg 8.1 GPL shared build (e.g. [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) `ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz` on `LD_LIBRARY_PATH`), plus `fonts-noto-cjk` for CJK text on headless servers
-  - **Windows (`x86_64`)**: FFmpeg 8.1 GPL shared build DLLs (e.g. [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) `ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip` `bin\`) on `PATH`
+- **FFmpeg 8 shared libraries (bundled in `v0.3.0+`)**: Prebuilt `v0.3.0` tarballs already embed the required FFmpeg 8 shared libraries (end users do not need a separate FFmpeg install; `v0.2.0` required host-installed FFmpeg 8). Manual FFmpeg 8 dev libraries are only needed when building from source, and `fonts-noto-cjk` is recommended on headless Linux servers for CJK text.
 
-### Install Prebuilt Tarball (`v0.2.0`)
+### Install Prebuilt Tarball (`v0.3.0`)
 
 ```bash
 # macOS (Apple Silicon arm64)
-npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-macos-arm64.tgz
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-sdk-0.3.0-macos-arm64.tgz
 
 # Linux (x86_64)
-npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-linux-x86_64.tgz
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-sdk-0.3.0-linux-x86_64.tgz
 
 # Windows (x86_64)
-npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-windows-x86_64.tgz
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-sdk-0.3.0-windows-x86_64.tgz
 ```
 
 For unsupported architectures (macOS Intel `x86_64`, Linux `arm64`) or local development, see [Building from Source](https://github.com/Muqian-Sun/framex/blob/main/README.md#building-from-source).
@@ -143,4 +140,4 @@ npm test
 
 ## License
 
-Licensed under the **GNU General Public License v3.0 or later** — see [LICENSE](https://github.com/Muqian-Sun/framex/blob/main/LICENSE).
+Licensed under the **GNU General Public License v3.0 or later** — see [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).

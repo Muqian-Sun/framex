@@ -21,7 +21,7 @@ jobs:
             os: macos-15
             artifact: framex-runtime-macos-arm64
           - name: Linux Headless (No GPU Pure CPU + x264)
-            os: ubuntu-24.04
+            os: ubuntu-22.04
             artifact: framex-runtime-linux-x86_64
           - name: Windows (MSVC + Vulkan/CPU fallback)
             os: windows-latest
@@ -29,7 +29,7 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -51,7 +51,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config clang libclang-dev libvulkan1 libfreetype-dev libfontconfig1-dev libegl-dev libgl-dev libgles-dev libwayland-dev fonts-noto-cjk
-          curl -sL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
+          curl -fsSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
           sudo mkdir -p /opt/ffmpeg8
           sudo tar -xJf /tmp/ff8.tar.xz --strip-components=1 -C /opt/ffmpeg8
           for pc in /opt/ffmpeg8/lib/pkgconfig/*.pc; do sudo sed -i 's|^prefix=.*|prefix=/opt/ffmpeg8|' "$pc"; done
@@ -92,7 +92,7 @@ jobs:
         run: ldd target/release/framex-runtime
 
       - name: Setup Node.js & test TypeScript SDK
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -105,7 +105,7 @@ jobs:
           npm test
 
       - name: Setup Python & test Python SDK
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -117,7 +117,7 @@ jobs:
           python ../../scripts/ci_bench.py
 
       - name: Upload framex-runtime binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: |

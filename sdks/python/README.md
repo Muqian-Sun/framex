@@ -9,35 +9,32 @@
 [![Typing: Typed](https://img.shields.io/badge/typing-py.typed-22C55E)](https://github.com/Muqian-Sun/framex/blob/main/sdks/python/src/framex/py.typed)
 [![License: GPL v3+](https://img.shields.io/github/license/Muqian-Sun/framex?color=22C55E)](https://github.com/Muqian-Sun/framex/blob/main/LICENSE)
 
-[Documentation](https://github.com/Muqian-Sun/framex/blob/main/README.md) · [中文文档](https://github.com/Muqian-Sun/framex/blob/main/README.zh-CN.md) · [Releases](https://github.com/Muqian-Sun/framex/releases/tag/v0.2.0)
+[Documentation](https://github.com/Muqian-Sun/framex/blob/main/README.md) · [中文文档](https://github.com/Muqian-Sun/framex/blob/main/README.zh-CN.md) · [Releases](https://github.com/Muqian-Sun/framex/releases/tag/v0.3.0)
 
 </div>
 
 ---
 
-Each platform wheel embeds the self-contained native `framex-runtime` engine binary directly inside the package and exposes a clean, typed Python API without leaking raw binary paths, CLI flags, or IPC wire details.
+Each platform wheel embeds the self-contained native `framex-runtime` engine binary and FFmpeg 8 shared libraries directly inside the package and exposes a clean, typed Python API without leaking raw binary paths, CLI flags, or IPC wire details.
 
 ## Installation
 
 ### Prerequisites
 
 - **Python `>= 3.10`** (`msgpack>=1.0.8` is installed automatically)
-- **FFmpeg 8 shared libraries** available on your system:
-  - **macOS**: `brew install ffmpeg@8`
-  - **Linux (`x86_64`)**: FFmpeg 8.1 GPL shared build (e.g. [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) `ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz` on `LD_LIBRARY_PATH`), plus `fonts-noto-cjk` for CJK text on headless servers
-  - **Windows (`x86_64`)**: FFmpeg 8.1 GPL shared build DLLs (e.g. [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) `ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip` `bin\`) on `PATH`
+- **FFmpeg 8 shared libraries (bundled in `v0.3.0+`)**: Prebuilt `v0.3.0` wheels already embed the required FFmpeg 8 shared libraries (end users do not need a separate FFmpeg install; `v0.2.0` required host-installed FFmpeg 8). Manual FFmpeg 8 dev libraries are only needed when building from source, and `fonts-noto-cjk` is recommended on headless Linux servers for CJK text.
 
-### Install Prebuilt Wheel (`v0.2.0`)
+### Install Prebuilt Wheel (`v0.3.0`)
 
 ```bash
 # macOS (Apple Silicon arm64)
-pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-macosx_11_0_arm64.whl
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-0.3.0-py3-none-macosx_11_0_arm64.whl
 
 # Linux (x86_64)
-pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-manylinux_2_28_x86_64.whl
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-0.3.0-py3-none-manylinux_2_35_x86_64.whl
 
 # Windows (x86_64)
-pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-win_amd64.whl
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-0.3.0-py3-none-win_amd64.whl
 ```
 
 For unsupported architectures (macOS Intel `x86_64`, Linux `arm64`) or local development, see [Building from Source](https://github.com/Muqian-Sun/framex/blob/main/README.md#building-from-source) and install in editable mode with `python -m pip install -e .`.
@@ -124,4 +121,4 @@ python -W error -m unittest discover -s tests -v
 
 ## License
 
-Licensed under the **GNU General Public License v3.0 or later** — see [LICENSE](https://github.com/Muqian-Sun/framex/blob/main/LICENSE).
+Licensed under the **GNU General Public License v3.0 or later** — see [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).

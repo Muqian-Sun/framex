@@ -242,6 +242,21 @@ def _read_linux_rpath(elf_path: Path) -> str | None:
     return None
 
 
+def _check_linux_max_glibc(elf_path: Path, max_ver: tuple[int, int] = (2, 35)) -> None:
+    out = _run(["readelf", "--version-info", str(elf_path)])
+    too_new: list[tuple[int, int]] = []
+    for m in re.finditer(r"GLIBC_(\d+)\.(\d+)", out):
+        ver = (int(m.group(1)), int(m.group(2)))
+        if ver > max_ver and ver not in too_new:
+            too_new.append(ver)
+    if too_new:
+        fmt_bad = ", ".join(f"{a}.{b}" for a, b in sorted(too_new))
+        raise RuntimeError(
+            f"ELF {elf_path} requires GLIBC symbol versions [{fmt_bad}] exceeding "
+            f"manylinux_{max_ver[0]}_{max_ver[1]} ({max_ver[0]}.{max_ver[1]})"
+        )
+
+
 def _bundle_linux(binary: Path, dest_dirs: list[Path], ffmpeg_lib_dir: Path | None) -> None:
     if ffmpeg_lib_dir is None or not ffmpeg_lib_dir.is_dir():
         raise RuntimeError(f"Linux bundling requires valid --ffmpeg-lib-dir, got: {ffmpeg_lib_dir}")
@@ -294,6 +309,7 @@ def _bundle_linux(binary: Path, dest_dirs: list[Path], ffmpeg_lib_dir: Path | No
                 raise RuntimeError(f"Expected $ORIGIN RUNPATH on {elf}, got {rp!r}")
             if ff_dir.as_posix() in (rp or ""):
                 raise RuntimeError(f"Leaked FFmpeg build path in {elf} rpath: {rp}")
+            _check_linux_max_glibc(elf, max_ver=(2, 35))
 
         # Verify ldd resolution with clean LD_LIBRARY_PATH (cannot find FFmpeg from outside $ORIGIN)
         clean_env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
