@@ -99,13 +99,13 @@ with comp.preview(open=True) as studio:
 
 | Category | Public Symbols |
 | --- | --- |
-| **Session & Composition** | `FramexSession`, `Composition`, `SequenceBuilder`, `PreviewHandle` |
+| **Session & Composition** | `FramexSession`, `AsyncFramexSession`, `Composition`, `AsyncComposition`, `SequenceBuilder`, `PreviewHandle` |
 | **Layers & Auto-Layout** | `s.rect`, `s.circle`, `s.polygon`, `s.path`, `s.text`, `s.image`, `s.image_sequence`, `s.video`, `s.mesh_warp`, `s.lottie`, `s.group`, `s.flex`, `s.grid`, `s.sub_sequence` |
-| **Timeline & Transitions** | `comp.sequence`, `comp.series`, `comp.transition_series`, `Transition` (`none`, `fade`, `slide`, `wipe`, `flip`, `clock_wipe`, `zoom`) |
-| **Agent Presets & Math** | `s.captions`, `s.code_block`, `s.chart`, `s.audio_visualizer`, `heckbert_nice_ticks`, `monotone_cubic_svg_path` |
-| **Inspection & Output** | `probe`, `inspect_media`, `analyze_audio`, `parse_captions`, `highlight_code`, `measure_text`, `fit_text`, `comp.validate`, `comp.inspect_layout`, `comp.still`, `comp.grid`, `comp.render`, `comp.preview` |
+| **Timeline & Transitions** | `comp.sequence`, `comp.series`, `comp.transition_series`, `Composition.from_scene_document`, `Transition` (`none`, `fade`, `slide`, `wipe`, `flip`, `clock_wipe`, `zoom`) |
+| **Templates & Presets** | `explainer_slide`, `code_walkthrough`, `metrics_dashboard`, `vertical_karaoke`, `lower_third_overlay`, `list_templates`, `build_template`, `s.captions`, `s.code_block`, `s.chart`, `s.audio_visualizer`, `heckbert_nice_ticks`, `monotone_cubic_svg_path` |
+| **Inspection & Output** | `doctor`, `probe`, `scene_schema`, `compare_images`, `inspect_media`, `analyze_audio`, `parse_captions`, `highlight_code`, `measure_text`, `fit_text`, `comp.validate(raise_on_error=...)`, `comp.inspect_layout`, `comp.still`, `comp.still_bytes`, `comp.grid`, `comp.render`, `comp.preview` (+ `async_*` helpers) |
 | **Animation & Color** | `anim` (`constant`, `interpolate`, `spring`, `samples`, `color_keyframes`, `string_samples`), `Easing` (`linear`, `quad_*`, `cubic_*`, `expo_out`, `back_out`, `cubic_bezier`), `parse_color` |
-| **Errors & TypedDicts** | `FramexError`, `Diagnostic`, `RenderResult`, `HostProbeReport`, `MediaInfo`, `AudioAnalysisReport`, `ParsedCaptions`, `HighlightedCode`, `LayoutInspectResult`, `TextMetrics`, `FitTextResult`, `PreviewInfo` |
+| **Errors & TypedDicts** | `FramexError`, `Diagnostic`, `SceneDocument`, `LayerNode`, `RenderResult`, `HostProbeReport`, `DoctorReport`, `StillBytesResult`, `ImageDiffReport`, `MediaInfo`, `AudioAnalysisReport`, `ParsedCaptions`, `HighlightedCode`, `LayoutInspectResult`, `TextMetrics`, `FitTextResult`, `TemplateSummary`, `PreviewInfo` |
 
 ---
 

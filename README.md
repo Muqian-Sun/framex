@@ -52,13 +52,10 @@
   - Cross-platform ThorVG Lottie (`lottie`) with frame-level LRU cache; SVG path trimming (`trimStart` / `trimEnd` / `trimOffset`) & dash phase animation; Sprite Sheets, streaming LRU `imageSequence`, and animated GIF/WebP input decoding.
   - Shutter-angle Motion Blur (2–32 sub-samples), nested video PiP, and 48 kHz multi-track stereo audio mixing with dynamic volume envelopes, stereo `pan`, and real-time `biquad` lowpass/highpass filters.
 
-- **AI Agent Tooling & Zero-Bundler Studio**
-  - `inspectMedia`: in-process metadata inspection for video, audio, static images, SVG, and animated GIF/WebP.
-  - `analyzeAudio`: SIMD `realfft` per-frame RMS, peak, dBFS, logarithmic frequency bands, Spectral Flux onset detection, and BPM estimation.
-  - `parseCaptions` & `s.captions`: native `subtp` parser for SRT, WebVTT (including inline karaoke word timestamps), and Whisper JSON, rendered as karaoke, highlight pill, typewriter, or plain subtitles.
-  - `highlightCode` & `s.codeBlock`: pure-Rust `syntect` + `two-face` syntax highlighting across 100+ languages and 30+ themes with window chrome, focus lines, and reveal animations.
-  - `s.chart` & `s.audioVisualizer`: animated `bar`, `horizontal_bar`, `line`, `area`, `donut`, and `pie` charts (Heckbert nice ticks + Fritsch-Carlson monotone cubic splines), plus equalizer bars, mirror bars, waveform, and circular spectrum visualizers.
-  - `comp.preview()`: zero-bundler local Studio server streaming in-memory PNG frames with synced mixed WAV audio and a live `inspectLayout` bounding-box & overflow warning overlay.
+- **AI Agent Tooling, MCP & Zero-Bundler Studio**
+  - **Official MCP Server (`@framex/mcp-server`) & Agent Skill ([`skills/framex/SKILL.md`](./skills/framex/SKILL.md))**: 13 MCP tools (`framex_doctor`, `framex_scene_schema`, `framex_list_templates`, `framex_build_template`, `framex_validate_scene`, `framex_inspect_layout`, `framex_render_still` returning native MCP `image/png` blocks, `framex_compare_images` with SSIM/PSNR + diff heatmap, `framex_render_video`, and media/caption/code helpers).
+  - **Live Scene JSON Schema ([`schemas/scene-document.schema.json`](./schemas/scene-document.schema.json)) & 5 Production Templates**: Generated directly from Rust `framex-ir` (`sceneSchema` / `scene_schema`), plus `explainer_slide`, `code_walkthrough`, `metrics_dashboard`, `vertical_karaoke`, and `lower_third_overlay` (`buildTemplate` / `build_template`), `stillBytes` / `still_bytes` in-memory PNG output, `compareImages` / `compare_images`, `doctor`, `Composition.fromSceneDocument`, non-throwing `validate`, and Python `AsyncFramexSession` / `AsyncComposition`.
+  - `inspectMedia`, `analyzeAudio` (SIMD `realfft` + BPM), `parseCaptions` & `s.captions`, `highlightCode` & `s.codeBlock` (100+ languages), `s.chart` & `s.audioVisualizer`, and zero-bundler interactive `comp.preview()`.
 
 - **Dual-Track GPU/CPU Acceleration**
   - **GPU path**: macOS Metal, Linux Vulkan → Headless EGL (zero X11/Wayland, auto-discovers container NVIDIA GLVND), and Windows Vulkan (filtering out software rasterizers like `llvmpipe`), with 3-buffer async YUV420 shader readback, VRAM `RGBAF16` motion blur accumulation, and hardware encode/decode.
@@ -399,8 +396,11 @@ flowchart LR
 | [`crates/framex-media`](./crates/framex-media) | In-process FFmpeg 8 (`rsmpeg`) I/O, HW encoder/decoder probing, SIMD RGBA→YUV (`yuvutils-rs`), pure-Rust `gif` & `webp-lossy` encoders, 48 kHz audio mixer & `biquad` DSP, `inspectMedia`, SIMD `realfft` `analyzeAudio` |
 | [`crates/framex-engine`](./crates/framex-engine) | Overlapped render pipeline, `frameKeys` deduplication, chunked lossless concat, persistent `SessionAssetCache`, `still`/`grid`, `parseCaptions` (`subtp`), `highlightCode` (`syntect` + `two-face`), `tiny_http` Studio `preview()` |
 | [`crates/framex-runtime`](./crates/framex-runtime) | Private native engine entry point (`--sdk-ipc` / `--sdk-session`, `mimalloc` allocator), bundled inside SDK packages |
-| [`sdks/python`](./sdks/python) | Official Python SDK (`framex`) |
+| [`sdks/python`](./sdks/python) | Official Python SDK (`framex`, sync + `AsyncFramexSession` / `AsyncComposition`) |
 | [`sdks/typescript`](./sdks/typescript) | Official TypeScript SDK (`@framex/sdk`) |
+| [`sdks/mcp-server`](./sdks/mcp-server) | Official Model Context Protocol server (`@framex/mcp-server`) |
+| [`schemas`](./schemas/scene-document.schema.json) | Live JSON Schema Draft 2020-12 generated from Rust `framex-ir` |
+| [`skills/framex`](./skills/framex/SKILL.md) | AI Agent `SKILL.md` guide for MCP, Python, and TypeScript workflows |
 | [`scripts`](./scripts) | CI smoke benchmark, multi-resolution benchmark suite, and wheel/artifact verification scripts |
 
 ---
@@ -458,8 +458,11 @@ Building from source is only required for contributors or unsupported prebuilt a
 cargo test --workspace
 cargo build --release -p framex-runtime
 
-# 2. TypeScript SDK (sdks/typescript)
+# 2. TypeScript SDK & MCP Server (sdks/typescript, sdks/mcp-server)
 cd sdks/typescript
+npm ci && npm run typecheck && npm run build && npm test
+
+cd ../mcp-server
 npm ci && npm run typecheck && npm run build && npm test
 
 # 3. Python SDK (sdks/python)
