@@ -297,7 +297,7 @@ pub struct ThreadDrawState {
     animated_images: LruCache<(String, usize), (Image, bool)>,
     svg_doms: HashMap<String, svg::Dom>,
     lotties: HashMap<String, LottieInstance>,
-    cached_layers: HashMap<String, (Arc<CachedLayerEntry>, Image)>,
+    cached_layers: LruCache<String, (Arc<CachedLayerEntry>, Image)>,
     sequence_images: LruCache<(String, usize), (Image, bool)>,
     parsed_paths: LruCache<String, Path>,
     paragraphs: LruCache<ParagraphCacheKey, CachedParagraph>,
@@ -331,7 +331,7 @@ impl ThreadDrawState {
             animated_images: LruCache::new(NonZeroUsize::new(64).expect("non-zero")),
             svg_doms: HashMap::new(),
             lotties: HashMap::new(),
-            cached_layers: HashMap::new(),
+            cached_layers: LruCache::new(NonZeroUsize::new(64).expect("non-zero")),
             sequence_images: LruCache::new(NonZeroUsize::new(16).expect("non-zero")),
             parsed_paths: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
             paragraphs: LruCache::new(NonZeroUsize::new(256).expect("non-zero")),
@@ -361,7 +361,7 @@ impl ThreadDrawState {
         }
     }
 
-    fn get_svg_dom(&mut self, id: &str, assets: &AssetPool) -> Option<&mut svg::Dom> {
+    pub(crate) fn get_svg_dom(&mut self, id: &str, assets: &AssetPool) -> Option<&mut svg::Dom> {
         if !self.svg_doms.contains_key(id) {
             if let Some(StoredImageAsset::Svg(bytes)) = assets.images.get(id) {
                 if let Ok(dom) = svg::Dom::from_bytes(bytes.as_slice(), self.font_mgr.clone()) {
@@ -1620,15 +1620,16 @@ fn draw_layer(
 
     // Check cross-thread shared LRU cacheLayer first (baked in local space at tight bounds,
     // preserving both this layer's animated transform and any parent Group transform!).
-    // Skip baking when `backdrop_blur` is active since frosted glass depends on live background pixels.
-    if layer.backdrop_blur <= 0.01 {
+    // Skip baking when `backdrop_blur` is active on this layer or any descendant since frosted
+    // glass depends on live background pixels.
+    if !layer_subtree_has_backdrop_blur(layer) {
         if let Some(cache_key) = &layer.cache_key {
         let scaled_key = format!("{cache_key}@{:.3}", fctx.scale);
-        if !state.cached_layers.contains_key(&scaled_key) {
+        if state.cached_layers.peek(&scaled_key).is_none() {
             if let Some(entry) = assets.layer_cache.get(&scaled_key) {
                 if let Some(sk_img) = entry.image.to_skia_image() {
                     let img = maybe_promote_to_gpu(sk_img, gpu_ctx.as_deref_mut());
-                    state.cached_layers.insert(scaled_key.clone(), (entry, img));
+                    state.cached_layers.put(scaled_key.clone(), (entry, img));
                 }
             } else {
                 // Compute tight local bounds so small cached cards/badges allocate tiny bitmaps
@@ -1697,7 +1698,7 @@ fn draw_layer(
                                 let img = maybe_promote_to_gpu(sk_img, gpu_ctx.as_deref_mut());
                                 state
                                     .cached_layers
-                                    .insert(scaled_key.clone(), (Arc::clone(&entry), img));
+                                    .put(scaled_key.clone(), (Arc::clone(&entry), img));
                             }
                             assets.layer_cache.insert(scaled_key.clone(), entry);
                         }
@@ -2033,6 +2034,19 @@ pub(crate) fn compute_layer_local_bounds(
     Some(base)
 }
 
+fn layer_subtree_has_backdrop_blur(layer: &EvaluatedLayer) -> bool {
+    if layer.backdrop_blur > 0.01 {
+        return true;
+    }
+    match &layer.kind {
+        EvaluatedLayerKind::Group { children, .. } => {
+            children.iter().any(layer_subtree_has_backdrop_blur)
+        }
+        EvaluatedLayerKind::Layout(c) => c.children.iter().any(layer_subtree_has_backdrop_blur),
+        _ => false,
+    }
+}
+
 /// Applies CSS `backdrop-filter: blur(sigma)` glassmorphism directly onto the live canvas
 /// clipped to the layer's exact shape (including per-corner `RRect` radii), BEFORE opening
 /// any offscreen `save_layer` for the layer's own foreground fill/border/children.
@@ -2040,6 +2054,7 @@ fn draw_backdrop_blur(
     canvas: &Canvas,
     layer: &EvaluatedLayer,
     effective_opacity: f32,
+    effective_blend: BlendMode,
     layout_size: Option<(f32, f32)>,
     solved_tree: Option<&SolvedLayoutTree>,
     state: &mut ThreadDrawState,
@@ -2173,6 +2188,7 @@ fn draw_backdrop_blur(
 
     let mut bd_paint = Paint::default();
     bd_paint.set_alpha_f(effective_opacity.clamp(0.0, 1.0));
+    bd_paint.set_blend_mode(to_sk_blend(effective_blend));
     let rec = match &clip_bounds {
         Some(b) => SaveLayerRec::default()
             .bounds(b)
@@ -2269,7 +2285,15 @@ fn draw_layer_local_content(
     }
 
     if layer.backdrop_blur > 0.01 {
-        draw_backdrop_blur(canvas, layer, effective_opacity, layout_size, solved_tree, state);
+        draw_backdrop_blur(
+            canvas,
+            layer,
+            effective_opacity,
+            effective_blend,
+            layout_size,
+            solved_tree,
+            state,
+        );
     }
 
     let total_blur = layer.blur_sigma.hypot(dof_blur);
@@ -2595,7 +2619,7 @@ fn draw_layer_local_content(
             if has_shader_stroke {
                 let stroke_para = build_shader_stroke_paragraph(state, &params, fctx, res_w, res_h);
                 stroke_para.paint(canvas, (0.0, 0.0));
-                let fill_para = build_paragraph_for_measure(&state.font_collection, &params);
+                let fill_para = build_paragraph_pass(&state.font_collection, &params, false, false);
                 fill_para.paint(canvas, (0.0, 0.0));
             } else {
                 let cached = get_or_build_paragraph(state, &params);
@@ -3124,15 +3148,27 @@ pub(crate) fn build_paragraph_for_measure(
     fc: &FontCollection,
     params: &ParagraphParams<'_>,
 ) -> Paragraph {
-    build_paragraph_pass(fc, params, false)
+    build_paragraph_pass(fc, params, false, true)
+}
+
+fn layout_paragraph_width(para: &mut Paragraph, max_width: Option<f32>, align: TextAlign) {
+    match (max_width, align) {
+        (Some(w), _) => para.layout(w),
+        (None, TextAlign::Left) => para.layout(10_000.0),
+        (None, _) => {
+            para.layout(10_000.0);
+            let intrinsic = para.max_intrinsic_width().ceil().max(1.0);
+            para.layout(intrinsic);
+        }
+    }
 }
 
 fn build_paragraph_pass(
     fc: &FontCollection,
     params: &ParagraphParams<'_>,
     stroke_pass: bool,
+    draw_bg: bool,
 ) -> Paragraph {
-    let layout_width = params.max_width.unwrap_or(10_000.0);
     let mut pstyle = ParagraphStyle::new();
     pstyle.set_text_align(match params.align {
         TextAlign::Left => SkTextAlign::Left,
@@ -3167,6 +3203,13 @@ fn build_paragraph_pass(
             ts.set_height(lh / params.font_size.max(1.0));
             ts.set_height_override(true);
         }
+        if draw_bg {
+            if let Some(bg) = params.background_color {
+                let mut bg_paint = Paint::default();
+                bg_paint.set_color(to_sk_color(bg));
+                ts.set_background_paint(&bg_paint);
+            }
+        }
         if stroke_pass {
             if let Some(sp) = params.stroke.and_then(make_stroke_paint) {
                 ts.set_foreground_paint(&sp);
@@ -3178,11 +3221,6 @@ fn build_paragraph_pass(
             if params.decoration != TextDecoration::None {
                 ts.set_decoration_type(to_sk_decoration(params.decoration));
                 ts.set_decoration_color(to_sk_color(params.color));
-            }
-            if let Some(bg) = params.background_color {
-                let mut bg_paint = Paint::default();
-                bg_paint.set_color(to_sk_color(bg));
-                ts.set_background_paint(&bg_paint);
             }
             if let Some(sh) = params.shadow {
                 ts.add_shadow(TextShadow::new(
@@ -3215,6 +3253,13 @@ fn build_paragraph_pass(
                 ts.set_height(lh / r.font_size.max(1.0));
                 ts.set_height_override(true);
             }
+            if draw_bg {
+                if let Some(bg) = r.background_color {
+                    let mut bg_paint = Paint::default();
+                    bg_paint.set_color(to_sk_color(bg));
+                    ts.set_background_paint(&bg_paint);
+                }
+            }
             if stroke_pass {
                 if let Some(sp) = r.stroke.as_ref().and_then(make_stroke_paint) {
                     ts.set_foreground_paint(&sp);
@@ -3226,11 +3271,6 @@ fn build_paragraph_pass(
                 if r.decoration != TextDecoration::None {
                     ts.set_decoration_type(to_sk_decoration(r.decoration));
                     ts.set_decoration_color(to_sk_color(r.color));
-                }
-                if let Some(bg) = r.background_color {
-                    let mut bg_paint = Paint::default();
-                    bg_paint.set_color(to_sk_color(bg));
-                    ts.set_background_paint(&bg_paint);
                 }
                 if let Some(sh) = params.shadow {
                     ts.add_shadow(TextShadow::new(
@@ -3246,7 +3286,7 @@ fn build_paragraph_pass(
         }
     }
     let mut para = builder.build();
-    para.layout(layout_width);
+    layout_paragraph_width(&mut para, params.max_width, params.align);
     para
 }
 
@@ -3254,11 +3294,11 @@ fn build_cached_paragraph(fc: &FontCollection, params: &ParagraphParams<'_>) -> 
     let has_stroke = params.stroke.is_some() || params.runs.iter().any(|r| r.stroke.is_some());
     CachedParagraph {
         stroke: if has_stroke {
-            Some(build_paragraph_pass(fc, params, true))
+            Some(build_paragraph_pass(fc, params, true, true))
         } else {
             None
         },
-        fill: build_paragraph_pass(fc, params, false),
+        fill: build_paragraph_pass(fc, params, false, !has_stroke),
     }
 }
 
@@ -3270,7 +3310,6 @@ fn build_shader_stroke_paragraph(
     res_w: f32,
     res_h: f32,
 ) -> Paragraph {
-    let layout_width = params.max_width.unwrap_or(10_000.0);
     let mut pstyle = ParagraphStyle::new();
     pstyle.set_text_align(match params.align {
         TextAlign::Left => SkTextAlign::Left,
@@ -3318,6 +3357,11 @@ fn build_shader_stroke_paragraph(
             ts.set_height(lh / params.font_size.max(1.0));
             ts.set_height_override(true);
         }
+        if let Some(bg) = params.background_color {
+            let mut bg_paint = Paint::default();
+            bg_paint.set_color(to_sk_color(bg));
+            ts.set_background_paint(&bg_paint);
+        }
         if let Some(sp) = &plain_paint {
             ts.set_foreground_paint(sp);
         } else {
@@ -3346,6 +3390,11 @@ fn build_shader_stroke_paragraph(
                 ts.set_height(lh / r.font_size.max(1.0));
                 ts.set_height_override(true);
             }
+            if let Some(bg) = r.background_color {
+                let mut bg_paint = Paint::default();
+                bg_paint.set_color(to_sk_color(bg));
+                ts.set_background_paint(&bg_paint);
+            }
             if let Some(sp) = sp_opt {
                 ts.set_foreground_paint(sp);
             } else {
@@ -3357,6 +3406,6 @@ fn build_shader_stroke_paragraph(
         }
     }
     let mut para = builder.build();
-    para.layout(layout_width);
+    layout_paragraph_width(&mut para, params.max_width, params.align);
     para
 }

@@ -107,30 +107,70 @@ pub fn mix_audio_tracks(
         }
 
         let decoded = if track.loop_audio && seek_extra > 0.0 {
-            // Decode from `trim_start_sec` with `phase_samples + max_samples` ceiling so sliced/chunked
-            // renders wrap cleanly around the full track period even past 1x source duration.
+            // Compute phase modulo source cycle duration so late timeline slices (e.g. t=3600s)
+            // seek/wrap directly without pre-allocating gigabytes of timeline-length PCM.
+            let cycle_src_len = probe_audio_duration_sec(&track.path)
+                .map(|d| (d - track.trim_start_sec).max(0.0));
             let phase_samples = (seek_extra * (sample_rate as f64)).round() as usize;
-            let raw = decode_track_to_f32_stereo(
-                &track.path,
-                track.trim_start_sec,
-                phase_samples.saturating_add(max_samples),
-                sample_rate,
-                rate,
-            )?;
-            let cycle_frames = raw.len() / 2;
-            if cycle_frames == 0 {
-                Vec::new()
-            } else if cycle_frames >= phase_samples + max_samples {
-                raw[phase_samples * 2..(phase_samples + max_samples) * 2].to_vec()
-            } else {
-                let mut tiled = Vec::with_capacity(max_samples * 2);
-                let mut pos = phase_samples % cycle_frames;
-                while tiled.len() / 2 < max_samples {
-                    let take_frames = (cycle_frames - pos).min(max_samples - tiled.len() / 2);
-                    tiled.extend_from_slice(&raw[pos * 2..(pos + take_frames) * 2]);
-                    pos = 0;
+
+            let mut wrapped_tiled = None;
+            if let Some(avail_src) = cycle_src_len {
+                let cycle_dur_out = avail_src / rate;
+                if cycle_dur_out > 0.001 {
+                    let wrapped_out = seek_extra % cycle_dur_out;
+                    let tail_src = track.trim_start_sec + wrapped_out * rate;
+                    let mut acc = decode_track_to_f32_stereo(
+                        &track.path,
+                        tail_src,
+                        max_samples,
+                        sample_rate,
+                        rate,
+                    )?;
+                    if acc.len() / 2 < max_samples {
+                        let need = max_samples - acc.len() / 2;
+                        let cyc = decode_track_to_f32_stereo(
+                            &track.path,
+                            track.trim_start_sec,
+                            need,
+                            sample_rate,
+                            rate,
+                        )?;
+                        if !cyc.is_empty() {
+                            while acc.len() / 2 < max_samples {
+                                let take = (max_samples * 2 - acc.len()).min(cyc.len());
+                                acc.extend_from_slice(&cyc[..take]);
+                            }
+                        }
+                    }
+                    wrapped_tiled = Some(acc);
                 }
-                tiled
+            }
+
+            if let Some(buf) = wrapped_tiled {
+                buf
+            } else {
+                // Unknown container duration fallback: decode one source pass bounded (no phase_samples pre-alloc).
+                let max_single_pass = (sample_rate as usize).saturating_mul(600).max(max_samples);
+                let raw = decode_track_to_f32_stereo(
+                    &track.path,
+                    track.trim_start_sec,
+                    max_single_pass,
+                    sample_rate,
+                    rate,
+                )?;
+                let cycle_frames = raw.len() / 2;
+                if cycle_frames == 0 {
+                    Vec::new()
+                } else {
+                    let mut tiled = Vec::with_capacity(max_samples.min(sample_rate as usize * 30) * 2);
+                    let mut pos = phase_samples % cycle_frames;
+                    while tiled.len() / 2 < max_samples {
+                        let take_frames = (cycle_frames - pos).min(max_samples - tiled.len() / 2);
+                        tiled.extend_from_slice(&raw[pos * 2..(pos + take_frames) * 2]);
+                        pos = 0;
+                    }
+                    tiled
+                }
             }
         } else {
             let mut raw = decode_track_to_f32_stereo(
@@ -159,6 +199,11 @@ pub fn mix_audio_tracks(
         let n_frames = (decoded.len() / 2).min(total_samples - dst_offset_samples);
         let fade_in_n = (track.fade_in_sec * (sample_rate as f64)).round() as usize;
         let fade_out_n = (track.fade_out_sec * (sample_rate as f64)).round() as usize;
+        let phase_samples_global = (seek_extra * (sample_rate as f64)).round() as usize;
+        let full_track_frames = track
+            .duration_sec
+            .map(|d| (d * (sample_rate as f64)).round() as usize)
+            .unwrap_or_else(|| phase_samples_global.saturating_add(n_frames));
 
         let sr_f = sample_rate as f32;
         let max_cutoff = (sr_f * 0.45).max(100.0);
@@ -287,11 +332,13 @@ pub fn mix_audio_tracks(
                     };
 
                     let mut g = vol0 + (vol1 - vol0) * t;
-                    if fade_in_n > 0 && i < fade_in_n {
-                        g *= (i as f32) / (fade_in_n as f32);
+                    let track_i = phase_samples_global + i;
+                    if fade_in_n > 0 && track_i < fade_in_n {
+                        g *= (track_i as f32) / (fade_in_n as f32);
                     }
-                    if fade_out_n > 0 && i + fade_out_n >= n_frames {
-                        g *= ((n_frames - i) as f32) / (fade_out_n as f32);
+                    if fade_out_n > 0 && track_i.saturating_add(fade_out_n) >= full_track_frames {
+                        let rem = full_track_frames.saturating_sub(track_i);
+                        g *= ((rem as f32) / (fade_out_n as f32)).clamp(0.0, 1.0);
                     }
 
                     let d = (dst_offset_samples + i) * 2;
@@ -307,16 +354,41 @@ pub fn mix_audio_tracks(
         return Ok(None);
     }
 
-    // Clamp cleanly to [-1.0, 1.0] to prevent digital wraparound distortion
-    for s in &mut mix {
-        *s = s.clamp(-1.0, 1.0);
-    }
+    soft_limit_stereo_in_place(&mut mix);
 
     Ok(Some(MixedAudio {
         sample_rate,
         total_samples,
         interleaved_f32: mix,
     }))
+}
+
+/// Smooth `-1 dBFS` soft-knee peak limiter preventing harsh digital clipping above `0 dBFS`
+/// while staying bit-exact (`|x| <= T`) below the knee threshold.
+pub(crate) fn soft_limit_stereo_in_place(samples: &mut [f32]) {
+    const THRESHOLD: f32 = 0.89125; // -1.0 dBFS
+    const HEADROOM: f32 = 1.0 - THRESHOLD;
+    for s in samples {
+        let a = s.abs();
+        if a > THRESHOLD {
+            let compressed = THRESHOLD + HEADROOM * ((a - THRESHOLD) / HEADROOM).tanh();
+            *s = s.signum() * compressed.min(1.0);
+        }
+    }
+}
+
+fn probe_audio_duration_sec(path: &str) -> Option<f64> {
+    let cpath = CString::new(path).ok()?;
+    let ictx = AVFormatContextInput::open(&cpath).ok()?;
+    let (stream_idx, _) = ictx.find_best_stream(ffi::AVMEDIA_TYPE_AUDIO).ok()??;
+    let st = &ictx.streams()[stream_idx];
+    if st.duration != ffi::AV_NOPTS_VALUE && st.duration > 0 && st.time_base.den > 0 {
+        Some((st.duration as f64) * (st.time_base.num as f64) / (st.time_base.den as f64))
+    } else if ictx.duration != ffi::AV_NOPTS_VALUE && ictx.duration > 0 {
+        Some((ictx.duration as f64) / (ffi::AV_TIME_BASE as f64))
+    } else {
+        None
+    }
 }
 
 fn decode_track_to_f32_stereo(
@@ -365,7 +437,9 @@ fn decode_track_to_f32_stereo(
     swr.init()
         .map_err(|e| MediaError::Audio(format!("SwrContext::init failed: {e}")))?;
 
-    let mut out = Vec::with_capacity(max_samples * 2);
+    // Cap upfront allocation so corrupted/large upper bounds never trigger an OOM reservation
+    let prealloc_frames = max_samples.min((out_rate as usize).saturating_mul(30));
+    let mut out = Vec::with_capacity(prealloc_frames.saturating_mul(2));
     let mut tmp: Vec<f32> = Vec::new();
     let skip_target_sec = start_sec;
 

@@ -4,7 +4,7 @@
  */
 
 import path from 'node:path';
-import { FramexSession, _invokeEngine, _startPreview } from './runtime.js';
+import { FramexSession, _invokeEngine, _startPreview, type InvokeOptions } from './runtime.js';
 import {
   emitAudioVisualizerPreset,
   emitCaptionsPreset,
@@ -152,8 +152,22 @@ export const anim = {
   stringSamples: (values: string[]): AnimatedString => ({ kind: 'samples', values }),
 };
 
+function clampByteChannel(v: number): number {
+  if (!Number.isFinite(v)) {
+    throw new Error(`Invalid color component: ${v}`);
+  }
+  return Math.max(0, Math.min(255, Math.round(v)));
+}
+
 export function parseColor(input: ColorInput): ColorRgba {
-  if (typeof input !== 'string') return input;
+  if (typeof input !== 'string') {
+    return {
+      r: clampByteChannel(input.r),
+      g: clampByteChannel(input.g),
+      b: clampByteChannel(input.b),
+      a: clampByteChannel(input.a),
+    };
+  }
   const s = input.trim();
   if (s.startsWith('#')) {
     const hex = s.slice(1);
@@ -182,13 +196,17 @@ export function parseColor(input: ColorInput): ColorRgba {
       };
     }
   }
-  const m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(s);
+  const m = /^rgba?\(\s*([-+]?[\d.]+)\s*,\s*([-+]?[\d.]+)\s*,\s*([-+]?[\d.]+)(?:\s*,\s*([-+]?[\d.]+))?\s*\)$/i.exec(s);
   if (m) {
+    const alphaRaw = m[4] !== undefined ? Number(m[4]) : 1;
+    if (!Number.isFinite(alphaRaw)) {
+      throw new Error(`Unsupported color string: "${input}"`);
+    }
     return {
-      r: Math.round(Number(m[1])),
-      g: Math.round(Number(m[2])),
-      b: Math.round(Number(m[3])),
-      a: m[4] !== undefined ? Math.round(Number(m[4]) * 255) : 255,
+      r: clampByteChannel(Number(m[1])),
+      g: clampByteChannel(Number(m[2])),
+      b: clampByteChannel(Number(m[3])),
+      a: clampByteChannel(Math.max(0, Math.min(1, alphaRaw)) * 255),
     };
   }
   throw new Error(`Unsupported color string: "${input}"`);
@@ -2308,15 +2326,15 @@ export class Composition {
     return this.doc;
   }
 
-  async validate(opts: { session?: FramexSession } = {}): Promise<{ valid: boolean; diagnostics: Diagnostic[] }> {
+  async validate(opts: InvokeOptions = {}): Promise<{ valid: boolean; diagnostics: Diagnostic[] }> {
     return _invokeEngine(
       { op: 'validate', scene: this.doc },
-      { session: opts.session ?? this.session },
+      { session: opts.session ?? this.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
     );
   }
 
   /** Measures text metrics using Skia shaping + fonts registered on this composition. */
-  async measureText(opts: MeasureTextInput & { session?: FramexSession }): Promise<TextMetrics> {
+  async measureText(opts: MeasureTextInput & InvokeOptions): Promise<TextMetrics> {
     return measureText({
       ...opts,
       fonts: [...this.doc.fonts, ...(opts.fonts ?? [])],
@@ -2325,7 +2343,7 @@ export class Composition {
   }
 
   /** Binary-searches the largest fontSize fitting inside targetWidth (and optional targetHeight/maxLines). */
-  async fitText(opts: FitTextInput & { session?: FramexSession }): Promise<FitTextResult> {
+  async fitText(opts: FitTextInput & InvokeOptions): Promise<FitTextResult> {
     return fitText({
       ...opts,
       fonts: [...this.doc.fonts, ...(opts.fonts ?? [])],
@@ -2336,17 +2354,17 @@ export class Composition {
   /** Inspects computed Flexbox/Grid/layer rects and returns TEXT_TRUNCATED / CONTENT_OVERFLOW / OUT_OF_CANVAS warnings. */
   async inspectLayout(
     frames: number[] = [0],
-    opts: { session?: FramexSession } = {},
+    opts: InvokeOptions = {},
   ): Promise<LayoutInspectResult> {
     return _invokeEngine<LayoutInspectResult>(
       { op: 'inspect_layout', scene: this.doc, frames },
-      { session: opts.session ?? this.session },
+      { session: opts.session ?? this.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
     );
   }
 
   async still(
     outputPath: string,
-    opts: { frame?: number; scale?: number; backend?: BackendPreference; session?: FramexSession } = {},
+    opts: { frame?: number; scale?: number; backend?: BackendPreference } & InvokeOptions = {},
   ): Promise<StillResult> {
     return _invokeEngine<StillResult>(
       {
@@ -2357,7 +2375,7 @@ export class Composition {
         backend: opts.backend ?? 'auto',
         output_path: path.resolve(outputPath),
       },
-      { session: opts.session ?? this.session },
+      { session: opts.session ?? this.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
     );
   }
 
@@ -2371,8 +2389,7 @@ export class Composition {
       padding?: number;
       background?: ColorInput;
       backend?: BackendPreference;
-      session?: FramexSession;
-    } = {},
+    } & InvokeOptions = {},
   ): Promise<GridResult> {
     return _invokeEngine<GridResult>(
       {
@@ -2387,7 +2404,7 @@ export class Composition {
         backend: opts.backend ?? 'auto',
         output_path: path.resolve(outputPath),
       },
-      { session: opts.session ?? this.session },
+      { session: opts.session ?? this.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
     );
   }
 
@@ -2401,7 +2418,6 @@ export class Composition {
       chunks?: number;
       muted?: boolean;
       cacheBudgetMb?: number;
-      session?: FramexSession;
       outputs: Array<{
         path: string;
         codec?: OutputSpec['codec'];
@@ -2417,7 +2433,7 @@ export class Composition {
         audioBitrate?: number;
         audioSampleRate?: number;
       }>;
-    },
+    } & InvokeOptions,
     onProgress?: (ev: ProgressEvent) => void,
   ): Promise<RenderResult> {
     const renderOptions: RenderOptions = {
@@ -2447,7 +2463,13 @@ export class Composition {
     };
     return _invokeEngine<RenderResult>(
       { op: 'render', scene: this.doc, options: renderOptions },
-      { session: opts.session ?? this.session, onProgress },
+      {
+        session: opts.session ?? this.session,
+        signal: opts.signal,
+        timeoutMs: opts.timeoutMs,
+        onStderr: opts.onStderr,
+        onProgress,
+      },
     );
   }
 
@@ -2508,7 +2530,7 @@ export interface FitTextInput {
 }
 
 export async function measureText(
-  opts: MeasureTextInput & { session?: FramexSession },
+  opts: MeasureTextInput & InvokeOptions,
 ): Promise<TextMetrics> {
   const runs: TextRunSpec[] = (opts.runs ?? []).map((r) => ({
     text: { kind: 'static', value: r.text },
@@ -2538,12 +2560,12 @@ export async function measureText(
       max_lines: opts.maxLines ?? null,
       ellipsis: opts.ellipsis ?? null,
     },
-    { session: opts.session },
+    { session: opts.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
   );
 }
 
 export async function fitText(
-  opts: FitTextInput & { session?: FramexSession },
+  opts: FitTextInput & InvokeOptions,
 ): Promise<FitTextResult> {
   return _invokeEngine<FitTextResult>(
     {
@@ -2562,23 +2584,23 @@ export async function fitText(
       max_lines: opts.maxLines ?? null,
       ellipsis: opts.ellipsis ?? null,
     },
-    { session: opts.session },
+    { session: opts.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
   );
 }
 
-export async function probe(opts: { session?: FramexSession } = {}): Promise<HostProbeReport> {
+export async function probe(opts: InvokeOptions = {}): Promise<HostProbeReport> {
   return _invokeEngine<HostProbeReport>({ op: 'probe' }, opts);
 }
 
 /** Inspects video, audio, static image, SVG, or animated GIF / WebP metadata in-process. */
 export async function inspectMedia(
   filePath: string,
-  opts: { session?: FramexSession } = {},
+  opts: InvokeOptions = {},
 ): Promise<MediaInfo> {
   return _invokeEngine<MediaInfo>({ op: 'inspect_media', path: path.resolve(filePath) }, opts);
 }
 
-export interface AnalyzeAudioInput {
+export interface AnalyzeAudioInput extends InvokeOptions {
   fps?: number;
   fftSize?: number;
   numBands?: number;
@@ -2591,7 +2613,6 @@ export interface AnalyzeAudioInput {
   minBeatGapSec?: number;
   startSec?: number;
   durationSec?: number;
-  session?: FramexSession;
 }
 
 /** Analyzes an audio (or video) file with SIMD realfft into frame-aligned RMS, frequency bands, and beat frames. */
@@ -2616,18 +2637,17 @@ export async function analyzeAudio(
       start_sec: opts.startSec ?? 0,
       duration_sec: opts.durationSec ?? null,
     },
-    { session: opts.session },
+    { session: opts.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
   );
 }
 
-export interface ParseCaptionsInput {
+export interface ParseCaptionsInput extends InvokeOptions {
   path?: string;
   content?: string;
   format?: 'auto' | 'srt' | 'vtt' | 'whisper';
   maxWordsPerCue?: number;
   maxCharsPerCue?: number;
   offsetSec?: number;
-  session?: FramexSession;
 }
 
 /** Parses SRT, WebVTT (with inline karaoke timestamps), or Whisper JSON into timed word-level cues. */
@@ -2642,14 +2662,14 @@ export async function parseCaptions(opts: ParseCaptionsInput): Promise<ParsedCap
       max_chars_per_cue: opts.maxCharsPerCue ?? null,
       offset_sec: opts.offsetSec ?? 0,
     },
-    { session: opts.session },
+    { session: opts.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
   );
 }
 
 /** Highlights source code via native Rust syntect + two-face (100+ languages, 30+ themes). */
 export async function highlightCode(
   code: string,
-  opts: { language?: string; theme?: string; session?: FramexSession } = {},
+  opts: { language?: string; theme?: string } & InvokeOptions = {},
 ): Promise<HighlightedCode> {
   return _invokeEngine<HighlightedCode>(
     {
@@ -2658,6 +2678,6 @@ export async function highlightCode(
       language: opts.language ?? 'txt',
       theme: opts.theme ?? 'OneHalfDark',
     },
-    { session: opts.session },
+    { session: opts.session, signal: opts.signal, timeoutMs: opts.timeoutMs, onStderr: opts.onStderr },
   );
 }

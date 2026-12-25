@@ -39,7 +39,7 @@ pub fn concat_and_mux(
         context: "concat open first chunk",
         detail: e.to_string(),
     })?;
-    let (v_in_idx, first_v_par, first_v_tb, first_v_fr) = {
+    let (first_codec_id, first_width, first_height, first_format, first_v_par, first_v_tb, first_v_fr) = {
         let (idx, _) = first_in
             .find_best_stream(ffi::AVMEDIA_TYPE_VIDEO)
             .map_err(|e| MediaError::Ffmpeg {
@@ -51,7 +51,16 @@ pub fn concat_and_mux(
                 detail: "chunk 0 has no video stream".into(),
             })?;
         let st = &first_in.streams()[idx];
-        (idx, st.codecpar().clone(), st.time_base, st.avg_frame_rate)
+        let cp = st.codecpar();
+        (
+            cp.codec_id,
+            cp.width,
+            cp.height,
+            cp.format,
+            cp.clone(),
+            st.time_base,
+            st.avg_frame_rate,
+        )
     };
     drop(first_in);
 
@@ -100,6 +109,7 @@ pub fn concat_and_mux(
     let out_tb = octx.streams()[out_v_idx].time_base;
     let mut cumulative_frames: i64 = 0;
     let fps_tb = fps_to_time_base(fps);
+    let mut last_written_dts: Option<i64> = None;
 
     for (chunk_i, chunk_path) in chunk_paths.iter().enumerate() {
         let cp = CString::new(chunk_path.to_string_lossy().as_ref()).unwrap();
@@ -107,8 +117,36 @@ pub fn concat_and_mux(
             context: "concat open chunk",
             detail: e.to_string(),
         })?;
-        let in_tb = ictx.streams()[v_in_idx].time_base;
+        let (v_in_idx, _) = ictx
+            .find_best_stream(ffi::AVMEDIA_TYPE_VIDEO)
+            .map_err(|e| MediaError::Ffmpeg {
+                context: "concat chunk find_best_stream",
+                detail: e.to_string(),
+            })?
+            .ok_or_else(|| MediaError::Ffmpeg {
+                context: "concat",
+                detail: format!("chunk {chunk_i} has no video stream"),
+            })?;
+        let in_tb = {
+            let st = &ictx.streams()[v_in_idx];
+            let par = st.codecpar();
+            if par.codec_id != first_codec_id
+                || par.width != first_width
+                || par.height != first_height
+                || par.format != first_format
+            {
+                return Err(MediaError::Ffmpeg {
+                    context: "concat stream mismatch",
+                    detail: format!(
+                        "chunk {chunk_i} codecpar mismatch vs chunk 0 (expected codec={first_codec_id} {first_width}x{first_height} fmt={first_format}, got codec={} {}x{} fmt={})",
+                        par.codec_id, par.width, par.height, par.format
+                    ),
+                });
+            }
+            st.time_base
+        };
         let offset_out_ts = unsafe { ffi::av_rescale_q(cumulative_frames, fps_tb, out_tb) };
+        let mut first_dts_out: Option<i64> = None;
 
         while let Some(mut pkt) = ictx.read_packet().map_err(|e| MediaError::Ffmpeg {
             context: "concat read_packet",
@@ -118,11 +156,40 @@ pub fn concat_and_mux(
                 continue;
             }
             pkt.rescale_ts(in_tb, out_tb);
+            let base_shift = match first_dts_out {
+                Some(b) => b,
+                None => {
+                    let first_ts = if pkt.dts != ffi::AV_NOPTS_VALUE {
+                        pkt.dts
+                    } else if pkt.pts != ffi::AV_NOPTS_VALUE {
+                        pkt.pts
+                    } else {
+                        0
+                    };
+                    // Shift non-zero start timestamps back to 0 before adding offset_out_ts;
+                    // preserve negative B-frame lead relative to 0 by only shifting when start > 0
+                    // (Wait: if chunk starts at e.g. pts=-2000 from B-frame lead, shift by -first_ts so DTS starts >= offset_out_ts)
+                    let shift = -first_ts;
+                    first_dts_out = Some(shift);
+                    shift
+                }
+            };
+            let delta = offset_out_ts + base_shift;
             if pkt.pts != ffi::AV_NOPTS_VALUE {
-                pkt.set_pts(pkt.pts + offset_out_ts);
+                pkt.set_pts(pkt.pts + delta);
             }
             if pkt.dts != ffi::AV_NOPTS_VALUE {
-                pkt.set_dts(pkt.dts + offset_out_ts);
+                let mut adj_dts = pkt.dts + delta;
+                if let Some(prev_dts) = last_written_dts {
+                    if adj_dts <= prev_dts {
+                        adj_dts = prev_dts + 1;
+                    }
+                }
+                pkt.set_dts(adj_dts);
+                if pkt.pts != ffi::AV_NOPTS_VALUE && pkt.pts < adj_dts {
+                    pkt.set_pts(adj_dts);
+                }
+                last_written_dts = Some(adj_dts);
             }
             pkt.set_stream_index(out_v_idx as i32);
             pkt.set_pos(-1);

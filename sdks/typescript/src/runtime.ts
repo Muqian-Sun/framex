@@ -23,9 +23,9 @@ function getSdkVersion(): string {
     try {
       const pkgUrl = new URL('../package.json', import.meta.url);
       const parsed = JSON.parse(fs.readFileSync(pkgUrl, 'utf8')) as { version?: string };
-      cachedSdkVersion = parsed.version ?? '0.2.0';
+      cachedSdkVersion = parsed.version ?? '0.3.0';
     } catch {
-      cachedSdkVersion = '0.2.0';
+      cachedSdkVersion = '0.3.0';
     }
   }
   return cachedSdkVersion;
@@ -89,22 +89,39 @@ function ensureExecutable(filePath: string): void {
   }
 }
 
+function isExistingFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** @internal */
 export function _resolveEngineBinary(): string {
-  const candidates: string[] = [];
   const envPath = process.env._FRAMEX_ENGINE_PATH || process.env.FRAMEX_RUNTIME_PATH;
-  if (envPath) candidates.push(path.resolve(envPath));
+  if (envPath) {
+    const resolved = path.resolve(envPath);
+    if (!isExistingFile(resolved)) {
+      throw new FramexError(
+        'ENGINE_NOT_FOUND',
+        `Configured framex native engine binary does not exist or is not a file: ${resolved}`,
+      );
+    }
+    ensureExecutable(resolved);
+    return resolved;
+  }
 
   const here = path.dirname(fileURLToPath(import.meta.url));
   const exe = process.platform === 'win32' ? 'framex-runtime.exe' : 'framex-runtime';
-  candidates.push(
+  const candidates = [
     path.resolve(here, '../bin', exe),
     path.resolve(here, '../../../target/release', exe),
     path.resolve(here, '../../../target/debug', exe),
-  );
+  ];
 
   for (const c of candidates) {
-    if (fs.existsSync(c)) {
+    if (isExistingFile(c)) {
       ensureExecutable(c);
       return c;
     }
@@ -128,10 +145,18 @@ function encodeEnvelope(command: Record<string, unknown>): Buffer {
   return Buffer.concat([magicBytes, Buffer.from(body.buffer, body.byteOffset, body.byteLength)]);
 }
 
+export interface InvokeOptions {
+  session?: FramexSession;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  onStderr?: (chunk: string) => void;
+}
+
 interface PendingRequest {
   resolve: (value: any) => void;
   reject: (err: Error) => void;
   onProgress?: (ev: ProgressEvent) => void;
+  onStderr?: (chunk: string) => void;
 }
 
 /**
@@ -153,14 +178,21 @@ export class FramexSession {
     const bin = _resolveEngineBinary();
     const child = spawn(bin, ['--sdk-session'], { stdio: ['pipe', 'pipe', 'pipe'] });
     trackChild(child);
+    child.stdin.on('error', () => {
+      // Ignore EPIPE on early child termination
+    });
     this.child = child;
     let stdoutBuf = '';
     let stderrBuf = '';
     const stdoutDec = new StringDecoder('utf8');
     const stderrDec = new StringDecoder('utf8');
 
-    const abortOnCallbackError = (err: unknown) => {
-      if (this.child === child) this.child = null;
+    const killChildHard = () => {
+      try {
+        child.stdout.destroy();
+      } catch {
+        // ignore
+      }
       const killTimer = setTimeout(() => {
         if (child.exitCode === null) {
           try {
@@ -176,6 +208,11 @@ export class FramexSession {
       } catch {
         // ignore
       }
+    };
+
+    const abortOnCallbackError = (err: unknown) => {
+      if (this.child === child) this.child = null;
+      killChildHard();
       throw err;
     };
 
@@ -236,7 +273,15 @@ export class FramexSession {
 
     child.stderr.on('data', (chunk: Buffer) => {
       if (this.child !== child) return;
-      stderrBuf = appendBoundedStderr(stderrBuf, stderrDec.write(chunk));
+      const text = stderrDec.write(chunk);
+      stderrBuf = appendBoundedStderr(stderrBuf, text);
+      if (text) {
+        try {
+          this.active?.onStderr?.(text);
+        } catch {
+          // ignore observer callback errors
+        }
+      }
     });
 
     child.on('error', (err) => {
@@ -250,7 +295,15 @@ export class FramexSession {
     child.on('close', (code) => {
       if (this.child !== child) return;
       stdoutBuf += stdoutDec.end();
-      stderrBuf = appendBoundedStderr(stderrBuf, stderrDec.end());
+      const stderrTail = stderrDec.end();
+      stderrBuf = appendBoundedStderr(stderrBuf, stderrTail);
+      if (stderrTail) {
+        try {
+          this.active?.onStderr?.(stderrTail);
+        } catch {
+          // ignore observer callback errors
+        }
+      }
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
       this.child = null;
       const cur = this.active;
@@ -271,9 +324,24 @@ export class FramexSession {
   /** @internal */
   async [INTERNAL_INVOKE]<T>(
     command: Record<string, unknown>,
-    opts: { onProgress?: (ev: ProgressEvent) => void } = {},
+    opts: {
+      onProgress?: (ev: ProgressEvent) => void;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+      onStderr?: (chunk: string) => void;
+    } = {},
   ): Promise<T> {
+    if (opts.signal?.aborted) {
+      throw new FramexError('ABORTED', 'framex request aborted before starting');
+    }
+    if (opts.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)) {
+      throw new FramexError('TIMEOUT', `framex timeoutMs must be a positive finite number, got ${opts.timeoutMs}`);
+    }
+
     const run = async (): Promise<T> => {
+      if (opts.signal?.aborted) {
+        throw new FramexError('ABORTED', 'framex request aborted before starting');
+      }
       const child = this.ensureStarted();
       const payload = encodeEnvelope(command);
       const header = Buffer.alloc(4);
@@ -281,12 +349,82 @@ export class FramexSession {
       const frame = Buffer.concat([header, payload]);
 
       return new Promise<T>((resolve, reject) => {
-        this.active = { resolve, reject, onProgress: opts.onProgress };
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const onAbort = () => {
+          cancelInFlight('ABORTED', 'framex request aborted by AbortSignal');
+        };
+        const cleanup = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          opts.signal?.removeEventListener('abort', onAbort);
+        };
+        const cancelInFlight = (code: 'ABORTED' | 'TIMEOUT', message: string) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (this.active === pending) this.active = null;
+          if (this.child === child) this.child = null;
+          try {
+            child.stdout.destroy();
+          } catch {
+            // ignore
+          }
+          try {
+            child.stdin.end();
+          } catch {
+            // ignore
+          }
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+          const killTimer = setTimeout(() => {
+            if (child.exitCode === null) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // ignore
+              }
+            }
+          }, 2000).unref();
+          child.once('close', () => clearTimeout(killTimer));
+          reject(new FramexError(code, message));
+        };
+
+        const pending: PendingRequest = {
+          onProgress: opts.onProgress,
+          onStderr: opts.onStderr,
+          resolve: (val: T) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(val);
+          },
+          reject: (err: Error) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+          },
+        };
+
+        this.active = pending;
+        opts.signal?.addEventListener('abort', onAbort, { once: true });
+        if (opts.timeoutMs !== undefined) {
+          timer = setTimeout(() => {
+            cancelInFlight('TIMEOUT', `framex request timed out after ${opts.timeoutMs} ms`);
+          }, opts.timeoutMs);
+          timer.unref?.();
+        }
+
         child.stdin.write(frame, (err) => {
-          if (err && this.child === child && this.active) {
-            const cur = this.active;
+          if (err && !settled && this.child === child && this.active === pending) {
             this.active = null;
-            cur.reject(new FramexError('SESSION_WRITE_ERROR', `Failed writing session request: ${err.message}`));
+            pending.reject(new FramexError('SESSION_WRITE_ERROR', `Failed writing session request: ${err.message}`));
           }
         });
       });
@@ -300,8 +438,8 @@ export class FramexSession {
     return resultPromise;
   }
 
-  async probe(): Promise<HostProbeReport> {
-    return this[INTERNAL_INVOKE]<HostProbeReport>({ op: 'probe' });
+  async probe(opts: Omit<InvokeOptions, 'session'> = {}): Promise<HostProbeReport> {
+    return this[INTERNAL_INVOKE]<HostProbeReport>({ op: 'probe' }, opts);
   }
 
   async close(): Promise<void> {
@@ -327,6 +465,11 @@ export class FramexSession {
       }
       child.once('close', finish);
       try {
+        child.stdout.destroy();
+      } catch {
+        // ignore
+      }
+      try {
         child.stdin.end();
       } catch {
         child.kill();
@@ -351,13 +494,23 @@ export class FramexSession {
 /** @internal */
 export async function _invokeEngine<T>(
   command: Record<string, unknown>,
-  opts: {
-    session?: FramexSession;
+  opts: InvokeOptions & {
     onProgress?: (ev: ProgressEvent) => void;
   } = {},
 ): Promise<T> {
   if (opts.session) {
-    return opts.session[INTERNAL_INVOKE]<T>(command, { onProgress: opts.onProgress });
+    return opts.session[INTERNAL_INVOKE]<T>(command, {
+      onProgress: opts.onProgress,
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
+      onStderr: opts.onStderr,
+    });
+  }
+  if (opts.signal?.aborted) {
+    throw new FramexError('ABORTED', 'framex request aborted before starting');
+  }
+  if (opts.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)) {
+    throw new FramexError('TIMEOUT', `framex timeoutMs must be a positive finite number, got ${opts.timeoutMs}`);
   }
 
   const bin = _resolveEngineBinary();
@@ -366,11 +519,76 @@ export async function _invokeEngine<T>(
   return new Promise<T>((resolve, reject) => {
     const child = spawn(bin, ['--sdk-ipc'], { stdio: ['pipe', 'pipe', 'pipe'] });
     trackChild(child);
+    child.stdin.on('error', () => {
+      // Ignore EPIPE on early child termination
+    });
     let stdoutBuf = '';
     let stderrBuf = '';
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const stdoutDec = new StringDecoder('utf8');
     const stderrDec = new StringDecoder('utf8');
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
+
+    const settleResolve = (val: T) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const cancelChild = (code: 'ABORTED' | 'TIMEOUT', message: string) => {
+      if (settled) return;
+      settleReject(new FramexError(code, message));
+      try {
+        child.stdout.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        child.stdin.end();
+      } catch {
+        // ignore
+      }
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, 2000).unref();
+      child.once('close', () => clearTimeout(killTimer));
+    };
+
+    const onAbort = () => cancelChild('ABORTED', 'framex request aborted by AbortSignal');
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    if (opts.timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        cancelChild('TIMEOUT', `framex request timed out after ${opts.timeoutMs} ms`);
+      }, opts.timeoutMs);
+      timer.unref?.();
+    }
 
     const handleLine = (line: string) => {
       const trimmed = line.trim();
@@ -391,21 +609,23 @@ export async function _invokeEngine<T>(
           });
         } catch (err) {
           if (!settled) {
-            settled = true;
+            try {
+              child.stdout.destroy();
+            } catch {
+              // ignore
+            }
             try {
               child.kill();
             } catch {
               // ignore
             }
-            reject(err instanceof Error ? err : new Error(String(err)));
+            settleReject(err instanceof Error ? err : new Error(String(err)));
           }
         }
       } else if (msg.event === 'result' && msg.ok) {
-        settled = true;
-        resolve(msg.data as T);
+        settleResolve(msg.data as T);
       } else if (msg.event === 'error') {
-        settled = true;
-        reject(new FramexError(msg.code ?? 'ENGINE_ERROR', msg.message ?? 'unknown error', msg.diagnostics ?? []));
+        settleReject(new FramexError(msg.code ?? 'ENGINE_ERROR', msg.message ?? 'unknown error', msg.diagnostics ?? []));
       }
     };
 
@@ -421,29 +641,39 @@ export async function _invokeEngine<T>(
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrBuf = appendBoundedStderr(stderrBuf, stderrDec.write(chunk));
+      const text = stderrDec.write(chunk);
+      stderrBuf = appendBoundedStderr(stderrBuf, text);
+      if (text) {
+        try {
+          opts.onStderr?.(text);
+        } catch {
+          // ignore observer callback errors
+        }
+      }
     });
 
     child.on('error', (err) => {
-      if (!settled) {
-        settled = true;
-        reject(new FramexError('SPAWN_ERROR', `Failed to start framex native engine: ${err.message}`));
-      }
+      settleReject(new FramexError('SPAWN_ERROR', `Failed to start framex native engine: ${err.message}`));
     });
 
     child.on('close', (code) => {
       stdoutBuf += stdoutDec.end();
-      stderrBuf = appendBoundedStderr(stderrBuf, stderrDec.end());
-      if (stdoutBuf.trim()) handleLine(stdoutBuf);
-      if (!settled) {
-        settled = true;
-        reject(
-          new FramexError(
-            'ENGINE_EXIT',
-            `framex native engine exited with code ${code} without result${stderrBuf ? `: ${stderrBuf.trim()}` : ''}`,
-          ),
-        );
+      const stderrTail = stderrDec.end();
+      stderrBuf = appendBoundedStderr(stderrBuf, stderrTail);
+      if (stderrTail) {
+        try {
+          opts.onStderr?.(stderrTail);
+        } catch {
+          // ignore observer callback errors
+        }
       }
+      if (stdoutBuf.trim()) handleLine(stdoutBuf);
+      settleReject(
+        new FramexError(
+          'ENGINE_EXIT',
+          `framex native engine exited with code ${code} without result${stderrBuf ? `: ${stderrBuf.trim()}` : ''}`,
+        ),
+      );
     });
 
     child.stdin.end(framed);
@@ -475,6 +705,9 @@ export async function _startPreview(
   return new Promise<PreviewHandle>((resolve, reject) => {
     const child = spawn(bin, ['--sdk-ipc'], { stdio: ['pipe', 'pipe', 'pipe'] });
     trackChild(child);
+    child.stdin.on('error', () => {
+      // Ignore EPIPE on early child termination
+    });
     let stdoutBuf = '';
     let stderrBuf = '';
     let readySettled = false;
@@ -500,6 +733,7 @@ export async function _startPreview(
       }
       if (msg.event === 'preview_ready' && !readySettled) {
         readySettled = true;
+        const shutdownToken = typeof msg.shutdown_token === 'string' ? msg.shutdown_token : '';
         const info: PreviewReadyInfo = {
           url: msg.url,
           host: msg.host,
@@ -517,14 +751,16 @@ export async function _startPreview(
         }
         const close = async (): Promise<void> => {
           if (closed) return;
+          const targetUrl = new URL(info.url);
           await new Promise<void>((resReq) => {
             const req = http.request(
               {
-                hostname: info.host,
-                port: info.port,
+                hostname: targetUrl.hostname,
+                port: Number(targetUrl.port) || info.port,
                 path: '/api/shutdown',
                 method: 'POST',
                 timeout: 1500,
+                headers: shutdownToken ? { 'X-Framex-Token': shutdownToken } : undefined,
               },
               (resp) => {
                 resp.resume();

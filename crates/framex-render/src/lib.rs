@@ -3110,4 +3110,356 @@ mod tests {
         });
         assert!(!right_half_nonblack, "wrapped text painted past max_width=110 inside 400px slot");
     }
+
+    #[test]
+    fn m5a_sksl_uniform_types_exif_orientation_text_stroke_bg_layout_svg_and_backdrop_cache() {
+        // 1. validate_scene_sksl catches uniform type mismatches and child_name collision
+        let bad_sksl_scene = SceneDocument {
+            layers: vec![LayerNode {
+                id: "sksl_bad".into(),
+                from: 0,
+                duration: 2,
+                filter: Some(LayerFilter {
+                    shader: Some(SkslShaderSpec {
+                        sksl: "uniform shader content; uniform float u_resolution; uniform vec4 u_tint; half4 main(float2 coord) { return content.eval(coord) * u_tint.r + half4(u_resolution); }".into(),
+                        child_name: "content".into(),
+                        uniforms: HashMap::from([(
+                            "u_tint".into(),
+                            ShaderUniformValue::Float {
+                                value: AnimatedNumber::constant(1.0),
+                            },
+                        )]),
+                        image_uniforms: HashMap::from([("content".into(), "img1".into())]),
+                        sample_radius: 0.0,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..empty_scene(64, 64, 2, vec![])
+        };
+        let sksl_diags = validate_scene_sksl(&bad_sksl_scene);
+        let sksl_codes: std::collections::HashSet<&str> =
+            sksl_diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(sksl_codes.contains("SKSL_CHILD_NAME_COLLISION"), "{sksl_diags:?}");
+        assert!(
+            sksl_diags
+                .iter()
+                .any(|d| d.code == "SKSL_UNIFORM_TYPE_MISMATCH" && d.path.ends_with(".sksl")),
+            "expected built-in uniform type mismatch on .sksl, got {sksl_diags:?}"
+        );
+        assert!(
+            sksl_diags
+                .iter()
+                .any(|d| d.code == "SKSL_UNIFORM_TYPE_MISMATCH" && d.path.ends_with(".uniforms.u_tint")),
+            "expected user uniform type mismatch on .uniforms.u_tint, got {sksl_diags:?}"
+        );
+
+        // 2. EXIF RightTop (90 deg CW) JPEG decodes upright with swapped dimensions (16x8 -> 8x16) and top half RED
+        let dir = tempfile::tempdir().unwrap();
+        let exif_jpg = dir.path().join("exif_rot90.jpg");
+        {
+            let info = ImageInfo::new((16, 8), ColorType::RGBA8888, AlphaType::Premul, None);
+            let mut surf = surfaces::raster(&info, None, None).unwrap();
+            let c = surf.canvas();
+            c.clear(Color::from_rgb(0, 0, 255));
+            let mut rp = Paint::default();
+            rp.set_color(Color::from_rgb(255, 0, 0));
+            c.draw_rect(Rect::from_xywh(0.0, 0.0, 8.0, 8.0), &rp);
+            let snap = surf.image_snapshot();
+            let encoded = skia_safe::jpeg_encoder::encode_image(
+                None,
+                &snap,
+                &skia_safe::jpeg_encoder::Options::default(),
+            )
+            .unwrap();
+            let raw = encoded.as_bytes();
+            assert_eq!(&raw[0..2], &[0xFF, 0xD8]);
+            // Minimal big-endian TIFF EXIF APP1 payload (36 bytes total, len=34) with Orientation (0x0112) = 6 (RightTop)
+            let app1: [u8; 36] = [
+                0xFF, 0xE1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0x00, 0x00, b'M', b'M', 0x00, 0x2A,
+                0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01,
+                0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ];
+            let mut out = Vec::with_capacity(raw.len() + app1.len());
+            out.extend_from_slice(&raw[0..2]);
+            out.extend_from_slice(&app1);
+            out.extend_from_slice(&raw[2..]);
+            std::fs::write(&exif_jpg, out).unwrap();
+        }
+        let mut exif_scene = empty_scene(32, 32, 2, vec![]);
+        exif_scene.images.push(ImageAsset {
+            id: "exif_img".into(),
+            path: exif_jpg.to_string_lossy().into(),
+        });
+        let exif_pool = AssetPool::load(&exif_scene, 16).unwrap();
+        match exif_pool.images.get("exif_img").unwrap() {
+            assets::StoredImageAsset::Raster(r) => {
+                assert_eq!((r.width, r.height), (8, 16), "90-deg EXIF JPEG must swap dims to 8x16");
+                let top_px = px_at(&r.pixels, 8, 4, 2);
+                let bot_px = px_at(&r.pixels, 8, 4, 13);
+                assert!(
+                    top_px[0] > 180 && top_px[2] < 80,
+                    "top half after RightTop rotation must be red, got {top_px:?}"
+                );
+                assert!(
+                    bot_px[2] > 180 && bot_px[0] < 80,
+                    "bottom half after RightTop rotation must be blue, got {bot_px:?}"
+                );
+            }
+            other => panic!("expected raster asset, got {}", std::any::type_name_of_val(other)),
+        }
+
+        // 3. Text with background_color + stroke keeps background behind stroke (outer stroke remains visible)
+        // AND TextAlign::Center with max_width=None draws visibly inside canvas [0..200]
+        let txt_scene = empty_scene(
+            200,
+            100,
+            2,
+            vec![
+                LayerNode {
+                    id: "txt_bg_stroke".into(),
+                    from: 0,
+                    duration: 2,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(20.0),
+                        y: AnimatedNumber::constant(10.0),
+                        ..Default::default()
+                    },
+                    kind: LayerKind::Text {
+                        text: AnimatedString::static_str("HI"),
+                        runs: vec![],
+                        max_width: Some(120.0),
+                        line_height: None,
+                        font_family: "sans-serif".into(),
+                        font_size: 40.0,
+                        font_weight: 700,
+                        italic: false,
+                        color: AnimatedColor::solid(ColorRgba::WHITE),
+                        background_color: Some(AnimatedColor::solid(ColorRgba::new(0, 0, 220, 255))),
+                        decoration: TextDecoration::None,
+                        align: TextAlign::Left,
+                        letter_spacing: 0.0,
+                        stroke: Some(StrokeSpec {
+                            color: AnimatedColor::solid(ColorRgba::new(240, 20, 20, 255)),
+                            fill: None,
+                            width: AnimatedNumber::constant(8.0),
+                            cap: StrokeCap::Round,
+                            join: StrokeJoin::Round,
+                            dash: vec![],
+                            dash_offset: AnimatedNumber::constant(0.0),
+                        }),
+                        shadow: None,
+                        max_lines: None,
+                        ellipsis: None,
+                    },
+                    ..Default::default()
+                },
+                LayerNode {
+                    id: "txt_center_unbounded".into(),
+                    from: 0,
+                    duration: 2,
+                    transform: TransformSpec {
+                        x: AnimatedNumber::constant(20.0),
+                        y: AnimatedNumber::constant(60.0),
+                        ..Default::default()
+                    },
+                    kind: LayerKind::Text {
+                        text: AnimatedString::static_str("OK"),
+                        runs: vec![],
+                        max_width: None,
+                        line_height: None,
+                        font_family: "sans-serif".into(),
+                        font_size: 24.0,
+                        font_weight: 700,
+                        italic: false,
+                        color: AnimatedColor::solid(ColorRgba::new(20, 240, 80, 255)),
+                        background_color: None,
+                        decoration: TextDecoration::None,
+                        align: TextAlign::Center,
+                        letter_spacing: 0.0,
+                        stroke: None,
+                        shadow: None,
+                        max_lines: None,
+                        ellipsis: None,
+                    },
+                    ..Default::default()
+                },
+            ],
+        );
+        let txt_pool = AssetPool::load(&txt_scene, 16).unwrap();
+        let mut txt_sess = RenderSession::new(200, 100, 1.0, BackendPreference::Cpu, txt_pool).unwrap();
+        let txt_px = txt_sess
+            .render_to_rgba(&evaluate_frame(&txt_scene, 0), &HashMap::new(), false)
+            .unwrap();
+        let red_stroke_visible = (10..55).any(|y| {
+            (20..120).any(|x| {
+                let p = px_at(&txt_px, 200, x, y);
+                p[0] > 180 && p[2] < 80
+            })
+        });
+        assert!(
+            red_stroke_visible,
+            "red outer text stroke must remain visible when background_color is set"
+        );
+        let green_center_visible = (55..95).any(|y| {
+            (15..120).any(|x| {
+                let p = px_at(&txt_px, 200, x, y);
+                p[1] > 180 && p[0] < 80
+            })
+        });
+        assert!(
+            green_center_visible,
+            "TextAlign::Center without max_width must render visibly inside [0..200]"
+        );
+
+        // 4. Auto-sized SVG in Flex layout resolves intrinsic 90x45 size instead of 0x0
+        let svg_path = dir.path().join("box.svg");
+        std::fs::write(
+            &svg_path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="45"><rect width="90" height="45" fill="#FF0000"/></svg>"##,
+        )
+        .unwrap();
+        let mut svg_scene = empty_scene(
+            200,
+            100,
+            2,
+            vec![LayerNode {
+                id: "flex_svg".into(),
+                from: 0,
+                duration: 2,
+                kind: LayerKind::Layout {
+                    display: LayoutDisplay::Flex,
+                    width: LayoutLength::Px {
+                        value: AnimatedNumber::constant(200.0),
+                    },
+                    height: LayoutLength::Px {
+                        value: AnimatedNumber::constant(100.0),
+                    },
+                    padding: LayoutEdges::default(),
+                    row_gap: AnimatedNumber::constant(0.0),
+                    column_gap: AnimatedNumber::constant(0.0),
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::NoWrap,
+                    justify_content: LayoutAlignContent::Normal,
+                    align_items: LayoutAlignItems::FlexStart,
+                    justify_items: LayoutAlignItems::Normal,
+                    align_content: LayoutAlignContent::Normal,
+                    grid_template_columns: vec![],
+                    grid_template_rows: vec![],
+                    radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
+                    fill: None,
+                    stroke: None,
+                    clip_content: false,
+                    children: vec![LayerNode {
+                        id: "svg_item".into(),
+                        from: 0,
+                        duration: 2,
+                        kind: LayerKind::Image {
+                            asset_id: "svg_box".into(),
+                            width: AnimatedNumber::constant(0.0),
+                            height: AnimatedNumber::constant(0.0),
+                            fit: FitMode::Contain,
+                            radius: AnimatedNumber::constant(0.0),
+                            corner_radii: None,
+                            src_rect: None,
+                            sprite_sheet: None,
+                            trim_start_sec: 0.0,
+                            playback_rate: 1.0,
+                            overflow: VideoOverflow::Hold,
+                        },
+                        ..Default::default()
+                    }],
+                },
+                ..Default::default()
+            }],
+        );
+        svg_scene.images.push(ImageAsset {
+            id: "svg_box".into(),
+            path: svg_path.to_string_lossy().into(),
+        });
+        let svg_pool = AssetPool::load(&svg_scene, 16).unwrap();
+        let svg_rep = inspect_scene_layout(&svg_scene, &[0], &svg_pool);
+        let svg_node = svg_rep.frames[0]
+            .nodes
+            .iter()
+            .find(|n| n.id == "svg_item")
+            .unwrap();
+        assert!(
+            (svg_node.width - 90.0).abs() < 1.0 && (svg_node.height - 45.0).abs() < 1.0,
+            "auto-sized SVG in flex container must resolve intrinsic 90x45, got {svg_node:?}"
+        );
+
+        // 5. Parent Group with cache_key must NOT disable descendant backdrop_blur
+        let bd_scene = empty_scene(
+            100,
+            100,
+            2,
+            vec![
+                LayerNode {
+                    id: "bg_split".into(),
+                    from: 0,
+                    duration: 2,
+                    kind: LayerKind::Rect {
+                        width: AnimatedNumber::constant(50.0),
+                        height: AnimatedNumber::constant(100.0),
+                        radius: AnimatedNumber::constant(0.0),
+                        corner_radii: None,
+                        fill: Some(PaintFill::Solid {
+                            color: AnimatedColor::solid(ColorRgba::new(240, 20, 20, 255)),
+                        }),
+                        stroke: None,
+                    },
+                    ..Default::default()
+                },
+                LayerNode {
+                    id: "cached_parent".into(),
+                    from: 0,
+                    duration: 2,
+                    cache_key: Some("grp_with_backdrop".into()),
+                    kind: LayerKind::Group {
+                        preserve_3d: false,
+                        children: vec![LayerNode {
+                            id: "glass_child".into(),
+                            from: 0,
+                            duration: 2,
+                            transform: TransformSpec {
+                                x: AnimatedNumber::constant(30.0),
+                                y: AnimatedNumber::constant(20.0),
+                                ..Default::default()
+                            },
+                            filter: Some(LayerFilter {
+                                backdrop_blur: AnimatedNumber::constant(12.0),
+                                ..Default::default()
+                            }),
+                            kind: LayerKind::Rect {
+                                width: AnimatedNumber::constant(40.0),
+                                height: AnimatedNumber::constant(60.0),
+                                radius: AnimatedNumber::constant(0.0),
+                                corner_radii: None,
+                                fill: Some(PaintFill::Solid {
+                                    color: AnimatedColor::solid(ColorRgba::new(255, 255, 255, 40)),
+                                }),
+                                stroke: None,
+                            },
+                            ..Default::default()
+                        }],
+                    },
+                    ..Default::default()
+                },
+            ],
+        );
+        let bd_pool = AssetPool::load(&bd_scene, 16).unwrap();
+        let mut bd_sess = RenderSession::new(100, 100, 1.0, BackendPreference::Cpu, bd_pool).unwrap();
+        let bd_px = bd_sess
+            .render_to_rgba(&evaluate_frame(&bd_scene, 0), &HashMap::new(), false)
+            .unwrap();
+        // Just to the right of x=50 inside the glass card (x=54, y=50): blurred red light must bleed across x=50
+        let bleed = px_at(&bd_px, 100, 54, 50);
+        assert!(
+            bleed[0] > bleed[2] + 20,
+            "descendant backdrop_blur under cached parent must blur background red across seam: {bleed:?}"
+        );
+    }
 }

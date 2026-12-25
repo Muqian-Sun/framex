@@ -301,16 +301,25 @@ def _build_clock_wipe_paths(
     return {"kind": "samples", "values": samples}
 
 
-_RGBA_RE = re.compile(r"^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$", re.I)
+_RGBA_RE = re.compile(
+    r"^rgba?\(\s*([-+]?[\d.]+)\s*,\s*([-+]?[\d.]+)\s*,\s*([-+]?[\d.]+)(?:\s*,\s*([-+]?[\d.]+))?\s*\)$",
+    re.I,
+)
+
+
+def _clamp_byte(v: float) -> int:
+    if not math.isfinite(v):
+        raise ValueError(f"Invalid color component: {v!r}")
+    return max(0, min(255, round(v)))
 
 
 def parse_color(value: ColorInput) -> dict[str, int]:
     if isinstance(value, dict):
         return {
-            "r": int(value["r"]),
-            "g": int(value["g"]),
-            "b": int(value["b"]),
-            "a": int(value.get("a", 255)),
+            "r": _clamp_byte(float(value["r"])),
+            "g": _clamp_byte(float(value["g"])),
+            "b": _clamp_byte(float(value["b"])),
+            "a": _clamp_byte(float(value.get("a", 255))),
         }
     s = value.strip()
     if s.startswith("#"):
@@ -328,11 +337,14 @@ def parse_color(value: ColorInput) -> dict[str, int]:
             }
     m = _RGBA_RE.match(s)
     if m:
+        alpha_raw = float(m.group(4)) if m.group(4) is not None else 1.0
+        if not math.isfinite(alpha_raw):
+            raise ValueError(f"Unsupported color value: {value!r}")
         return {
-            "r": round(float(m.group(1))),
-            "g": round(float(m.group(2))),
-            "b": round(float(m.group(3))),
-            "a": round(float(m.group(4)) * 255) if m.group(4) is not None else 255,
+            "r": _clamp_byte(float(m.group(1))),
+            "g": _clamp_byte(float(m.group(2))),
+            "b": _clamp_byte(float(m.group(3))),
+            "a": _clamp_byte(max(0.0, min(1.0, alpha_raw)) * 255.0),
         }
     raise ValueError(f"Unsupported color value: {value!r}")
 
@@ -340,6 +352,8 @@ def parse_color(value: ColorInput) -> dict[str, int]:
 def _to_anim_num(val: NumberOrAnim | None, fallback: float, duration: int) -> dict[str, Any]:
     if val is None:
         return anim.constant(fallback)
+    if isinstance(val, bool):
+        raise TypeError(f"Expected numeric or animated number value, got bool: {val!r}")
     if isinstance(val, (int, float)):
         return anim.constant(float(val))
     if callable(val):
@@ -918,8 +932,9 @@ class SequenceBuilder:
         start = max(0, int(round(rel_from)))
         dur = max(0, min(self._duration - start, int(round(sub_duration))))
         child = SequenceBuilder(self._layers, self._from + start, dur, self._next_id, self.fps)
-        if build is not None and dur > 0:
-            build(child)
+        if build is not None:
+            if dur > 0:
+                build(child)
             return self
         return child
 
@@ -1773,11 +1788,14 @@ class Composition:
             scene_dur: int,
         ) -> dict[str, Any] | None:
             kind = str(tr.get("kind", "none"))
+            if kind not in {"none", "fade", "slide", "wipe", "flip", "clock_wipe", "zoom"}:
+                raise ValueError(f"Unsupported transition kind: {kind!r}")
             d = int(tr.get("duration", 0))
             if kind == "none" or d <= 0:
                 return None
             rng = [0, d] if role == "enter" else [scene_dur - d, scene_dur]
             easing = tr.get("easing") or Easing.cubic_in_out
+            valid_dirs = {"from_left", "from_right", "from_top", "from_bottom"}
 
             if kind == "fade":
                 if role == "enter":
@@ -1788,6 +1806,8 @@ class Composition:
 
             if kind == "slide":
                 direction = str(tr.get("direction", "from_right"))
+                if direction not in valid_dirs:
+                    raise ValueError(f"Unsupported slide transition direction: {direction!r}")
                 if direction == "from_right":
                     in_x, in_y, out_x, out_y = float(w), 0.0, float(-w), 0.0
                 elif direction == "from_left":
@@ -1807,9 +1827,11 @@ class Composition:
                 }
 
             if kind == "wipe":
+                direction = str(tr.get("direction", "from_left"))
+                if direction not in valid_dirs:
+                    raise ValueError(f"Unsupported wipe transition direction: {direction!r}")
                 if role == "exit":
                     return None
-                direction = str(tr.get("direction", "from_left"))
                 if direction == "from_left":
                     clip = {"kind": "rect", "x": 0.0, "y": 0.0, "width": anim.interpolate(rng, [0.0, float(w)], easing=easing), "height": float(h)}
                 elif direction == "from_right":
@@ -1834,6 +1856,8 @@ class Composition:
 
             if kind == "flip":
                 direction = str(tr.get("direction", "from_right"))
+                if direction not in valid_dirs:
+                    raise ValueError(f"Unsupported flip transition direction: {direction!r}")
                 persp = tr.get("perspective")
                 persp_val = float(persp) if persp is not None else float(max(w, h)) * 1.25
                 base: dict[str, Any] = {
@@ -1947,10 +1971,20 @@ class Composition:
     def to_scene_document(self) -> dict[str, Any]:
         return self._doc
 
-    def validate(self, *, session: FramexSession | None = None) -> ValidateResult:
+    def validate(
+        self,
+        *,
+        session: FramexSession | None = None,
+        timeout: float | None = None,
+        cancel_event: Any = None,
+        on_stderr: Callable[[str], None] | None = None,
+    ) -> ValidateResult:
         return _invoke_engine(  # type: ignore[return-value]
             {"op": "validate", "scene": self._doc},
             session=session or self._session,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            on_stderr=on_stderr,
         )
 
     def measure_text(
@@ -1969,6 +2003,9 @@ class Composition:
         max_lines: int | None = None,
         ellipsis: str | None = None,
         session: FramexSession | None = None,
+        timeout: float | None = None,
+        cancel_event: Any = None,
+        on_stderr: Callable[[str], None] | None = None,
     ) -> TextMetrics:
         all_fonts = list(self._doc["fonts"]) + list(fonts or [])
         return measure_text(
@@ -1985,6 +2022,9 @@ class Composition:
             max_lines=max_lines,
             ellipsis=ellipsis,
             session=session or self._session,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            on_stderr=on_stderr,
         )
 
     def fit_text(
@@ -2004,6 +2044,9 @@ class Composition:
         max_lines: int | None = None,
         ellipsis: str | None = None,
         session: FramexSession | None = None,
+        timeout: float | None = None,
+        cancel_event: Any = None,
+        on_stderr: Callable[[str], None] | None = None,
     ) -> FitTextResult:
         all_fonts = list(self._doc["fonts"]) + list(fonts or [])
         return fit_text(
@@ -2021,6 +2064,9 @@ class Composition:
             max_lines=max_lines,
             ellipsis=ellipsis,
             session=session or self._session,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            on_stderr=on_stderr,
         )
 
     def inspect_layout(
@@ -2028,6 +2074,9 @@ class Composition:
         frames: Sequence[int] | None = None,
         *,
         session: FramexSession | None = None,
+        timeout: float | None = None,
+        cancel_event: Any = None,
+        on_stderr: Callable[[str], None] | None = None,
     ) -> LayoutInspectResult:
         return _invoke_engine(  # type: ignore[return-value]
             {
@@ -2036,6 +2085,9 @@ class Composition:
                 "frames": [int(f) for f in (frames if frames is not None else [0])],
             },
             session=session or self._session,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            on_stderr=on_stderr,
         )
 
     def still(
@@ -2046,6 +2098,9 @@ class Composition:
         scale: float = 1.0,
         backend: BackendPreference = "auto",
         session: FramexSession | None = None,
+        timeout: float | None = None,
+        cancel_event: Any = None,
+        on_stderr: Callable[[str], None] | None = None,
     ) -> StillResult:
         return _invoke_engine(  # type: ignore[return-value]
             {
@@ -2057,6 +2112,9 @@ class Composition:
                 "output_path": str(Path(output_path).resolve()),
             },
             session=session or self._session,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            on_stderr=on_stderr,
         )
 
     def grid(
@@ -2071,6 +2129,9 @@ class Composition:
         background: ColorInput = "#1A1A1A",
         backend: BackendPreference = "auto",
         session: FramexSession | None = None,
+        timeout: float | None = None,
+        cancel_event: Any = None,
+        on_stderr: Callable[[str], None] | None = None,
     ) -> GridResult:
         return _invoke_engine(  # type: ignore[return-value]
             {
@@ -2086,6 +2147,9 @@ class Composition:
                 "output_path": str(Path(output_path).resolve()),
             },
             session=session or self._session,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            on_stderr=on_stderr,
         )
 
     def render(
@@ -2102,6 +2166,9 @@ class Composition:
         cache_budget_mb: int | None = None,
         on_progress: Callable[[ProgressEvent], None] | None = None,
         session: FramexSession | None = None,
+        timeout: float | None = None,
+        cancel_event: Any = None,
+        on_stderr: Callable[[str], None] | None = None,
     ) -> RenderResult:
         norm_outputs = []
         for o in outputs:
@@ -2140,6 +2207,9 @@ class Composition:
             {"op": "render", "scene": self._doc, "options": options},
             session=session or self._session,
             on_progress=on_progress,  # type: ignore[arg-type]
+            timeout=timeout,
+            cancel_event=cancel_event,
+            on_stderr=on_stderr,
         )
 
     def preview(
@@ -2180,6 +2250,9 @@ def measure_text(
     max_lines: int | None = None,
     ellipsis: str | None = None,
     session: FramexSession | None = None,
+    timeout: float | None = None,
+    cancel_event: Any = None,
+    on_stderr: Callable[[str], None] | None = None,
 ) -> TextMetrics:
     ir_runs = [
         {
@@ -2214,6 +2287,9 @@ def measure_text(
             "ellipsis": ellipsis,
         },
         session=session,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_stderr=on_stderr,
     )
 
 
@@ -2233,6 +2309,9 @@ def fit_text(
     max_lines: int | None = None,
     ellipsis: str | None = None,
     session: FramexSession | None = None,
+    timeout: float | None = None,
+    cancel_event: Any = None,
+    on_stderr: Callable[[str], None] | None = None,
 ) -> FitTextResult:
     ir_fonts = [{"family": str(f["family"]), "path": str(Path(f["path"]).resolve())} for f in (fonts or [])]
     return _invoke_engine(  # type: ignore[return-value]
@@ -2253,16 +2332,25 @@ def fit_text(
             "ellipsis": ellipsis,
         },
         session=session,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_stderr=on_stderr,
     )
 
 
 def probe(
     *,
     session: FramexSession | None = None,
+    timeout: float | None = None,
+    cancel_event: Any = None,
+    on_stderr: Callable[[str], None] | None = None,
 ) -> HostProbeReport:
     return _invoke_engine(  # type: ignore[return-value]
         {"op": "probe"},
         session=session,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_stderr=on_stderr,
     )
 
 
@@ -2270,11 +2358,17 @@ def inspect_media(
     path: str | Path,
     *,
     session: FramexSession | None = None,
+    timeout: float | None = None,
+    cancel_event: Any = None,
+    on_stderr: Callable[[str], None] | None = None,
 ) -> MediaInfo:
     """Inspects video, audio, static image, SVG, or animated GIF / WebP metadata in-process."""
     return _invoke_engine(  # type: ignore[return-value]
         {"op": "inspect_media", "path": str(Path(path).resolve())},
         session=session,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_stderr=on_stderr,
     )
 
 
@@ -2294,6 +2388,9 @@ def analyze_audio(
     start_sec: float = 0.0,
     duration_sec: float | None = None,
     session: FramexSession | None = None,
+    timeout: float | None = None,
+    cancel_event: Any = None,
+    on_stderr: Callable[[str], None] | None = None,
 ) -> AudioAnalysisReport:
     """Analyzes an audio (or video) file with SIMD realfft into frame-aligned RMS, bands, and beats."""
     return _invoke_engine(  # type: ignore[return-value]
@@ -2314,6 +2411,9 @@ def analyze_audio(
             "duration_sec": float(duration_sec) if duration_sec is not None else None,
         },
         session=session,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_stderr=on_stderr,
     )
 
 
@@ -2326,6 +2426,9 @@ def parse_captions(
     max_chars_per_cue: int | None = None,
     offset_sec: float = 0.0,
     session: FramexSession | None = None,
+    timeout: float | None = None,
+    cancel_event: Any = None,
+    on_stderr: Callable[[str], None] | None = None,
 ) -> ParsedCaptions:
     """Parses SRT, WebVTT (with inline karaoke timestamps), or Whisper JSON into timed word-level cues."""
     return _invoke_engine(  # type: ignore[return-value]
@@ -2339,6 +2442,9 @@ def parse_captions(
             "offset_sec": float(offset_sec),
         },
         session=session,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_stderr=on_stderr,
     )
 
 
@@ -2348,6 +2454,9 @@ def highlight_code(
     language: str = "txt",
     theme: str = "OneHalfDark",
     session: FramexSession | None = None,
+    timeout: float | None = None,
+    cancel_event: Any = None,
+    on_stderr: Callable[[str], None] | None = None,
 ) -> HighlightedCode:
     """Highlights source code via native Rust syntect + two-face (100+ languages, 30+ themes)."""
     return _invoke_engine(  # type: ignore[return-value]
@@ -2358,4 +2467,7 @@ def highlight_code(
             "theme": theme,
         },
         session=session,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_stderr=on_stderr,
     )

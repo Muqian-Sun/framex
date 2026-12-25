@@ -31,7 +31,32 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Verify workspace, SDK & release tag version parity
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text("utf-8"))
+          ws_ver = cargo["workspace"]["package"]["version"]
+          py_ver = tomllib.loads(Path("sdks/python/pyproject.toml").read_text("utf-8"))["project"]["version"]
+          ts_ver = json.loads(Path("sdks/typescript/package.json").read_text("utf-8"))["version"]
+          assert ws_ver == py_ver == ts_ver, f"Version mismatch: Cargo={ws_ver}, Py={py_ver}, TS={ts_ver}"
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref[len("refs/tags/v"):]
+              assert tag_ver == ws_ver, f"Release tag v{tag_ver} does not match workspace/SDK version {ws_ver}"
+          print(f"Verified version parity: {ws_ver} (ref={ref})")
+          PY
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -39,17 +64,24 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Cache lean FFmpeg 8.0.1 (macOS)
-        if: runner.os == 'macOS'
-        uses: actions/cache@v4
-        with:
-          path: /tmp/framex-ffmpeg8
-          key: framex-lean-ffmpeg-8.0.1-macos-arm64-v1
-
-      - name: Build lean FFmpeg 8.0.1 & install codec deps (macOS)
+      - name: Install Homebrew codec deps (macOS)
+        id: mac-codec-deps
         if: runner.os == 'macOS'
         run: |
           brew install pkg-config x264 x265 libvpx opus
+          hash=$(brew list --versions x264 x265 libvpx opus | shasum -a 256 | cut -c1-16)
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+
+      - name: Cache lean FFmpeg 8.0.1 (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v6
+        with:
+          path: /tmp/framex-ffmpeg8
+          key: framex-lean-ffmpeg-8.0.1-macos-arm64-${{ steps.mac-codec-deps.outputs.hash }}-v2
+
+      - name: Build lean FFmpeg 8.0.1 (macOS)
+        if: runner.os == 'macOS'
+        run: |
           if [ ! -f /tmp/framex-ffmpeg8/lib/pkgconfig/libavcodec.pc ]; then
             FF_SRC="/tmp/ff8-src"
             rm -rf "$FF_SRC" /tmp/framex-ffmpeg8
@@ -81,7 +113,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config clang libclang-dev libvulkan1 libfreetype-dev libfontconfig1-dev libegl-dev libgl-dev libgles-dev libwayland-dev fonts-noto-cjk patchelf
-          curl -sL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
+          curl -fsSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
           sudo mkdir -p /opt/ffmpeg8
           sudo tar -xJf /tmp/ff8.tar.xz --strip-components=1 -C /opt/ffmpeg8
           for pc in /opt/ffmpeg8/lib/pkgconfig/*.pc; do sudo sed -i 's|^prefix=.*|prefix=/opt/ffmpeg8|' "$pc"; done
@@ -113,11 +145,6 @@ jobs:
           cargo test --workspace
           cargo build --release -p framex-runtime
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: Stage encapsulated native engine & FFmpeg libraries (macOS)
         if: runner.os == 'macOS'
         run: python scripts/bundle_runtime.py --binary target/release/framex-runtime --ffmpeg-lib-dir /tmp/framex-ffmpeg8/lib --dest sdks/python/src/framex/bin sdks/typescript/bin
@@ -132,7 +159,7 @@ jobs:
         run: python scripts/bundle_runtime.py --binary target\release\framex-runtime.exe --ffmpeg-lib-dir C:\ffmpeg8\bin --dest sdks\python\src\framex\bin sdks\typescript\bin
 
       - name: Setup Node.js & build self-contained @framex/sdk tarball
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
 
@@ -222,7 +249,7 @@ jobs:
         run: python scripts/verify_wheel.py --verify-artifacts-dir release-artifacts
 
       - name: Upload platform SDK packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sdk-${{ matrix.target }}
           path: release-artifacts/*
@@ -235,7 +262,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Download all SDK artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -249,7 +276,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |

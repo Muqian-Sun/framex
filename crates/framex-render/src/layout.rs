@@ -507,14 +507,32 @@ fn measure_leaf_layer(
             height,
             ..
         } => {
-            let (iw, ih) = if *width > 0.0 || *height > 0.0 {
-                (*width, *height)
-            } else if let Some(StoredImageAsset::Raster(r)) = assets.images.get(asset_id) {
-                (r.width as f32, r.height as f32)
-            } else if let Some(StoredImageAsset::Animated(a)) = assets.images.get(asset_id) {
-                (a.width as f32, a.height as f32)
-            } else {
-                (0.0, 0.0)
+            let intrinsic = match assets.images.get(asset_id) {
+                Some(StoredImageAsset::Raster(r)) => Some((r.width as f32, r.height as f32)),
+                Some(StoredImageAsset::Animated(a)) => Some((a.width as f32, a.height as f32)),
+                Some(StoredImageAsset::Svg(_)) => state.get_svg_dom(asset_id, assets).and_then(|dom| {
+                    let root = dom.root();
+                    let sz = root.intrinsic_size();
+                    if sz.width > 0.0 && sz.height > 0.0 {
+                        Some((sz.width, sz.height))
+                    } else {
+                        root.view_box().and_then(|vb| {
+                            if vb.width() > 0.0 && vb.height() > 0.0 {
+                                Some((vb.width(), vb.height()))
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                }),
+                None => None,
+            };
+            let (iw, ih) = match (*width > 0.0, *height > 0.0, intrinsic) {
+                (true, true, _) => (*width, *height),
+                (true, false, Some((aw, ah))) if aw > 0.0 && ah > 0.0 => (*width, *width * (ah / aw)),
+                (false, true, Some((aw, ah))) if aw > 0.0 && ah > 0.0 => (*height * (aw / ah), *height),
+                (false, false, Some((aw, ah))) => (aw, ah),
+                _ => (*width, *height),
             };
             taffy::Size {
                 width: known_dimensions.width.unwrap_or(iw).max(0.0),

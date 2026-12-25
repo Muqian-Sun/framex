@@ -68,47 +68,41 @@
 
 ## 安装指南
 
-预编译的自包含 SDK 安装包（已将原生 `framex-runtime` 引擎内置封装于各平台包内）发布于 [GitHub Releases (`v0.2.0`)](https://github.com/Muqian-Sun/framex/releases/tag/v0.2.0)，同页附带 `SHA256SUMS.txt` 校验文件。
+预编译的自包含 SDK 安装包（已将原生 `framex-runtime` 引擎与 FFmpeg 8 共享库完整打包封装于各平台包内）发布于 [GitHub Releases (`v0.3.0`)](https://github.com/Muqian-Sun/framex/releases/tag/v0.3.0)，同页附带 `SHA256SUMS.txt` 校验文件。
 
 ### 前置依赖
 
 1. **语言运行时**：**Python `>= 3.10`** 或 **Node.js `>= 20`**（CI 实测于 Node 22）。
-2. **FFmpeg 8 共享库**：内置原生二进制动态链接 FFmpeg 8 共享库（`libavcodec.62`、`libavformat.62`、`libavutil.60`、`libswscale.9`、`libswresample.6`），运行前请确保系统存在对应共享库：
-
-| 操作系统 | 安装 / 配置方式 |
-| --- | --- |
-| **macOS** | `brew install ffmpeg@8` |
-| **Linux (`x86_64`)** | 安装 FFmpeg 8.1 GPL 共享构建（如 [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) 的 `ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz` 并加入 `LD_LIBRARY_PATH`）；无头服务器建议安装 `fonts-noto-cjk` 以正常渲染中文 |
-| **Windows (`x86_64`)** | 安装 FFmpeg 8.1 GPL 共享构建（如 [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) 的 `ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip`）并将 `bin\` 目录加入 `PATH` |
+2. **FFmpeg 8 共享库（终端用户无需手动安装）**：从 `v0.3.0` 起，各平台 `.whl` 与 `.tgz` 均已**内置全量自包含**封装 FFmpeg 8 共享库（`v0.2.0` 仍需宿主预先配置 FFmpeg 8）；仅在[从源码构建](#从源码构建)时才需要本地开发库。无头 Linux 服务器建议安装 `fonts-noto-cjk` 以正常渲染中文文本。
 
 ### Python SDK (`framex`)
 
-从 [Release `v0.2.0`](https://github.com/Muqian-Sun/framex/releases/tag/v0.2.0) 安装对应平台预编译 wheel：
+从 [Release `v0.3.0`](https://github.com/Muqian-Sun/framex/releases/tag/v0.3.0) 安装对应平台预编译 wheel：
 
 ```bash
 # macOS (Apple Silicon arm64)
-pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-macosx_11_0_arm64.whl
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-0.3.0-py3-none-macosx_11_0_arm64.whl
 
 # Linux (x86_64)
-pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-manylinux_2_28_x86_64.whl
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-0.3.0-py3-none-manylinux_2_35_x86_64.whl
 
 # Windows (x86_64)
-pip install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-0.2.0-py3-none-win_amd64.whl
+pip install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-0.3.0-py3-none-win_amd64.whl
 ```
 
 ### TypeScript SDK (`@framex/sdk`)
 
-从 [Release `v0.2.0`](https://github.com/Muqian-Sun/framex/releases/tag/v0.2.0) 安装对应平台预编译 tarball：
+从 [Release `v0.3.0`](https://github.com/Muqian-Sun/framex/releases/tag/v0.3.0) 安装对应平台预编译 tarball：
 
 ```bash
 # macOS (Apple Silicon arm64)
-npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-macos-arm64.tgz
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-sdk-0.3.0-macos-arm64.tgz
 
 # Linux (x86_64)
-npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-linux-x86_64.tgz
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-sdk-0.3.0-linux-x86_64.tgz
 
 # Windows (x86_64)
-npm install https://github.com/Muqian-Sun/framex/releases/download/v0.2.0/framex-sdk-0.2.0-windows-x86_64.tgz
+npm install https://github.com/Muqian-Sun/framex/releases/download/v0.3.0/framex-sdk-0.3.0-windows-x86_64.tgz
 ```
 
 > **提示：** macOS Intel (`x86_64`) 与 Linux `arm64` 用户请参考 [从源码构建](#从源码构建)。
@@ -296,7 +290,7 @@ with comp.preview(open=True) as studio:
 
 ### 宿主平台矩阵
 
-| 平台 | GPU 光栅后端 | 硬件编码 / 解码 | 预编译发布包 (`v0.2.0`) |
+| 平台 | GPU 光栅后端 | 硬件编码 / 解码 | 预编译发布包 (`v0.3.0`) |
 | --- | --- | --- | --- |
 | **macOS Apple Silicon (`arm64`)** | Metal → CPU | VideoToolbox (`h264`, `hevc`) / 硬件解码 | `.whl` + `.tgz` |
 | **macOS Intel (`x86_64`)** | Metal → CPU | VideoToolbox / 硬件解码 | 源码构建 |
@@ -427,11 +421,11 @@ flowchart LR
   export RUSTFLAGS="-L native=$FF8_PREFIX/lib -C link-arg=-Wl,-rpath,$FF8_PREFIX/lib"
   ```
 
-- **Linux (Ubuntu 24.04)**
+- **Linux (Ubuntu 22.04 / 24.04)**
   ```bash
   sudo apt-get update
   sudo apt-get install -y pkg-config clang libclang-dev libvulkan1 libfreetype-dev libfontconfig1-dev libegl-dev libgl-dev libgles-dev libwayland-dev fonts-noto-cjk
-  curl -sL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
+  curl -fsSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz -o /tmp/ff8.tar.xz
   sudo mkdir -p /opt/ffmpeg8
   sudo tar -xJf /tmp/ff8.tar.xz --strip-components=1 -C /opt/ffmpeg8
   for pc in /opt/ffmpeg8/lib/pkgconfig/*.pc; do sudo sed -i 's|^prefix=.*|prefix=/opt/ffmpeg8|' "$pc"; done
@@ -478,6 +472,6 @@ python -W error -m unittest discover -s tests -v
 
 ## 贡献与开源许可
 
-欢迎提交 Issue 与 Pull Request。提交前请确保本地通过 Rust 工作区测试、TypeScript SDK 测试与 Python SDK 单元测试（CI 会在 macOS Apple Silicon、Ubuntu 24.04 无头环境及 Windows MSVC 上执行全量验证）。
+欢迎提交 Issue 与 Pull Request。提交前请确保本地通过 Rust 工作区测试、TypeScript SDK 测试与 Python SDK 单元测试（CI 会在 macOS Apple Silicon、Ubuntu 22.04 无头环境及 Windows MSVC 上执行全量验证）。
 
-本项目依据 **GNU General Public License v3.0 or later** 开源发布，详见 [LICENSE](./LICENSE)。
+本项目依据 **GNU General Public License v3.0 or later** 开源发布，详见 [LICENSE](./LICENSE) 与第三方及 FFmpeg 源码声明 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

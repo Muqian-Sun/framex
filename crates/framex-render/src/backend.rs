@@ -682,7 +682,12 @@ impl RenderSession {
                 .vulkan_ctx
                 .as_mut()
                 .and_then(|c| c.create_surface(w, h).ok())
-                .or_else(|| self.egl_ctx.as_mut().and_then(|c| c.create_surface(w, h).ok()));
+                .or_else(|| {
+                    self.egl_ctx.as_mut().and_then(|c| {
+                        c.make_current();
+                        c.create_surface(w, h).ok()
+                    })
+                });
             #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
             let extra = self.vulkan_ctx.as_mut().and_then(|c| c.create_surface(w, h).ok());
 
@@ -730,7 +735,12 @@ impl RenderSession {
             .vulkan_ctx
             .as_mut()
             .and_then(|c| c.create_surface_f16(w, h))
-            .or_else(|| self.egl_ctx.as_mut().and_then(|c| c.create_surface_f16(w, h)));
+            .or_else(|| {
+                self.egl_ctx.as_mut().and_then(|c| {
+                    c.make_current();
+                    c.create_surface_f16(w, h)
+                })
+            });
         #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
         let surf = self.vulkan_ctx.as_mut().and_then(|c| c.create_surface_f16(w, h));
 
@@ -783,7 +793,12 @@ impl RenderSession {
                     .vulkan_ctx
                     .as_mut()
                     .map(|v| &mut v.direct_context)
-                    .or_else(|| self.egl_ctx.as_mut().map(|e| &mut e.direct_context));
+                    .or_else(|| {
+                        self.egl_ctx.as_mut().map(|e| {
+                            e.make_current();
+                            &mut e.direct_context
+                        })
+                    });
                 #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
                 let mut gpu_ctx = self.vulkan_ctx.as_mut().map(|v| &mut v.direct_context);
 
@@ -829,6 +844,10 @@ impl RenderSession {
     }
 
     fn enqueue_surface_async_yuv420(&mut self, idx: usize, frame_tag: u32) {
+        #[cfg(target_os = "linux")]
+        if let Some(e) = &self.egl_ctx {
+            e.make_current();
+        }
         let completed = Arc::clone(&self.async_completed);
         let src_rect = IRect::from_wh(self.width as i32, self.height as i32);
         let dst_size = ISize::new(self.width as i32, self.height as i32);
@@ -838,7 +857,7 @@ impl RenderSession {
             src_rect,
             dst_size,
             RescaleGamma::Src,
-            RescaleMode::Nearest,
+            RescaleMode::Linear,
             move |res| {
                 if let Ok(mut q) = completed.lock() {
                     q.push_back((frame_tag, res));
@@ -863,7 +882,7 @@ impl RenderSession {
         eval: &EvaluatedFrame,
         video_frames: &HashMap<VideoFrameKey, DecodedVideoFrame>,
     ) -> Result<(), RenderError> {
-        if !self.supports_async_gpu_yuv() {
+        if !self.supports_async_gpu_yuv() || self.async_in_flight >= self.surfaces.len() {
             return Err(RenderError::ReadPixels);
         }
         let idx = self.ring_cursor % self.surfaces.len();
@@ -905,7 +924,10 @@ impl RenderSession {
         frame_tag: u32,
         samples: &[(EvaluatedFrame, HashMap<VideoFrameKey, DecodedVideoFrame>)],
     ) -> Result<(), RenderError> {
-        if samples.is_empty() || !self.supports_async_gpu_yuv() {
+        if samples.is_empty()
+            || !self.supports_async_gpu_yuv()
+            || self.async_in_flight >= self.surfaces.len()
+        {
             return Err(RenderError::ReadPixels);
         }
         if samples.len() == 1 {
@@ -933,6 +955,10 @@ impl RenderSession {
     where
         F: FnMut(u32, Option<AsyncYuvFrame<'_>>) -> Result<(), E>,
     {
+        #[cfg(target_os = "linux")]
+        if let Some(e) = &self.egl_ctx {
+            e.make_current();
+        }
         if let Some(ctx) = self.direct_context_mut() {
             if sync_wait {
                 ctx.submit(SubmitInfo {
@@ -1189,7 +1215,12 @@ impl RenderSession {
                     .vulkan_ctx
                     .as_mut()
                     .map(|v| &mut v.direct_context)
-                    .or_else(|| self.egl_ctx.as_mut().map(|e| &mut e.direct_context));
+                    .or_else(|| {
+                        self.egl_ctx.as_mut().map(|e| {
+                            e.make_current();
+                            &mut e.direct_context
+                        })
+                    });
                 #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
                 let mut gpu_ctx = self.vulkan_ctx.as_mut().map(|v| &mut v.direct_context);
 

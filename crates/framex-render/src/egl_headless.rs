@@ -406,6 +406,12 @@ mod linux_impl {
             &self.renderer_name
         }
 
+        pub(crate) fn make_current(&self) {
+            let _ = self
+                .egl
+                .make_current(self.display, self.surface, self.surface, Some(self.context));
+        }
+
         pub(crate) fn create_surface(&mut self, width: u32, height: u32) -> Result<Surface, RenderError> {
             let info = ImageInfo::new(
                 (width as i32, height as i32),

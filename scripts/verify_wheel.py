@@ -28,6 +28,7 @@ from pathlib import Path
 
 MIN_BINARY_BYTES = 1_000_000
 CORE_FFMPEG_PREFIXES = ("avcodec", "avformat", "avutil", "swresample", "swscale")
+REQUIRED_LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 STRIP_ENV_KEYS = (
     "_FRAMEX_ENGINE_PATH",
     "FRAMEX_RUNTIME_PATH",
@@ -84,6 +85,21 @@ def _extract_wheel_bin_basename(name: str) -> str | None:
     return None
 
 
+def _assert_wheel_license_files(names: list[str], source_label: str) -> None:
+    missing: list[str] = []
+    for req in REQUIRED_LICENSE_FILES:
+        ok = any(
+            n == req
+            or n.endswith(f".dist-info/licenses/{req}")
+            or n.endswith(f".dist-info/{req}")
+            for n in names
+        )
+        if not ok:
+            missing.append(req)
+    if missing:
+        raise SystemExit(f"Missing required GPL/notice files {missing} in {source_label}")
+
+
 def verify_wheel_archive(artifacts_dir: Path) -> Path:
     whls = sorted(artifacts_dir.glob("*.whl"))
     if len(whls) != 1:
@@ -92,11 +108,12 @@ def verify_wheel_archive(artifacts_dir: Path) -> Path:
     exe = _expected_exe()
 
     with zipfile.ZipFile(whl) as zf:
+        all_names = zf.namelist()
         entries = [i for i in zf.infolist() if _is_embedded_runtime_entry(i.filename, exe)]
         if len(entries) != 1:
             raise SystemExit(
                 f"Expected exactly 1 embedded {exe} in {whl.name}, found {len(entries)}; "
-                f"entries={zf.namelist()}"
+                f"entries={all_names}"
             )
         entry = entries[0]
         if entry.file_size < MIN_BINARY_BYTES:
@@ -104,8 +121,9 @@ def verify_wheel_archive(artifacts_dir: Path) -> Path:
                 f"Embedded runtime {entry.filename} in {whl.name} is suspiciously small: "
                 f"{entry.file_size} bytes (< {MIN_BINARY_BYTES})"
             )
-        bin_names = [b for name in zf.namelist() if (b := _extract_wheel_bin_basename(name)) is not None]
+        bin_names = [b for name in all_names if (b := _extract_wheel_bin_basename(name)) is not None]
         _assert_core_ffmpeg_libs(bin_names, whl.name)
+        _assert_wheel_license_files(all_names, whl.name)
         print(
             f"Verified wheel archive: {whl.name} -> {entry.filename} "
             f"({entry.file_size} bytes, {len(bin_names)} bin files)"
@@ -124,6 +142,7 @@ def verify_wheel_install_smoke(whl: Path) -> None:
 
         env = _clean_smoke_env()
         out_mp4 = (target_dir / "wheel_smoke.mp4").resolve()
+        out_webp = (target_dir / "wheel_smoke.webp").resolve()
         smoke_code = "\n".join(
             [
                 "import sys",
@@ -132,6 +151,7 @@ def verify_wheel_install_smoke(whl: Path) -> None:
                 "target = Path(sys.argv[1]).resolve()",
                 "exe = sys.argv[2]",
                 "out_mp4 = Path(sys.argv[3]).resolve()",
+                "out_webp = Path(sys.argv[4]).resolve()",
                 "sys.path.insert(0, str(target))",
                 "import framex",
                 "import framex._runtime as rt",
@@ -145,20 +165,29 @@ def verify_wheel_install_smoke(whl: Path) -> None:
                 "assert info['engine_version'] == pkg_ver, f'version mismatch: {info} vs {pkg_ver}'",
                 "comp = framex.Composition('WheelSmoke', 64, 64, 10, 4, background='#000000')",
                 "with comp.sequence(0, 4) as s:",
-                "    s.rect(x=0, y=0, width=32, height=32, fill='#38BDF8')",
+                "    s.rect(x=framex.anim.interpolate([0, 3], [0, 24]), y=8, width=28, height=28, fill='#38BDF8')",
+                "    s.text(text='Hi', x=8, y=40, font_size=14, color='#F8FAFC')",
                 "comp.render(",
-                "    [{'path': str(out_mp4), 'codec': 'h264', 'encoder': 'software', 'preset': 'ultrafast'}],",
+                "    [",
+                "        {'path': str(out_mp4), 'codec': 'h264', 'encoder': 'software', 'preset': 'ultrafast'},",
+                "        {'path': str(out_webp), 'codec': 'webp'},",
+                "    ],",
                 "    backend='cpu',",
                 ")",
                 "assert out_mp4.is_file() and out_mp4.stat().st_size > 100, f'missing rendered mp4: {out_mp4}'",
+                "assert out_webp.is_file() and out_webp.stat().st_size > 100, f'missing rendered webp: {out_webp}'",
                 "media = framex.inspect_media(str(out_mp4))",
                 "assert media['media_type'] == 'video', f'unexpected media: {media}'",
                 "assert media['video']['width'] == 64 and media['video']['height'] == 64, f'bad dims: {media}'",
+                "webp_info = framex.inspect_media(str(out_webp))",
+                "assert webp_info['media_type'] == 'image' and webp_info['format_name'] == 'webp', f'unexpected webp: {webp_info}'",
+                "assert webp_info['video']['width'] == 64 and webp_info['video']['height'] == 64, f'bad webp dims: {webp_info}'",
+                "assert webp_info['video']['is_animated'] and (webp_info['video']['frame_count'] or 0) >= 2, f'not animated: {webp_info}'",
                 "print('Verified isolated wheel smoke:', bin_path, pkg_ver, info.get('gpu_backend'))",
             ]
         )
         subprocess.run(
-            [sys.executable, "-I", "-S", "-c", smoke_code, str(target_dir), exe, str(out_mp4)],
+            [sys.executable, "-I", "-S", "-c", smoke_code, str(target_dir), exe, str(out_mp4), str(out_webp)],
             cwd=str(target_dir),
             env=env,
             check=True,
@@ -175,9 +204,12 @@ def verify_tgz_archive(artifacts_dir: Path) -> Path:
     with tarfile.open(tgz, "r:gz") as tf:
         members = tf.getmembers()
         bin_names: list[str] = []
+        top_files: set[str] = set()
         runtime_member: tarfile.TarInfo | None = None
         for m in members:
             norm = m.name.lstrip("./")
+            if m.isfile():
+                top_files.add(norm)
             if norm.startswith("package/bin/"):
                 rel = norm[len("package/bin/") :]
                 if rel and "/" not in rel and m.isfile():
@@ -192,6 +224,9 @@ def verify_tgz_archive(artifacts_dir: Path) -> Path:
                 f"{runtime_member.size} bytes (< {MIN_BINARY_BYTES})"
             )
         _assert_core_ffmpeg_libs(bin_names, tgz.name)
+        missing_notices = [f for f in REQUIRED_LICENSE_FILES if f"package/{f}" not in top_files]
+        if missing_notices:
+            raise SystemExit(f"Missing required GPL/notice files {missing_notices} in {tgz.name}")
         print(
             f"Verified tgz archive: {tgz.name} -> {runtime_member.name} "
             f"({runtime_member.size} bytes, {len(bin_names)} bin files)"
@@ -219,6 +254,7 @@ def verify_tgz_install_smoke(tgz: Path) -> None:
         )
 
         out_mp4 = (target_dir / "tgz_smoke.mp4").resolve()
+        out_webp = (target_dir / "tgz_smoke.webp").resolve()
         smoke_mjs = target_dir / "smoke.mjs"
         smoke_mjs.write_text(
             "\n".join(
@@ -227,10 +263,11 @@ def verify_tgz_install_smoke(tgz: Path) -> None:
                     "import fs from 'node:fs';",
                     "import path from 'node:path';",
                     "import { fileURLToPath } from 'node:url';",
-                    "import { Composition, inspectMedia, probe } from '@framex/sdk';",
+                    "import { Composition, anim, inspectMedia, probe } from '@framex/sdk';",
                     "const targetDir = path.resolve(process.argv[2]);",
                     "const exe = process.argv[3];",
                     "const outMp4 = path.resolve(process.argv[4]);",
+                    "const outWebp = path.resolve(process.argv[5]);",
                     "const resolvedEntry = path.resolve(fileURLToPath(import.meta.resolve('@framex/sdk')));",
                     "const rel = path.relative(targetDir, resolvedEntry);",
                     "assert.ok(rel && !rel.startsWith('..') && !path.isAbsolute(rel), `imported outside target: ${resolvedEntry}`);",
@@ -241,24 +278,36 @@ def verify_tgz_install_smoke(tgz: Path) -> None:
                     "const comp = new Composition({",
                     "  id: 'TgzSmoke', width: 64, height: 64, fps: 10, totalFrames: 4, background: '#000000',",
                     "}).sequence(0, 4, (s) => {",
-                    "  s.rect({ x: 0, y: 0, width: 32, height: 32, fill: '#38BDF8' });",
+                    "  s.rect({ x: anim.interpolate([0, 3], [0, 24]), y: 8, width: 28, height: 28, fill: '#38BDF8' });",
+                    "  s.text({ text: 'Hi', x: 8, y: 40, fontSize: 14, color: '#F8FAFC' });",
                     "});",
                     "await comp.render({",
                     "  backend: 'cpu',",
-                    "  outputs: [{ path: outMp4, codec: 'h264', encoder: { mode: 'software' }, preset: 'ultrafast' }],",
+                    "  outputs: [",
+                    "    { path: outMp4, codec: 'h264', encoder: { mode: 'software' }, preset: 'ultrafast' },",
+                    "    { path: outWebp, codec: 'webp' },",
+                    "  ],",
                     "});",
                     "assert.ok(fs.existsSync(outMp4) && fs.statSync(outMp4).size > 100, `missing rendered mp4: ${outMp4}`);",
+                    "assert.ok(fs.existsSync(outWebp) && fs.statSync(outWebp).size > 100, `missing rendered webp: ${outWebp}`);",
                     "const media = await inspectMedia(outMp4);",
                     "assert.equal(media.media_type, 'video');",
                     "assert.equal(media.video?.width, 64);",
                     "assert.equal(media.video?.height, 64);",
+                    "const webpInfo = await inspectMedia(outWebp);",
+                    "assert.equal(webpInfo.media_type, 'image');",
+                    "assert.equal(webpInfo.format_name, 'webp');",
+                    "assert.equal(webpInfo.video?.width, 64);",
+                    "assert.equal(webpInfo.video?.height, 64);",
+                    "assert.equal(webpInfo.video?.is_animated, true);",
+                    "assert.ok((webpInfo.video?.frame_count ?? 0) >= 2);",
                     "console.log('Verified isolated tgz smoke:', expectedBin, info.engine_version, info.gpu_backend);",
                 ]
             ),
             encoding="utf-8",
         )
         subprocess.run(
-            [node_bin, str(smoke_mjs), str(target_dir), exe, str(out_mp4)],
+            [node_bin, str(smoke_mjs), str(target_dir), exe, str(out_mp4), str(out_webp)],
             cwd=str(target_dir),
             env=_clean_smoke_env(),
             check=True,

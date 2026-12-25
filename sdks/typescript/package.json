@@ -1,6 +1,6 @@
 {
   "name": "@framex/sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Official TypeScript SDK for the framex cross-platform GPU/CPU Rust video rendering engine for AI Agents.",
   "license": "GPL-3.0-or-later",
   "keywords": ["video", "rendering", "remotion", "skia", "ffmpeg", "rust", "ai-agent"],
@@ -23,7 +23,9 @@
   },
   "files": [
     "dist",
-    "bin"
+    "bin",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

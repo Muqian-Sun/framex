@@ -781,4 +781,176 @@ mod tests {
         scene.layers.clear();
         assert!(validate_scene(&scene, false).is_empty());
     }
+
+    #[test]
+    fn m5a_layout_motion_blur_duplicate_id_crop_overflow_and_stroke_dash() {
+        let layout_scene = SceneDocument {
+            id: "m5a_layout_mb".into(),
+            width: 320,
+            height: 240,
+            fps: 30.0,
+            total_frames: 10,
+            background: Some(ColorRgba::BLACK),
+            camera: None,
+            preserve_3d: false,
+            light_25d: None,
+            motion_blur: None,
+            fonts: vec![],
+            images: vec![],
+            image_sequences: vec![],
+            videos: vec![],
+            lotties: vec![],
+            audio_tracks: vec![],
+            frame_keys: None,
+            layers: vec![LayerNode {
+                id: "flex_root".into(),
+                from: 0,
+                duration: 10,
+                visible: true,
+                cache_key: None,
+                transform: TransformSpec::default(),
+                blend_mode: BlendMode::SrcOver,
+                filter: None,
+                clip: None,
+                matte: None,
+                motion_blur: None,
+                receive_light: true,
+                layout: None,
+                kind: LayerKind::Layout {
+                    display: LayoutDisplay::Flex,
+                    width: LayoutLength::Px {
+                        value: AnimatedNumber::constant(320.0),
+                    },
+                    height: LayoutLength::Px {
+                        value: AnimatedNumber::constant(240.0),
+                    },
+                    padding: LayoutEdges::default(),
+                    row_gap: AnimatedNumber::constant(0.0),
+                    column_gap: AnimatedNumber::constant(0.0),
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::NoWrap,
+                    justify_content: LayoutAlignContent::Normal,
+                    align_items: LayoutAlignItems::Stretch,
+                    justify_items: LayoutAlignItems::Normal,
+                    align_content: LayoutAlignContent::Normal,
+                    grid_template_columns: vec![],
+                    grid_template_rows: vec![],
+                    clip_content: false,
+                    radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
+                    fill: None,
+                    stroke: None,
+                    children: vec![
+                        LayerNode {
+                            id: "dup_child".into(),
+                            from: 0,
+                            duration: 10,
+                            visible: true,
+                            cache_key: None,
+                            transform: TransformSpec::default(),
+                            blend_mode: BlendMode::SrcOver,
+                            filter: None,
+                            clip: None,
+                            matte: None,
+                            motion_blur: Some(MotionBlurSpec {
+                                samples: 6,
+                                shutter_angle: 180.0,
+                                shutter_phase: -90.0,
+                            }),
+                            receive_light: true,
+                            layout: None,
+                            kind: LayerKind::Rect {
+                                width: AnimatedNumber::constant(40.0),
+                                height: AnimatedNumber::constant(40.0),
+                                radius: AnimatedNumber::constant(0.0),
+                                corner_radii: None,
+                                fill: Some(PaintFill::Solid {
+                                    color: AnimatedColor::Solid {
+                                        color: ColorRgba::WHITE,
+                                    },
+                                }),
+                                stroke: Some(StrokeSpec {
+                                    color: AnimatedColor::Solid {
+                                        color: ColorRgba::WHITE,
+                                    },
+                                    fill: None,
+                                    width: AnimatedNumber::constant(2.0),
+                                    cap: StrokeCap::Butt,
+                                    join: StrokeJoin::Miter,
+                                    dash: vec![4.0, 2.0, 1.0], // odd length -> invalid
+                                    dash_offset: AnimatedNumber::constant(0.0),
+                                }),
+                            },
+                        },
+                        LayerNode {
+                            id: "dup_child".into(),
+                            from: 0,
+                            duration: 10,
+                            visible: true,
+                            cache_key: None,
+                            transform: TransformSpec::default(),
+                            blend_mode: BlendMode::SrcOver,
+                            filter: None,
+                            clip: None,
+                            matte: None,
+                            motion_blur: None,
+                            receive_light: true,
+                            layout: None,
+                            kind: LayerKind::Rect {
+                                width: AnimatedNumber::constant(20.0),
+                                height: AnimatedNumber::constant(20.0),
+                                radius: AnimatedNumber::constant(0.0),
+                                corner_radii: None,
+                                fill: None,
+                                stroke: None,
+                            },
+                        },
+                    ],
+                },
+            }],
+        };
+
+        assert!(scene_has_motion_blur(&layout_scene));
+        assert_eq!(frame_motion_blur_samples(&layout_scene, 0), 6);
+
+        let diags = validate_scene(&layout_scene, false);
+        let codes: std::collections::HashSet<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains("DUPLICATE_LAYER_ID"), "got {diags:?}");
+        assert!(codes.contains("INVALID_STROKE_DASH"), "got {diags:?}");
+
+        let ro = RenderOptions {
+            scale: 1.0,
+            start_frame: None,
+            end_frame: None,
+            backend: BackendPreference::Auto,
+            workers: None,
+            chunks: None,
+            muted: false,
+            cache_budget_mb: None,
+            outputs: vec![OutputSpec {
+                output_path: "/tmp/out.mp4".into(),
+                codec: VideoCodec::H264,
+                encoder: EncoderPreference::Auto,
+                alpha: false,
+                width: None,
+                height: None,
+                crop: Some(CropSpec {
+                    x: u32::MAX - 4,
+                    y: 0,
+                    width: 16,
+                    height: 16,
+                }),
+                bitrate: None,
+                crf: None,
+                gop: None,
+                preset: None,
+                audio_bitrate: None,
+                audio_sample_rate: Some(1234),
+            }],
+        };
+        let rdiags = validate_render_options(&layout_scene, &ro);
+        let rcodes: std::collections::HashSet<&str> = rdiags.iter().map(|d| d.code.as_str()).collect();
+        assert!(rcodes.contains("CROP_OUT_OF_BOUNDS"), "got {rdiags:?}");
+        assert!(rcodes.contains("INVALID_AUDIO_SAMPLE_RATE"), "got {rdiags:?}");
+    }
 }

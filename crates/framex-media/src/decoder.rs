@@ -3,7 +3,7 @@
 //! SIMD NV12/YUV420P -> RGBA conversion, sequential streaming fast-path, accurate keyframe seek,
 //! and `Hold`/`Loop`/`Transparent` overflow semantics.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use rsmpeg::ffi;
 use rsmpeg::swscale::SwsContext;
 
 use crate::convert::try_convert_frame_to_rgba_simd;
+use crate::inspect::extract_stream_rotation;
 use crate::probe::{hw_device_prerequisites_met, MediaError};
 
 #[derive(Debug, Clone)]
@@ -156,6 +157,7 @@ struct VideoStreamDecoder {
     time_base: AVRational,
     codecpar: AVCodecParameters,
     duration_sec: Option<f64>,
+    rotation_deg: i32,
     // IMPORTANT: `dctx` MUST be declared before `_hw_fmt_opaque` so Rust drops `dctx` first!
     dctx: AVCodecContext,
     _hw_fmt_opaque: Option<Box<ffi::AVPixelFormat>>,
@@ -163,12 +165,14 @@ struct VideoStreamDecoder {
     hw_pix_fmt: Option<ffi::AVPixelFormat>,
     hw_frame_decoded: bool,
     sws: Option<SwsContext>,
-    sws_key: (i32, i32, ffi::AVPixelFormat),
+    sws_key: (i32, i32, ffi::AVPixelFormat, ffi::AVColorSpace, ffi::AVColorRange),
     // Recycled RGBA buffers eliminate repeated 31.6 MB Linux mmap/munmap page-fault storms on 4K nested video
     idle_rgba_bufs: Vec<Vec<u8>>,
     in_flight_rgba: Vec<Arc<Vec<u8>>>,
     buffer_allocs: usize,
+    recent_frames: VecDeque<DecodedRgbaFrame>,
     last_frame: Option<DecodedRgbaFrame>,
+    last_target_sec: f64,
     eof: bool,
 }
 
@@ -194,7 +198,7 @@ impl VideoStreamDecoder {
                 detail: "no video stream".into(),
             })?;
 
-        let (time_base, codecpar, duration_sec) = {
+        let (time_base, codecpar, duration_sec, rotation_deg) = {
             let st = &ictx.streams()[stream_index];
             let dur = if st.duration != ffi::AV_NOPTS_VALUE && st.duration > 0 && st.time_base.den > 0 {
                 Some((st.duration as f64) * (st.time_base.num as f64) / (st.time_base.den as f64))
@@ -203,7 +207,9 @@ impl VideoStreamDecoder {
             } else {
                 None
             };
-            (st.time_base, st.codecpar().clone(), dur)
+            let raw_rot = extract_stream_rotation(st.codecpar().as_ptr());
+            let snapped_rot = (((raw_rot + 45) / 90) * 90).rem_euclid(360);
+            (st.time_base, st.codecpar().clone(), dur, snapped_rot)
         };
 
         // Prefer libvpx-vp9 decoder for VP9 so WebM alpha planes (BlockAdditions) are decoded cleanly
@@ -230,17 +236,26 @@ impl VideoStreamDecoder {
             time_base,
             codecpar,
             duration_sec,
+            rotation_deg,
             dctx,
             _hw_fmt_opaque: hw_fmt_opaque,
             hw_device_name,
             hw_pix_fmt,
             hw_frame_decoded: false,
             sws: None,
-            sws_key: (0, 0, ffi::AV_PIX_FMT_NONE),
+            sws_key: (
+                0,
+                0,
+                ffi::AV_PIX_FMT_NONE,
+                ffi::AVCOL_SPC_UNSPECIFIED,
+                ffi::AVCOL_RANGE_UNSPECIFIED,
+            ),
             idle_rgba_bufs: Vec::new(),
             in_flight_rgba: Vec::new(),
             buffer_allocs: 0,
+            recent_frames: VecDeque::with_capacity(8),
             last_frame: None,
+            last_target_sec: 0.0,
             eof: false,
         })
     }
@@ -266,7 +281,7 @@ impl VideoStreamDecoder {
         vec![0u8; needed]
     }
 
-    fn fallback_to_software(&mut self) -> Result<(), MediaError> {
+    fn fallback_to_software(&mut self, resume_sec: f64) -> Result<(), MediaError> {
         let dec_codec = if self.codecpar.codec_id == ffi::AV_CODEC_ID_VP9 {
             AVCodec::find_decoder_by_name(c"libvpx-vp9")
                 .or_else(|| AVCodec::find_decoder(self.codecpar.codec_id))
@@ -286,8 +301,14 @@ impl VideoStreamDecoder {
         self.hw_pix_fmt = None;
         self.hw_frame_decoded = false;
         self.sws = None;
-        self.sws_key = (0, 0, ffi::AV_PIX_FMT_NONE);
-        self.seek_to(0.0)?;
+        self.sws_key = (
+            0,
+            0,
+            ffi::AV_PIX_FMT_NONE,
+            ffi::AVCOL_SPC_UNSPECIFIED,
+            ffi::AVCOL_RANGE_UNSPECIFIED,
+        );
+        self.seek_to(resume_sec.max(0.0))?;
         Ok(())
     }
 
@@ -297,6 +318,13 @@ impl VideoStreamDecoder {
         } else {
             None
         }
+    }
+
+    fn push_recent(&mut self, frame: &DecodedRgbaFrame) {
+        if self.recent_frames.len() >= 2 {
+            self.recent_frames.pop_front();
+        }
+        self.recent_frames.push_back(frame.clone());
     }
 
     fn seek_to(&mut self, target_sec: f64) -> Result<(), MediaError> {
@@ -311,6 +339,7 @@ impl VideoStreamDecoder {
         self.dctx.flush_buffers();
         self.eof = false;
         self.last_frame = None;
+        self.recent_frames.clear();
         Ok(())
     }
 
@@ -319,19 +348,19 @@ impl VideoStreamDecoder {
         cpu_frame: &AVFrame,
         colorspace: ffi::AVColorSpace,
         color_range: ffi::AVColorRange,
-    ) -> Result<Vec<u8>, MediaError> {
+    ) -> Result<(u32, u32, Vec<u8>), MediaError> {
         let w = cpu_frame.width as u32;
         let h = cpu_frame.height as u32;
         let mut rgba = self.acquire_rgba_buf((w as usize) * (h as usize) * 4);
 
         // Fast SIMD path for standard 8-bit 4:2:0 decoded frames (NV12 from VideoToolbox/NVDEC or YUV420P from software)
         if try_convert_frame_to_rgba_simd(cpu_frame, colorspace, color_range, &mut rgba)? {
-            return Ok(rgba);
+            return Ok(rotate_rgba_cw_if_needed(rgba, w, h, self.rotation_deg));
         }
 
         // General SwsContext path (yuva420p, yuva444p12le, 10-bit p010le, RGB, odd dims, etc.)
         let fmt = cpu_frame.format;
-        let key = (cpu_frame.width, cpu_frame.height, fmt);
+        let key = (cpu_frame.width, cpu_frame.height, fmt, colorspace, color_range);
         if self.sws.is_none() || self.sws_key != key {
             let sws = SwsContext::get_context(
                 cpu_frame.width,
@@ -349,6 +378,60 @@ impl VideoStreamDecoder {
                 path: self.path.clone(),
                 detail: "SwsContext init failed".into(),
             })?;
+            let (is_rgb, src_has_alpha) = unsafe {
+                let desc = ffi::av_pix_fmt_desc_get(fmt);
+                if desc.is_null() {
+                    (false, false)
+                } else {
+                    let flags = (*desc).flags as u64;
+                    (
+                        (flags & (ffi::AV_PIX_FMT_FLAG_RGB as u64)) != 0,
+                        (flags & (ffi::AV_PIX_FMT_FLAG_ALPHA as u64)) != 0,
+                    )
+                }
+            };
+            let _ = src_has_alpha;
+            if !is_rgb {
+                let cs_code = match colorspace {
+                    ffi::AVCOL_SPC_BT709 => ffi::SWS_CS_ITU709 as i32,
+                    ffi::AVCOL_SPC_BT2020_NCL | ffi::AVCOL_SPC_BT2020_CL => {
+                        ffi::SWS_CS_BT2020 as i32
+                    }
+                    ffi::AVCOL_SPC_SMPTE240M => ffi::SWS_CS_SMPTE240M as i32,
+                    _ => ffi::SWS_CS_ITU601 as i32,
+                };
+                let src_range = if color_range == ffi::AVCOL_RANGE_JPEG { 1 } else { 0 };
+                unsafe {
+                    let mut inv_tbl: *const i32 = std::ptr::null();
+                    let mut tbl: *const i32 = std::ptr::null();
+                    let mut cur_sr = 0;
+                    let mut cur_dr = 1;
+                    let mut brightness = 0;
+                    let mut contrast = 1 << 16;
+                    let mut saturation = 1 << 16;
+                    let _ = ffi::sws_getColorspaceDetails(
+                        sws.as_ptr() as *mut _,
+                        &mut inv_tbl as *mut *const i32 as *mut *mut i32,
+                        &mut cur_sr,
+                        &mut tbl as *mut *const i32 as *mut *mut i32,
+                        &mut cur_dr,
+                        &mut brightness,
+                        &mut contrast,
+                        &mut saturation,
+                    );
+                    let coeffs = ffi::sws_getCoefficients(cs_code);
+                    let _ = ffi::sws_setColorspaceDetails(
+                        sws.as_ptr() as *mut _,
+                        coeffs,
+                        src_range,
+                        coeffs,
+                        1, // full-range RGBA output
+                        brightness,
+                        contrast,
+                        saturation,
+                    );
+                }
+            }
             self.sws = Some(sws);
             self.sws_key = key;
         }
@@ -391,7 +474,7 @@ impl VideoStreamDecoder {
                 }
             }
         }
-        Ok(rgba)
+        Ok(rotate_rgba_cw_if_needed(rgba, w, h, self.rotation_deg))
     }
 
     fn decode_next(&mut self) -> Result<Option<DecodedRgbaFrame>, MediaError> {
@@ -423,9 +506,9 @@ impl VideoStreamDecoder {
                     if is_hw_surface {
                         let mut sw_frame = AVFrame::new();
                         if let Err(e) = sw_frame.hwframe_transfer_data(&frame) {
-                            if !self.hw_frame_decoded && !retried_sw {
+                            if !retried_sw {
                                 retried_sw = true;
-                                self.fallback_to_software()?;
+                                self.fallback_to_software(self.last_target_sec)?;
                                 continue;
                             }
                             return Err(MediaError::Decode {
@@ -438,8 +521,6 @@ impl VideoStreamDecoder {
                     }
 
                     let cpu_frame = sw_holder.as_ref().unwrap_or(&frame);
-                    let w = cpu_frame.width as u32;
-                    let h = cpu_frame.height as u32;
                     let (eff_cs, eff_range) = unsafe {
                         let cp = cpu_frame.as_ptr();
                         let cs = if orig_cs != ffi::AVCOL_SPC_UNSPECIFIED {
@@ -455,17 +536,18 @@ impl VideoStreamDecoder {
                         (cs, cr)
                     };
 
-                    let rgba = self.frame_to_rgba(cpu_frame, eff_cs, eff_range)?;
+                    let (out_w, out_h, rgba) = self.frame_to_rgba(cpu_frame, eff_cs, eff_range)?;
                     let rgba_arc = Arc::new(rgba);
                     if self.in_flight_rgba.len() < 16 {
                         self.in_flight_rgba.push(Arc::clone(&rgba_arc));
                     }
                     let decoded = DecodedRgbaFrame {
-                        width: w,
-                        height: h,
+                        width: out_w,
+                        height: out_h,
                         pts_sec,
                         rgba: rgba_arc,
                     };
+                    self.push_recent(&decoded);
                     self.last_frame = Some(decoded.clone());
                     return Ok(Some(decoded));
                 }
@@ -482,9 +564,9 @@ impl VideoStreamDecoder {
                             continue;
                         }
                         if let Err(e) = self.dctx.send_packet(Some(&pkt)) {
-                            if self.hw_device_name.is_some() && !self.hw_frame_decoded && !retried_sw {
+                            if self.hw_device_name.is_some() && !retried_sw {
                                 retried_sw = true;
-                                self.fallback_to_software()?;
+                                self.fallback_to_software(self.last_target_sec)?;
                                 fed = true;
                                 break;
                             }
@@ -506,9 +588,9 @@ impl VideoStreamDecoder {
                     return Ok(None);
                 }
                 Err(e) => {
-                    if self.hw_device_name.is_some() && !self.hw_frame_decoded && !retried_sw {
+                    if self.hw_device_name.is_some() && !retried_sw {
                         retried_sw = true;
-                        self.fallback_to_software()?;
+                        self.fallback_to_software(self.last_target_sec)?;
                         continue;
                     }
                     return Err(MediaError::Decode {
@@ -531,28 +613,49 @@ impl VideoStreamDecoder {
                 }
             }
         }
+        self.last_target_sec = target;
 
-        // Fast path: already at or just past target (within 4 ms tolerance — accurate up to 120fps)
-        if let Some(last) = &self.last_frame {
-            if target < last.pts_sec - 0.005 || target > last.pts_sec + 1.5 {
+        // O(1) recent-frame window lookup: satisfies both sparse VFR active intervals and
+        // small backward motion-blur sub-frame steps without keyframe seek thrashing.
+        for (idx, f) in self.recent_frames.iter().enumerate() {
+            if (target - f.pts_sec).abs() <= 0.002 {
+                return Ok(Some(f.clone()));
+            }
+            if let Some(next_f) = self.recent_frames.get(idx + 1) {
+                if f.pts_sec <= target && target < next_f.pts_sec - 0.002 {
+                    return Ok(Some(f.clone()));
+                }
+            }
+        }
+
+        if let Some(front) = self.recent_frames.front() {
+            let back_pts = self.recent_frames.back().map(|b| b.pts_sec).unwrap_or(front.pts_sec);
+            if target < front.pts_sec - 0.002 || target > back_pts + 1.5 {
                 self.seek_to(target)?;
-            } else if (target - last.pts_sec).abs() <= 0.004 {
-                return Ok(Some(last.clone()));
             }
         } else if target > 0.5 {
             self.seek_to(target)?;
         }
 
-        // Advance sequentially until we reach or cross `target`
+        // Advance sequentially until we find exact frame or first frame past target (holding active VFR `prev`)
         loop {
-            if let Some(last) = &self.last_frame {
-                if last.pts_sec >= target - 0.004 {
-                    return Ok(Some(last.clone()));
+            let prev = self.last_frame.clone();
+            if let Some(ref p) = prev {
+                if (target - p.pts_sec).abs() <= 0.002 {
+                    return Ok(Some(p.clone()));
                 }
             }
             match self.decode_next()? {
                 Some(frame) => {
-                    if frame.pts_sec >= target - 0.004 {
+                    if (frame.pts_sec - target).abs() <= 0.002 {
+                        return Ok(Some(frame));
+                    }
+                    if frame.pts_sec > target + 0.002 {
+                        if let Some(p) = prev {
+                            if p.pts_sec <= target + 0.002 {
+                                return Ok(Some(p));
+                            }
+                        }
                         return Ok(Some(frame));
                     }
                 }
@@ -577,6 +680,62 @@ impl VideoStreamDecoder {
                 }
             }
         }
+    }
+}
+
+fn rotate_rgba_cw_if_needed(rgba: Vec<u8>, w: u32, h: u32, deg: i32) -> (u32, u32, Vec<u8>) {
+    match deg.rem_euclid(360) {
+        90 | 180 | 270 => rotate_rgba_cw(&rgba, w, h, deg),
+        _ => (w, h, rgba),
+    }
+}
+
+/// Rotates an RGBA8888 pixel buffer clockwise by 90 / 180 / 270 degrees.
+pub(crate) fn rotate_rgba_cw(rgba: &[u8], w: u32, h: u32, deg: i32) -> (u32, u32, Vec<u8>) {
+    let norm = deg.rem_euclid(360);
+    let wu = w as usize;
+    let hu = h as usize;
+    match norm {
+        90 => {
+            let mut out = vec![0u8; wu * hu * 4];
+            for y in 0..hu {
+                for x in 0..wu {
+                    let s = (y * wu + x) * 4;
+                    let dx = hu - 1 - y;
+                    let dy = x;
+                    let d = (dy * hu + dx) * 4;
+                    out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+                }
+            }
+            (h, w, out)
+        }
+        180 => {
+            let mut out = vec![0u8; wu * hu * 4];
+            for y in 0..hu {
+                for x in 0..wu {
+                    let s = (y * wu + x) * 4;
+                    let dx = wu - 1 - x;
+                    let dy = hu - 1 - y;
+                    let d = (dy * wu + dx) * 4;
+                    out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+                }
+            }
+            (w, h, out)
+        }
+        270 => {
+            let mut out = vec![0u8; wu * hu * 4];
+            for y in 0..hu {
+                for x in 0..wu {
+                    let s = (y * wu + x) * 4;
+                    let dx = y;
+                    let dy = wu - 1 - x;
+                    let d = (dy * hu + dx) * 4;
+                    out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+                }
+            }
+            (h, w, out)
+        }
+        _ => (w, h, rgba.to_vec()),
     }
 }
 

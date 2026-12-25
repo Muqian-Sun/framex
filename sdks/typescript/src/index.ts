@@ -1,5 +1,5 @@
 export * from './types.js';
-export { FramexError, FramexSession } from './runtime.js';
+export { FramexError, FramexSession, type InvokeOptions } from './runtime.js';
 export * from './composition.js';
 export {
   heckbertNiceTicks,
