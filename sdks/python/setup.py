@@ -12,19 +12,26 @@ cmdclass: dict[str, type] = {}
 
 if HAS_BUNDLED_ENGINE:
     try:
-        from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
-
-        class _PlatformWheel(_bdist_wheel):
-            def finalize_options(self) -> None:
-                super().finalize_options()
-                self.root_is_pure = False
-
-            def get_tag(self) -> tuple[str, str, str]:
-                _, _, plat = super().get_tag()
-                return ("py3", "none", plat)
-
-        cmdclass["bdist_wheel"] = _PlatformWheel
+        from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
     except ImportError:
-        pass
+        try:
+            from wheel.bdist_wheel import bdist_wheel as _bdist_wheel  # type: ignore[no-redef]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Bundled framex-runtime binary detected in src/framex/bin, but neither "
+                "setuptools.command.bdist_wheel nor wheel.bdist_wheel is available to emit a "
+                "platform wheel tag."
+            ) from exc
+
+    class _PlatformWheel(_bdist_wheel):
+        def finalize_options(self) -> None:
+            super().finalize_options()
+            self.root_is_pure = False
+
+        def get_tag(self) -> tuple[str, str, str]:
+            _, _, plat = super().get_tag()
+            return ("py3", "none", plat)
+
+    cmdclass["bdist_wheel"] = _PlatformWheel
 
 setup(cmdclass=cmdclass)

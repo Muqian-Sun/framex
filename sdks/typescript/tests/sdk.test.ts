@@ -1297,3 +1297,83 @@ test('TypeScript SDK M4: onProgress recovery, codeBlock single shadow + short du
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('m5a: fail-closed env path, parseColor clamp, AbortSignal/timeoutMs recovery, and preview token shutdown', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-m5a-'));
+  const session = new FramexSession();
+  try {
+    // 1. Missing _FRAMEX_ENGINE_PATH must fail closed even when target/release exists
+    const prevEnv = process.env._FRAMEX_ENGINE_PATH;
+    process.env._FRAMEX_ENGINE_PATH = path.join(tmp, 'does-not-exist-runtime');
+    try {
+      assert.throws(
+        () => _resolveEngineBinary(),
+        (err: unknown) => err instanceof FramexError && err.code === 'ENGINE_NOT_FOUND',
+      );
+    } finally {
+      if (prevEnv === undefined) delete process.env._FRAMEX_ENGINE_PATH;
+      else process.env._FRAMEX_ENGINE_PATH = prevEnv;
+    }
+
+    // 2. parseColor clamps out-of-range RGB and alpha
+    assert.deepEqual(sdk.parseColor('rgba(300, -5, 128, 1.5)'), { r: 255, g: 0, b: 128, a: 255 });
+    assert.deepEqual(sdk.parseColor({ r: -10, g: 260, b: 42.4, a: 500 }), { r: 0, g: 255, b: 42, a: 255 });
+
+    // 3. Pre-aborted AbortSignal rejects ABORTED
+    const preAc = new AbortController();
+    preAc.abort();
+    await assert.rejects(
+      probe({ session, signal: preAc.signal }),
+      (err: unknown) => err instanceof FramexError && err.code === 'ABORTED',
+    );
+
+    // 4. In-flight AbortSignal and timeoutMs cancel session call and session auto-recovers
+    const heavyComp = new Composition({
+      id: 'TsM5ACancel',
+      width: 640,
+      height: 360,
+      fps: 30,
+      totalFrames: 90,
+      background: '#0F172A',
+      session,
+    }).sequence(0, 90, (s) => {
+      s.rect({ x: 20, y: 20, width: 200, height: 120, fill: '#38BDF8', blur: 12 });
+    });
+
+    const ac2 = new AbortController();
+    setTimeout(() => ac2.abort(), 5);
+    await assert.rejects(
+      heavyComp.render({
+        backend: 'cpu',
+        workers: 1,
+        chunks: 1,
+        signal: ac2.signal,
+        outputs: [{ path: path.join(tmp, 'aborted2.mp4'), codec: 'h264', encoder: { mode: 'software' }, preset: 'slow' }],
+      }),
+      (err: unknown) => err instanceof FramexError && err.code === 'ABORTED',
+    );
+
+    await assert.rejects(
+      heavyComp.render({
+        backend: 'cpu',
+        workers: 1,
+        chunks: 1,
+        timeoutMs: 1,
+        outputs: [{ path: path.join(tmp, 'timed_out.mp4'), codec: 'h264', encoder: { mode: 'software' }, preset: 'slow' }],
+      }),
+      (err: unknown) => err instanceof FramexError && err.code === 'TIMEOUT',
+    );
+
+    const recovered = await probe({ session });
+    assert.equal(recovered.engine_version, '0.3.0');
+
+    // 5. PreviewHandle.close() shuts down cleanly with X-Framex-Token
+    const prev = await heavyComp.preview({ host: '127.0.0.1', port: 0, scale: 0.25, backend: 'cpu' });
+    const metaResp = await fetch(`${prev.url}/api/meta`);
+    assert.equal(metaResp.status, 200);
+    await prev.close();
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -936,6 +936,94 @@ class TestFramexPythonSdk(unittest.TestCase):
                         st = cb_comp.still(tmp / f"cb_{n_frames}_{mode}.png", frame=0)
                         self.assertGreater(st["bytes"], 500)
 
+    def test_m5a_hardening_and_cancellation(self) -> None:
+        import os
+        import threading
+        import urllib.request
+        from framex._runtime import _resolve_engine_binary
+        from framex.composition import _to_anim_num
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1. Missing explicit _FRAMEX_ENGINE_PATH must fail closed
+            prev_env = os.environ.get("_FRAMEX_ENGINE_PATH")
+            os.environ["_FRAMEX_ENGINE_PATH"] = str(tmp / "nonexistent-runtime")
+            try:
+                with self.assertRaises(FramexError) as ctx:
+                    _resolve_engine_binary()
+                self.assertEqual(ctx.exception.code, "ENGINE_NOT_FOUND")
+            finally:
+                if prev_env is None:
+                    os.environ.pop("_FRAMEX_ENGINE_PATH", None)
+                else:
+                    os.environ["_FRAMEX_ENGINE_PATH"] = prev_env
+
+            # 2. sub_sequence returns parent even when dur=0; bool rejected; parse_color clamped; invalid transition dir
+            comp = Composition("PyM5A", 320, 180, 30, 60, background="#0F172A")
+            with comp.sequence(0, 10) as seq:
+                ret = seq.sub_sequence(10, 0, lambda sub: sub.rect(width=10, height=10))
+                self.assertIs(ret, seq)
+
+            with self.assertRaises(TypeError):
+                _to_anim_num(True, 0.0, 10)
+
+            self.assertEqual(framex.parse_color("rgba(300, -5, 128, 1.5)"), {"r": 255, "g": 0, "b": 128, "a": 255})
+            self.assertEqual(framex.parse_color({"r": -1, "g": 260, "b": 42, "a": 999}), {"r": 0, "g": 255, "b": 42, "a": 255})
+
+            with self.assertRaises(ValueError):
+                Composition("BadDir", 320, 180, 30, 60).transition_series(
+                    [
+                        {"duration": 30, "build": lambda s: s.rect(width=10, height=10), "transition": {"kind": "slide", "duration": 5, "direction": "diagonal"}},
+                        {"duration": 30, "build": lambda s: s.rect(width=10, height=10)},
+                    ]
+                )
+
+            # 3. Pre-set & in-flight cancel_event, timeout, and session recovery
+            with FramexSession() as session:
+                pre_ev = threading.Event()
+                pre_ev.set()
+                with self.assertRaises(FramexError) as ctx_pre:
+                    probe(session=session, cancel_event=pre_ev)
+                self.assertEqual(ctx_pre.exception.code, "ABORTED")
+
+                heavy = Composition("PyM5ACancel", 640, 360, 30, 90, background="#0F172A", session=session)
+                with heavy.sequence(0, 90) as s:
+                    s.rect(x=20, y=20, width=200, height=120, fill="#38BDF8", blur=12)
+
+                ev = threading.Event()
+                t = threading.Timer(0.01, ev.set)
+                t.start()
+                try:
+                    with self.assertRaises(FramexError) as ctx_abort:
+                        heavy.render(
+                            [{"path": str(tmp / "abort.mp4"), "codec": "h264", "encoder": "software", "preset": "slow"}],
+                            backend="cpu",
+                            workers=1,
+                            chunks=1,
+                            cancel_event=ev,
+                        )
+                    self.assertEqual(ctx_abort.exception.code, "ABORTED")
+                finally:
+                    t.cancel()
+
+                with self.assertRaises(FramexError) as ctx_to:
+                    heavy.render(
+                        [{"path": str(tmp / "timeout.mp4"), "codec": "h264", "encoder": "software", "preset": "slow"}],
+                        backend="cpu",
+                        workers=1,
+                        chunks=1,
+                        timeout=0.001,
+                    )
+                self.assertEqual(ctx_to.exception.code, "TIMEOUT")
+
+                recovered = probe(session=session)
+                self.assertEqual(recovered["engine_version"], "0.3.0")
+
+                # 4. PreviewHandle.close() shuts down cleanly using X-Framex-Token
+                with heavy.preview(host="127.0.0.1", port=0, scale=0.25, backend="cpu") as prev:
+                    with urllib.request.urlopen(f"{prev.url}/api/meta", timeout=2.0) as resp:
+                        self.assertEqual(resp.status, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
