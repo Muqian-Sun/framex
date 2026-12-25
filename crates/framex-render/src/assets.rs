@@ -6,12 +6,16 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use framex_ir::{
-    Diagnostic, ImageSequenceAsset, LayerKind, LayerNode, PaintFill, SceneDocument, SkslShaderSpec,
-    StrokeSpec, VideoOverflow,
+    Diagnostic, ImageSequenceAsset, LayerKind, LayerNode, PaintFill, SceneDocument,
+    ShaderUniformValue, SkslShaderSpec, StrokeSpec, VideoOverflow,
 };
 use lru::LruCache;
+use skia_safe::runtime_effect::uniform::Type as SkUniformType;
 use skia_safe::textlayout::{FontCollection, TypefaceFontProvider};
-use skia_safe::{codec, AlphaType, Codec, ColorType, Data, FontMgr, Image, ImageInfo, RuntimeEffect};
+use skia_safe::{
+    codec, surfaces, AlphaType, Codec, ColorSpace, ColorType, Data, EncodedOrigin, FontMgr, Image,
+    ImageInfo, RuntimeEffect,
+};
 use thiserror::Error;
 
 use crate::lottie::validate_lottie_bytes;
@@ -309,8 +313,81 @@ fn decode_raster_file(path: &str, id: &str) -> Result<SharedRgbaImage, RenderErr
     decode_raster_bytes(&bytes, path, id)
 }
 
+fn open_skia_codec(data: Data) -> Option<Codec<'static>> {
+    use skia_safe::codec::{
+        bmp_decoder, gif_decoder, ico_decoder, jpeg_decoder, png_decoder, webp_decoder,
+    };
+    let decoders = [
+        jpeg_decoder::decoder(),
+        png_decoder::decoder(),
+        webp_decoder::decoder(),
+        gif_decoder::decoder(),
+        bmp_decoder::decoder(),
+        ico_decoder::decoder(),
+    ];
+    Codec::from_data_with_decoders(data.clone(), &decoders).or_else(|| Codec::from_data(data))
+}
+
 fn decode_raster_bytes(bytes: &[u8], path: &str, id: &str) -> Result<SharedRgbaImage, RenderError> {
     let data = Data::new_copy(bytes);
+    if let Some(mut sk_codec) = open_skia_codec(data.clone()) {
+        let dims = sk_codec.dimensions();
+        if dims.width > 0 && dims.height > 0 {
+            let w = dims.width as u32;
+            let h = dims.height as u32;
+            let row_bytes = (w as usize) * 4;
+            let alpha_ty = if sk_codec.info().alpha_type() == AlphaType::Opaque {
+                AlphaType::Opaque
+            } else {
+                AlphaType::Premul
+            };
+            let raw_info = ImageInfo::new(
+                dims,
+                ColorType::RGBA8888,
+                alpha_ty,
+                Some(ColorSpace::new_srgb()),
+            );
+            let mut raw_pixels = vec![0u8; row_bytes * (h as usize)];
+            let res = sk_codec.get_pixels_with_options(&raw_info, &mut raw_pixels, row_bytes, None);
+            if matches!(res, codec::Result::Success | codec::Result::IncompleteInput) {
+                let origin = sk_codec.origin();
+                if origin == EncodedOrigin::TopLeft {
+                    return Ok(SharedRgbaImage {
+                        width: w,
+                        height: h,
+                        pixels: raw_pixels,
+                    });
+                }
+                let (dst_w, dst_h) = if origin.swaps_width_height() { (h, w) } else { (w, h) };
+                if let Some(raw_img) =
+                    skia_safe::images::raster_from_data(&raw_info, Data::new_copy(&raw_pixels), row_bytes)
+                {
+                    let dst_info = ImageInfo::new(
+                        (dst_w as i32, dst_h as i32),
+                        ColorType::RGBA8888,
+                        AlphaType::Premul,
+                        Some(ColorSpace::new_srgb()),
+                    );
+                    if let Some(mut surf) = surfaces::raster(&dst_info, None, None) {
+                        let canvas = surf.canvas();
+                        canvas.clear(skia_safe::Color::TRANSPARENT);
+                        let mat = origin.to_matrix((dst_w as i32, dst_h as i32));
+                        canvas.concat(&mat);
+                        canvas.draw_image(&raw_img, (0.0, 0.0), None);
+                        let mut pixels = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+                        if surf.read_pixels(&dst_info, &mut pixels, (dst_w as usize) * 4, (0, 0)) {
+                            return Ok(SharedRgbaImage {
+                                width: dst_w,
+                                height: dst_h,
+                                pixels,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let img = skia_safe::Image::from_encoded(data).ok_or_else(|| RenderError::ImageDecode {
         id: id.to_string(),
         path: path.to_string(),
@@ -321,7 +398,7 @@ fn decode_raster_bytes(bytes: &[u8], path: &str, id: &str) -> Result<SharedRgbaI
         (w as i32, h as i32),
         ColorType::RGBA8888,
         AlphaType::Premul,
-        None,
+        Some(ColorSpace::new_srgb()),
     );
     let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
     if !img.read_pixels(
@@ -351,7 +428,7 @@ fn decode_image_asset_bytes(
     id: &str,
 ) -> Result<StoredImageAsset, RenderError> {
     let data = Data::new_copy(bytes);
-    if let Some(mut sk_codec) = Codec::from_data(data) {
+    if let Some(mut sk_codec) = open_skia_codec(data) {
         let frame_count = sk_codec.get_frame_count();
         if frame_count > 1 {
             let dims = sk_codec.dimensions();
@@ -364,7 +441,7 @@ fn decode_image_asset_bytes(
                     (w as i32, h as i32),
                     ColorType::RGBA8888,
                     AlphaType::Premul,
-                    None,
+                    Some(ColorSpace::new_srgb()),
                 );
 
                 let mut frames: Vec<Arc<SharedRgbaImage>> = Vec::with_capacity(frame_count);
@@ -589,6 +666,16 @@ pub fn validate_scene_sksl(scene: &SceneDocument) -> Vec<Diagnostic> {
                         ),
                     ));
                 }
+                if is_layer_filter && spec.image_uniforms.contains_key(&spec.child_name) {
+                    diags.push(Diagnostic::new(
+                        format!("{path}.image_uniforms.{}", spec.child_name),
+                        "SKSL_CHILD_NAME_COLLISION",
+                        format!(
+                            "image_uniforms key '{}' collides with layer filter child_name",
+                            spec.child_name
+                        ),
+                    ));
+                }
                 for uname in spec.image_uniforms.keys() {
                     if effect.find_child(uname).is_none() {
                         diags.push(Diagnostic::new(
@@ -598,14 +685,57 @@ pub fn validate_scene_sksl(scene: &SceneDocument) -> Vec<Diagnostic> {
                         ));
                     }
                 }
+
+                let check_builtin = |name: &str, expected: SkUniformType, expected_name: &str, diags: &mut Vec<Diagnostic>| {
+                    if let Some(u) = effect.find_uniform(name) {
+                        if u.count() != 1 || u.ty() != expected {
+                            diags.push(Diagnostic::new(
+                                format!("{path}.sksl"),
+                                "SKSL_UNIFORM_TYPE_MISMATCH",
+                                format!("built-in uniform '{name}' must be non-array `{expected_name}`"),
+                            ));
+                        }
+                    }
+                };
+                check_builtin("u_time", SkUniformType::Float, "float", diags);
+                check_builtin("u_frame", SkUniformType::Float, "float", diags);
+                check_builtin("u_resolution", SkUniformType::Float2, "float2", diags);
+
                 let mut seen_uniforms = HashSet::new();
-                for uname in spec.uniforms.keys() {
-                    if seen_uniforms.insert(uname.as_str()) && effect.find_uniform(uname).is_none() {
-                        diags.push(Diagnostic::new(
-                            format!("{path}.uniforms.{uname}"),
-                            "SKSL_UNKNOWN_UNIFORM",
-                            format!("SkSL shader does not declare uniform '{uname}'"),
-                        ));
+                for (uname, uval) in &spec.uniforms {
+                    if !seen_uniforms.insert(uname.as_str()) {
+                        continue;
+                    }
+                    match effect.find_uniform(uname) {
+                        None => {
+                            diags.push(Diagnostic::new(
+                                format!("{path}.uniforms.{uname}"),
+                                "SKSL_UNKNOWN_UNIFORM",
+                                format!("SkSL shader does not declare uniform '{uname}'"),
+                            ));
+                        }
+                        Some(u) => {
+                            let (expected_ty, expected_label) = match uval {
+                                ShaderUniformValue::Float { .. } => (SkUniformType::Float, "float"),
+                                ShaderUniformValue::Vec2 { .. } => (SkUniformType::Float2, "float2"),
+                                ShaderUniformValue::Vec3 { .. } => (SkUniformType::Float3, "float3"),
+                                ShaderUniformValue::Vec4 { .. } | ShaderUniformValue::Color { .. } => {
+                                    (SkUniformType::Float4, "float4")
+                                }
+                                ShaderUniformValue::Int { .. } => (SkUniformType::Int, "int"),
+                            };
+                            if u.count() != 1 || u.ty() != expected_ty {
+                                diags.push(Diagnostic::new(
+                                    format!("{path}.uniforms.{uname}"),
+                                    "SKSL_UNIFORM_TYPE_MISMATCH",
+                                    format!(
+                                        "SkSL uniform '{uname}' type mismatch: expected `{expected_label}`, shader declares {:?} (count={})",
+                                        u.ty(),
+                                        u.count()
+                                    ),
+                                ));
+                            }
+                        }
                     }
                 }
             }

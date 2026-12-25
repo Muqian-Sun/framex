@@ -301,6 +301,7 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
         }
     }
 
+    let mut seen_layer_ids = HashSet::new();
     for (i, layer) in scene.layers.iter().enumerate() {
         validate_layer(
             layer,
@@ -309,6 +310,7 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
             &image_seq_ids,
             &video_ids,
             &lottie_ids,
+            &mut seen_layer_ids,
             &mut diags,
         );
     }
@@ -671,6 +673,15 @@ fn validate_stroke(
         validate_anim_color(&s.color, &format!("{path}.color"), diags);
         validate_paint_fill(&s.fill, &format!("{path}.fill"), image_ids, diags);
         validate_anim_num(&s.width, &format!("{path}.width"), diags);
+        if !s.dash.is_empty()
+            && (s.dash.len() % 2 != 0 || s.dash.iter().any(|d| !d.is_finite() || *d <= 0.0))
+        {
+            diags.push(Diagnostic::new(
+                format!("{path}.dash"),
+                "INVALID_STROKE_DASH",
+                "stroke.dash must have even length with finite intervals > 0",
+            ));
+        }
         validate_anim_num(&s.dash_offset, &format!("{path}.dash_offset"), diags);
     }
 }
@@ -927,17 +938,25 @@ fn validate_layout_item(item: &LayoutItemSpec, path: &str, diags: &mut Vec<Diagn
     validate_grid_line(&item.grid_row, &format!("{path}.grid_row"), diags);
 }
 
-fn validate_layer(
-    layer: &LayerNode,
+fn validate_layer<'a>(
+    layer: &'a LayerNode,
     path: &str,
     image_ids: &HashSet<&str>,
     image_seq_ids: &HashSet<&str>,
     video_ids: &HashSet<&str>,
     lottie_ids: &HashSet<&str>,
+    seen_layer_ids: &mut HashSet<&'a str>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    if layer.id.trim().is_empty() {
+    let trimmed_id = layer.id.trim();
+    if trimmed_id.is_empty() {
         diags.push(Diagnostic::new(path, "EMPTY_LAYER_ID", "layer.id cannot be empty"));
+    } else if !seen_layer_ids.insert(trimmed_id) {
+        diags.push(Diagnostic::new(
+            path,
+            "DUPLICATE_LAYER_ID",
+            format!("duplicate layer id '{}'", layer.id),
+        ));
     }
     if layer.duration == 0 {
         diags.push(Diagnostic::new(
@@ -1105,6 +1124,7 @@ fn validate_layer(
             image_seq_ids,
             video_ids,
             lottie_ids,
+            seen_layer_ids,
             diags,
         );
     }
@@ -1125,6 +1145,7 @@ fn validate_layer(
                     image_seq_ids,
                     video_ids,
                     lottie_ids,
+                    seen_layer_ids,
                     diags,
                 );
             }
@@ -1571,6 +1592,7 @@ fn validate_layer(
                     image_seq_ids,
                     video_ids,
                     lottie_ids,
+                    seen_layer_ids,
                     diags,
                 );
             }
@@ -1628,7 +1650,11 @@ pub fn validate_render_options(scene: &SceneDocument, opts: &RenderOptions) -> V
         }
 
         if let Some(crop) = &out.crop {
-            if crop.width == 0 || crop.height == 0 || crop.x + crop.width > base_w || crop.y + crop.height > base_h {
+            if crop.width == 0
+                || crop.height == 0
+                || crop.x.checked_add(crop.width).is_none_or(|r| r > base_w)
+                || crop.y.checked_add(crop.height).is_none_or(|b| b > base_h)
+            {
                 diags.push(Diagnostic::new(
                     format!("{p}.crop"),
                     "CROP_OUT_OF_BOUNDS",
@@ -1636,6 +1662,16 @@ pub fn validate_render_options(scene: &SceneDocument, opts: &RenderOptions) -> V
                         "crop {}x{}+{},{} exceeds rendered frame {}x{}",
                         crop.width, crop.height, crop.x, crop.y, base_w, base_h
                     ),
+                ));
+            }
+        }
+
+        if let Some(sr) = out.audio_sample_rate {
+            if !(8_000..=192_000).contains(&sr) {
+                diags.push(Diagnostic::new(
+                    format!("{p}.audio_sample_rate"),
+                    "INVALID_AUDIO_SAMPLE_RATE",
+                    format!("audio_sample_rate must be in [8000, 192000], got {sr}"),
                 ));
             }
         }

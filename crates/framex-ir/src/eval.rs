@@ -812,7 +812,7 @@ pub fn scene_has_motion_blur(scene: &SceneDocument) -> bool {
                     return true;
                 }
             }
-            if let LayerKind::Group { children, .. } = &l.kind {
+            if let LayerKind::Group { children, .. } | LayerKind::Layout { children, .. } = &l.kind {
                 if walk(children) {
                     return true;
                 }
@@ -840,7 +840,7 @@ pub fn frame_motion_blur_samples(scene: &SceneDocument, frame: u32) -> u32 {
             if let Some(m) = &l.matte {
                 best = best.max(walk(std::slice::from_ref(m.layer.as_ref()), frame));
             }
-            if let LayerKind::Group { children, .. } = &l.kind {
+            if let LayerKind::Group { children, .. } | LayerKind::Layout { children, .. } = &l.kind {
                 best = best.max(walk(children, frame));
             }
         }
