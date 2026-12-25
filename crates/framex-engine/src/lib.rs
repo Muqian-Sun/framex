@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use base64::Engine as _;
 use crossbeam_channel::bounded;
 use framex_ir::*;
 use framex_media::{
@@ -31,9 +32,9 @@ use framex_media::{
     HostMediaCapabilities, MediaError, MixedAudio, VideoDecoderPool, VideoStreamEncoder,
 };
 use framex_render::{
-    compose_grid_png, encode_rgba_png, fit_text_size, inspect_image_file, inspect_scene_layout,
-    measure_text_metrics, probe_gpu, validate_scene_lotties, validate_scene_sksl, ActiveBackend,
-    AssetPool, DecodedVideoFrame, RenderError, RenderSession,
+    compose_grid_png, decode_image_file_rgba, encode_rgba_png, fit_text_size, inspect_image_file,
+    inspect_scene_layout, measure_text_metrics, probe_gpu, validate_scene_lotties,
+    validate_scene_sksl, ActiveBackend, AssetPool, DecodedVideoFrame, RenderError, RenderSession,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,31 @@ pub struct StillResult {
     pub backend: String,
     pub fallback_reason: Option<String>,
     pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StillBytesResult {
+    pub frame: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub png_base64: String,
+    pub backend: String,
+    pub fallback_reason: Option<String>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageDiffReport {
+    pub width: u32,
+    pub height: u32,
+    pub identical: bool,
+    pub ssim: f64,
+    pub psnr_db: Option<f64>,
+    pub max_channel_diff: u8,
+    pub mean_abs_diff: f64,
+    pub diff_pixel_ratio: f64,
+    pub diff_output_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -511,14 +537,13 @@ pub fn render_still(
     render_still_with_cache(scene, frame, scale, backend, output_path, None)
 }
 
-pub fn render_still_with_cache(
+fn render_still_png_inner(
     scene: &SceneDocument,
     frame: u32,
     scale: f64,
     backend: BackendPreference,
-    output_path: &str,
     asset_cache: Option<&mut SessionAssetCache>,
-) -> Result<StillResult, EngineError> {
+) -> Result<(Vec<u8>, u32, u32, String, Option<String>, f64), EngineError> {
     init_ffmpeg_logging();
     let t0 = Instant::now();
     let diags = validate_document(scene, true);
@@ -547,6 +572,28 @@ pub fn render_still_with_cache(
     let png = session.render_samples_and_consume(&samples, unpremul, |rgba, w, h| {
         encode_rgba_png(rgba, w, h, unpremul)
     })??;
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+
+    Ok((
+        png,
+        session.pixel_width(),
+        session.pixel_height(),
+        session.active_backend().as_str().to_string(),
+        session.fallback_reason().map(String::from),
+        elapsed_ms,
+    ))
+}
+
+pub fn render_still_with_cache(
+    scene: &SceneDocument,
+    frame: u32,
+    scale: f64,
+    backend: BackendPreference,
+    output_path: &str,
+    asset_cache: Option<&mut SessionAssetCache>,
+) -> Result<StillResult, EngineError> {
+    let (png, width, height, backend_name, fallback_reason, elapsed_ms) =
+        render_still_png_inner(scene, frame, scale, backend, asset_cache)?;
 
     let out = Path::new(output_path);
     if let Some(parent) = out.parent() {
@@ -559,12 +606,144 @@ pub fn render_still_with_cache(
     Ok(StillResult {
         output_path: output_path.to_string(),
         frame,
-        width: session.pixel_width(),
-        height: session.pixel_height(),
+        width,
+        height,
         bytes: png.len() as u64,
-        backend: session.active_backend().as_str().to_string(),
-        fallback_reason: session.fallback_reason().map(String::from),
-        elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+        backend: backend_name,
+        fallback_reason,
+        elapsed_ms,
+    })
+}
+
+pub fn render_still_bytes(
+    scene: &SceneDocument,
+    frame: u32,
+    scale: f64,
+    backend: BackendPreference,
+) -> Result<StillBytesResult, EngineError> {
+    render_still_bytes_with_cache(scene, frame, scale, backend, None)
+}
+
+pub fn render_still_bytes_with_cache(
+    scene: &SceneDocument,
+    frame: u32,
+    scale: f64,
+    backend: BackendPreference,
+    asset_cache: Option<&mut SessionAssetCache>,
+) -> Result<StillBytesResult, EngineError> {
+    let (png, width, height, backend_name, fallback_reason, elapsed_ms) =
+        render_still_png_inner(scene, frame, scale, backend, asset_cache)?;
+    let bytes = png.len() as u64;
+    let png_base64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    Ok(StillBytesResult {
+        frame,
+        width,
+        height,
+        bytes,
+        png_base64,
+        backend: backend_name,
+        fallback_reason,
+        elapsed_ms,
+    })
+}
+
+/// Compares two raster images (PNG/JPEG/WebP) via SSIM, PSNR (`iqa`), pixel diff statistics,
+/// and optional highlighted diff heatmap PNG output.
+pub fn compare_images(
+    path_a: &str,
+    path_b: &str,
+    diff_output_path: Option<&str>,
+    channel_threshold: u8,
+) -> Result<ImageDiffReport, EngineError> {
+    let a = decode_image_file_rgba(path_a)?;
+    let b = decode_image_file_rgba(path_b)?;
+    if (a.width, a.height) != (b.width, b.height) {
+        return Err(EngineError::Other(format!(
+            "compare_images dimension mismatch: '{}' is {}x{} while '{}' is {}x{}",
+            path_a, a.width, a.height, path_b, b.width, b.height
+        )));
+    }
+    let width = a.width;
+    let height = a.height;
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    let mut max_channel_diff = 0u8;
+    let mut abs_diff_sum = 0u64;
+    let mut diff_pixels = 0u64;
+    let mut heatmap = if diff_output_path.is_some() {
+        Vec::with_capacity(pixel_count * 4)
+    } else {
+        Vec::new()
+    };
+
+    for (pa, pb) in a.pixels.chunks_exact(4).zip(b.pixels.chunks_exact(4)) {
+        let dr = pa[0].abs_diff(pb[0]);
+        let dg = pa[1].abs_diff(pb[1]);
+        let db = pa[2].abs_diff(pb[2]);
+        let da = pa[3].abs_diff(pb[3]);
+        let px_max = dr.max(dg).max(db).max(da);
+        if px_max > max_channel_diff {
+            max_channel_diff = px_max;
+        }
+        abs_diff_sum += (dr as u64) + (dg as u64) + (db as u64) + (da as u64);
+        let differs = px_max > channel_threshold;
+        if differs {
+            diff_pixels += 1;
+        }
+        if diff_output_path.is_some() {
+            if differs {
+                let mag = (px_max as u16).saturating_mul(4).min(255) as u8;
+                let g = (255u8.saturating_sub(mag)).max(24);
+                heatmap.extend_from_slice(&[255, g, 0, 255]);
+            } else {
+                let luma = ((0.299 * (pa[0] as f32)
+                    + 0.587 * (pa[1] as f32)
+                    + 0.114 * (pa[2] as f32))
+                    * 0.3)
+                    .clamp(0.0, 255.0) as u8;
+                heatmap.extend_from_slice(&[luma, luma, luma, 255]);
+            }
+        }
+    }
+
+    let written_diff = if let Some(out_path) = diff_output_path {
+        let png = encode_rgba_png(&heatmap, width, height, false)?;
+        let out = Path::new(out_path);
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(out, &png)?;
+        Some(out_path.to_string())
+    } else {
+        None
+    };
+
+    let img_a = iqa::Image::rgba8(width, height, a.pixels)
+        .map_err(|e| EngineError::Other(format!("compare_images iqa buffer error: {e}")))?;
+    let img_b = iqa::Image::rgba8(width, height, b.pixels)
+        .map_err(|e| EngineError::Other(format!("compare_images iqa buffer error: {e}")))?;
+
+    let ssim = iqa::ssim(&img_a, &img_b, iqa::SsimOptions::default())
+        .map_err(|e| EngineError::Other(format!("compare_images ssim failed: {e}")))?;
+    let raw_psnr = iqa::psnr(&img_a, &img_b, iqa::PsnrOptions::default())
+        .map_err(|e| EngineError::Other(format!("compare_images psnr failed: {e}")))?;
+    let psnr_db = if raw_psnr.is_finite() {
+        Some(raw_psnr)
+    } else {
+        None
+    };
+    let denom_px = (pixel_count.max(1)) as f64;
+    Ok(ImageDiffReport {
+        width,
+        height,
+        identical: max_channel_diff == 0,
+        ssim,
+        psnr_db,
+        max_channel_diff,
+        mean_abs_diff: (abs_diff_sum as f64) / (denom_px * 4.0),
+        diff_pixel_ratio: (diff_pixels as f64) / denom_px,
+        diff_output_path: written_diff,
     })
 }
 
@@ -3793,5 +3972,79 @@ mod tests {
         );
         std::io::Write::write_all(&mut s_ok, req_ok.as_bytes()).unwrap();
         srv_handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn m5b_still_bytes_and_compare_images_ssim_psnr_heatmap() {
+        let dir = tempdir().unwrap();
+        let make_scene = |rect_x: f64| SceneDocument {
+            id: "M5BCompare".into(),
+            width: 64,
+            height: 64,
+            fps: 10.0,
+            total_frames: 2,
+            background: Some(ColorRgba::new(15, 23, 42, 255)),
+            layers: vec![LayerNode {
+                id: "box".into(),
+                from: 0,
+                duration: 2,
+                transform: TransformSpec {
+                    x: AnimatedNumber::constant(rect_x),
+                    y: AnimatedNumber::constant(16.0),
+                    ..Default::default()
+                },
+                kind: LayerKind::Rect {
+                    width: AnimatedNumber::constant(24.0),
+                    height: AnimatedNumber::constant(24.0),
+                    radius: AnimatedNumber::constant(4.0),
+                    corner_radii: None,
+                    fill: Some(PaintFill::Solid {
+                        color: AnimatedColor::solid(ColorRgba::new(56, 189, 248, 255)),
+                    }),
+                    stroke: None,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let bytes_res = render_still_bytes(&make_scene(8.0), 0, 1.0, BackendPreference::Cpu).unwrap();
+        assert_eq!((bytes_res.width, bytes_res.height), (64, 64));
+        let decoded_png = base64::engine::general_purpose::STANDARD
+            .decode(&bytes_res.png_base64)
+            .unwrap();
+        assert!(decoded_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(decoded_png.len() as u64, bytes_res.bytes);
+
+        let a_png = dir.path().join("a.png");
+        let b_png = dir.path().join("b.png");
+        let c_png = dir.path().join("c_small.png");
+        let diff_png = dir.path().join("heatmap.png");
+        render_still_with_cache(&make_scene(8.0), 0, 1.0, BackendPreference::Cpu, a_png.to_str().unwrap(), None).unwrap();
+        render_still_with_cache(&make_scene(24.0), 0, 1.0, BackendPreference::Cpu, b_png.to_str().unwrap(), None).unwrap();
+        render_still_with_cache(&make_scene(8.0), 0, 0.5, BackendPreference::Cpu, c_png.to_str().unwrap(), None).unwrap();
+
+        let same = compare_images(a_png.to_str().unwrap(), a_png.to_str().unwrap(), None, 0).unwrap();
+        assert!(same.identical);
+        assert!(same.ssim > 0.9999, "identical ssim={}", same.ssim);
+        assert!(same.psnr_db.is_none());
+        assert_eq!(same.diff_pixel_ratio, 0.0);
+
+        let diff = compare_images(
+            a_png.to_str().unwrap(),
+            b_png.to_str().unwrap(),
+            Some(diff_png.to_str().unwrap()),
+            0,
+        )
+        .unwrap();
+        assert!(!diff.identical);
+        assert!(diff.ssim > 0.0 && diff.ssim < 1.0, "expected partial ssim, got {}", diff.ssim);
+        assert!(diff.psnr_db.is_some_and(|p| p > 0.0 && p.is_finite()));
+        assert!(diff.max_channel_diff > 50);
+        assert!(diff.diff_pixel_ratio > 0.0);
+        assert!(diff_png.is_file() && fs::metadata(&diff_png).unwrap().len() > 100);
+
+        let mismatch = compare_images(a_png.to_str().unwrap(), c_png.to_str().unwrap(), None, 0);
+        assert!(mismatch.is_err(), "dimension mismatch must error");
     }
 }

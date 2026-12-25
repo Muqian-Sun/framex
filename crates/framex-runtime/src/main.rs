@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use framex_engine::{
-    analyze_audio_file, fit_text, highlight_code, inspect_layout_with_cache, inspect_media,
-    measure_text, parse_captions, probe_host, render_grid_with_cache, render_still_with_cache,
-    render_video_with_cache_with_cancel, run_preview_server, validate_document,
-    AudioAnalysisOptions, EngineError, PreviewReadyInfo, SessionAssetCache,
+    analyze_audio_file, compare_images, fit_text, highlight_code, inspect_layout_with_cache,
+    inspect_media, measure_text, parse_captions, probe_host, render_grid_with_cache,
+    render_still_bytes_with_cache, render_still_with_cache, render_video_with_cache_with_cancel,
+    run_preview_server, validate_document, AudioAnalysisOptions, EngineError, PreviewReadyInfo,
+    SessionAssetCache,
 };
-use framex_ir::{decode_request, Diagnostic, ProtocolRequest, RuntimeCommand};
+use framex_ir::{decode_request, scene_document_schema, Diagnostic, ProtocolRequest, RuntimeCommand};
 use serde::Serialize;
 
 #[global_allocator]
@@ -402,6 +403,43 @@ fn dispatch_request(req: ProtocolRequest, asset_cache: Option<&mut SessionAssetC
                 Err(e) => handle_engine_error(e),
             }
         }
+        RuntimeCommand::Schema => {
+            emit_json_line(&RuntimeEvent::Result {
+                ok: true,
+                data: scene_document_schema(),
+            });
+            ExitCode::SUCCESS
+        }
+        RuntimeCommand::StillBytes {
+            scene,
+            frame,
+            scale,
+            backend,
+        } => match render_still_bytes_with_cache(&scene, frame, scale, backend, asset_cache) {
+            Ok(res) => {
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: res,
+                });
+                ExitCode::SUCCESS
+            }
+            Err(e) => handle_engine_error(e),
+        },
+        RuntimeCommand::CompareImages {
+            path_a,
+            path_b,
+            diff_output_path,
+            channel_threshold,
+        } => match compare_images(&path_a, &path_b, diff_output_path.as_deref(), channel_threshold) {
+            Ok(rep) => {
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: rep,
+                });
+                ExitCode::SUCCESS
+            }
+            Err(e) => handle_engine_error(e),
+        },
     }
 }
 

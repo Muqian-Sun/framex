@@ -10,6 +10,12 @@ pub use motion::*;
 pub use scene::*;
 pub use validate::*;
 
+/// Returns the JSON Schema (Draft 2020-12) for `SceneDocument` generated from the authoritative Rust IR types.
+pub fn scene_document_schema() -> serde_json::Value {
+    serde_json::to_value(schemars::schema_for!(SceneDocument))
+        .expect("SceneDocument JSON schema serialization must succeed")
+}
+
 /// Encode a ProtocolRequest to compact MessagePack bytes (framed by FRMX magic header).
 pub fn encode_request(req: &ProtocolRequest) -> Result<Vec<u8>, rmp_serde::encode::Error> {
     let mut out = Vec::with_capacity(1024);
@@ -952,5 +958,49 @@ mod tests {
         let rcodes: std::collections::HashSet<&str> = rdiags.iter().map(|d| d.code.as_str()).collect();
         assert!(rcodes.contains("CROP_OUT_OF_BOUNDS"), "got {rdiags:?}");
         assert!(rcodes.contains("INVALID_AUDIO_SAMPLE_RATE"), "got {rdiags:?}");
+    }
+
+    #[test]
+    fn m5b_scene_document_schema_matches_committed_file_and_roundtrips() {
+        let schema_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/scene-document.schema.json");
+        let generated = serde_json::to_string_pretty(&scene_document_schema()).unwrap() + "\n";
+        let committed = std::fs::read_to_string(&schema_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
+        assert_eq!(
+            committed, generated,
+            "schemas/scene-document.schema.json is out of sync with SceneDocument; regenerate it"
+        );
+
+        let schema_json: serde_json::Value = serde_json::from_str(&committed).unwrap();
+        assert_eq!(schema_json["title"], "SceneDocument");
+        assert!(schema_json["$defs"].is_object());
+
+        for cmd in [
+            RuntimeCommand::Schema,
+            RuntimeCommand::StillBytes {
+                scene: SceneDocument::default(),
+                frame: 2,
+                scale: 0.5,
+                backend: BackendPreference::Cpu,
+            },
+            RuntimeCommand::CompareImages {
+                path_a: "a.png".into(),
+                path_b: "b.png".into(),
+                diff_output_path: Some("diff.png".into()),
+                channel_threshold: 4,
+            },
+        ] {
+            let req = ProtocolRequest {
+                magic: "FRMX".into(),
+                version: PROTOCOL_VERSION,
+                sdk_name: "test".into(),
+                sdk_version: "0.3.0".into(),
+                command: cmd,
+            };
+            let bytes = encode_request(&req).unwrap();
+            let decoded = decode_request(&bytes).unwrap();
+            assert_eq!(decoded.version, PROTOCOL_VERSION);
+        }
     }
 }
