@@ -22,6 +22,7 @@ use serde::Serialize;
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const MAX_SESSION_FRAME_BYTES: usize = 128 * 1024 * 1024;
+static STDOUT_BROKEN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -43,6 +44,7 @@ enum RuntimeEvent<T: Serialize> {
         total_frames: u32,
         backend: String,
         has_audio: bool,
+        shutdown_token: String,
     },
     Result {
         ok: bool,
@@ -62,6 +64,7 @@ fn emit_json_line<T: Serialize>(val: &T) -> bool {
         return false;
     };
     if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+        STDOUT_BROKEN.store(true, Ordering::Relaxed);
         return false;
     }
     true
@@ -385,6 +388,7 @@ fn dispatch_request(req: ProtocolRequest, asset_cache: Option<&mut SessionAssetC
                         total_frames: info.total_frames,
                         backend: info.backend.clone(),
                         has_audio: info.has_audio,
+                        shutdown_token: info.shutdown_token.clone(),
                     });
                 },
             ) {
@@ -432,11 +436,22 @@ fn run_session_loop() -> ExitCode {
             return ExitCode::from(2);
         }
 
-        let mut payload = vec![0u8; payload_len];
-        if let Err(e) = reader.read_exact(&mut payload) {
+        let mut payload = Vec::with_capacity(payload_len.min(1024 * 1024));
+        if let Err(e) = reader.by_ref().take(payload_len as u64).read_to_end(&mut payload) {
             emit_error(
                 "STDIN_READ_ERROR",
                 format!("failed to read session frame body: {e}"),
+                vec![],
+            );
+            return ExitCode::from(1);
+        }
+        if payload.len() != payload_len {
+            emit_error(
+                "STDIN_READ_ERROR",
+                format!(
+                    "truncated session frame body: expected {payload_len} bytes, got {}",
+                    payload.len()
+                ),
                 vec![],
             );
             return ExitCode::from(1);
@@ -445,9 +460,15 @@ fn run_session_loop() -> ExitCode {
         match decode_request(&payload) {
             Ok(req) => {
                 let _ = dispatch_request(req, Some(&mut asset_cache));
+                if STDOUT_BROKEN.load(Ordering::Relaxed) {
+                    return ExitCode::SUCCESS;
+                }
             }
             Err(msg) => {
                 emit_error("INVALID_PROTOCOL", msg, vec![]);
+                if STDOUT_BROKEN.load(Ordering::Relaxed) {
+                    return ExitCode::SUCCESS;
+                }
             }
         }
     }
@@ -469,13 +490,25 @@ fn main() -> ExitCode {
     }
 
     let mut payload = Vec::new();
-    if let Err(e) = io::stdin().read_to_end(&mut payload) {
+    if let Err(e) = io::stdin()
+        .lock()
+        .take((MAX_SESSION_FRAME_BYTES as u64) + 1)
+        .read_to_end(&mut payload)
+    {
         emit_error(
             "STDIN_READ_ERROR",
             format!("failed to read stdin: {e}"),
             vec![],
         );
         return ExitCode::from(1);
+    }
+    if payload.len() > MAX_SESSION_FRAME_BYTES {
+        emit_error(
+            "INVALID_PROTOCOL",
+            format!("ipc payload exceeds maximum frame limit ({MAX_SESSION_FRAME_BYTES} bytes)"),
+            vec![],
+        );
+        return ExitCode::from(2);
     }
 
     let req = match decode_request(&payload) {

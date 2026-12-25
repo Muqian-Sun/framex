@@ -3,10 +3,12 @@
 //! - Serves an embedded dark Studio HTML5 UI with Play/Pause, timeline scrubber, hotkeys, synced mixed WAV audio,
 //!   and live M1 `inspectLayout` bounding-box & overflow diagnostic overlay.
 
-use std::io::Cursor;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Cursor, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use framex_ir::{collect_effective_audio_tracks, BackendPreference, SceneDocument};
 use framex_media::{init_ffmpeg_logging, mix_audio_tracks, VideoDecoderPool};
@@ -28,6 +30,69 @@ pub struct PreviewReadyInfo {
     pub total_frames: u32,
     pub backend: String,
     pub has_audio: bool,
+    pub shutdown_token: String,
+}
+
+struct ArcSliceReader {
+    data: Arc<Vec<u8>>,
+    pos: usize,
+    end: usize,
+}
+
+impl Read for ArcSliceReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.end {
+            return Ok(0);
+        }
+        let n = (self.end - self.pos).min(buf.len());
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn generate_shutdown_token() -> String {
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u32(std::process::id());
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+fn parse_byte_range(hdr: &str, total: usize) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = hdr.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (s_part, e_part) = first.split_once('-')?;
+    if s_part.is_empty() {
+        let suffix = e_part.trim().parse::<usize>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start = s_part.trim().parse::<usize>().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if e_part.trim().is_empty() {
+        total - 1
+    } else {
+        e_part.trim().parse::<usize>().ok()?.min(total - 1)
+    };
+    if end < start {
+        None
+    } else {
+        Some((start, end))
+    }
 }
 
 fn header(name: &str, value: &str) -> Header {
@@ -156,14 +221,15 @@ where
 
     // Pre-mix audio into WAV bytes once so browser `<audio>` can scrub with zero latency
     let audio_tracks = collect_effective_audio_tracks(scene);
-    let wav_bytes: Option<Vec<u8>> = if !audio_tracks.is_empty() {
+    let wav_bytes: Option<Arc<Vec<u8>>> = if !audio_tracks.is_empty() {
         mix_audio_tracks(&audio_tracks, scene.fps, 0, scene.total_frames, 48_000)?
-            .map(|m| m.to_wav_bytes())
+            .map(|m| Arc::new(m.to_wav_bytes()))
     } else {
         None
     };
 
     let bind_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() };
+    let is_loopback = matches!(bind_host, "127.0.0.1" | "localhost" | "::1");
     let server = Server::http((bind_host, port))
         .map_err(|e| EngineError::Other(format!("failed to bind preview server on {bind_host}:{port}: {e}")))?;
     let actual_port = server
@@ -171,7 +237,12 @@ where
         .to_ip()
         .map(|a| a.port())
         .unwrap_or(port);
-    let url = format!("http://{bind_host}:{actual_port}");
+    let connect_host = match bind_host {
+        "0.0.0.0" | "::" => "127.0.0.1",
+        h => h,
+    };
+    let url = format!("http://{connect_host}:{actual_port}");
+    let shutdown_token = generate_shutdown_token();
 
     let info = PreviewReadyInfo {
         url: url.clone(),
@@ -184,9 +255,11 @@ where
         total_frames: scene.total_frames,
         backend: renderer.backend_name().to_string(),
         has_audio: wav_bytes.is_some(),
+        shutdown_token: shutdown_token.clone(),
     };
     on_ready(&info);
 
+    let html_page = STUDIO_HTML.replace("__FRAMEX_SHUTDOWN_TOKEN__", &shutdown_token);
     let default_scale_clamped = default_scale.clamp(0.1, 2.0);
     while !stop_flag.load(Ordering::Relaxed) {
         let req = match server.recv_timeout(Duration::from_millis(120)) {
@@ -201,7 +274,7 @@ where
 
         match (method, path) {
             (Method::Get, "/") | (Method::Get, "/index.html") => {
-                let resp = Response::from_string(STUDIO_HTML)
+                let resp = Response::from_string(html_page.as_str())
                     .with_header(header("Content-Type", "text/html; charset=utf-8"))
                     .with_header(header("Cache-Control", "no-store"));
                 let _ = req.respond(resp);
@@ -225,17 +298,57 @@ where
             }
             (Method::Get, "/api/audio") => {
                 if let Some(wav) = &wav_bytes {
-                    let resp = Response::new(
-                        StatusCode(200),
-                        vec![
-                            header("Content-Type", "audio/wav"),
-                            header("Cache-Control", "no-store"),
-                        ],
-                        Cursor::new(wav.clone()),
-                        Some(wav.len()),
-                        None,
-                    );
-                    let _ = req.respond(resp);
+                    let total = wav.len();
+                    let range_hdr = req
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("Range"))
+                        .map(|h| h.value.as_str());
+                    if let Some(rh) = range_hdr {
+                        if let Some((start, end)) = parse_byte_range(rh, total) {
+                            let len = end - start + 1;
+                            let resp = Response::new(
+                                StatusCode(206),
+                                vec![
+                                    header("Content-Type", "audio/wav"),
+                                    header("Accept-Ranges", "bytes"),
+                                    header("Content-Range", &format!("bytes {start}-{end}/{total}")),
+                                    header("Cache-Control", "no-store"),
+                                ],
+                                ArcSliceReader {
+                                    data: Arc::clone(wav),
+                                    pos: start,
+                                    end: end + 1,
+                                },
+                                Some(len),
+                                None,
+                            );
+                            let _ = req.respond(resp);
+                        } else {
+                            let resp = Response::empty(StatusCode(416)).with_header(header(
+                                "Content-Range",
+                                &format!("bytes */{total}"),
+                            ));
+                            let _ = req.respond(resp);
+                        }
+                    } else {
+                        let resp = Response::new(
+                            StatusCode(200),
+                            vec![
+                                header("Content-Type", "audio/wav"),
+                                header("Accept-Ranges", "bytes"),
+                                header("Cache-Control", "no-store"),
+                            ],
+                            ArcSliceReader {
+                                data: Arc::clone(wav),
+                                pos: 0,
+                                end: total,
+                            },
+                            Some(total),
+                            None,
+                        );
+                        let _ = req.respond(resp);
+                    }
                 } else {
                     let _ = req.respond(Response::empty(StatusCode(204)));
                 }
@@ -302,6 +415,23 @@ where
                 }
             }
             (Method::Post, "/api/shutdown") => {
+                let supplied = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("X-Framex-Token"))
+                    .map(|h| h.value.as_str());
+                let authorized = match supplied {
+                    Some(tok) => tok == shutdown_token,
+                    None => is_loopback,
+                };
+                if !authorized {
+                    let _ = req.respond(
+                        Response::from_string(r#"{"error":"invalid shutdown token"}"#)
+                            .with_status_code(StatusCode(403))
+                            .with_header(header("Content-Type", "application/json")),
+                    );
+                    continue;
+                }
                 let resp = Response::from_string(r#"{"ok":true}"#)
                     .with_header(header("Content-Type", "application/json"));
                 let _ = req.respond(resp);
@@ -380,7 +510,8 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
 </footer>
 <script>
 let meta = { width: 1280, height: 720, fps: 30, total_frames: 1, default_scale: 0.5, has_audio: false };
-let curFrame = 0, playing = false, showLayout = false, inflight = false, timer = null;
+const shutdownToken = "__FRAMEX_SHUTDOWN_TOKEN__";
+let curFrame = 0, pendingFrame = null, playing = false, showLayout = false, inflight = false, timer = null;
 const img = document.getElementById('frameImg');
 const ov = document.getElementById('overlay');
 const ctx = ov.getContext('2d');
@@ -425,11 +556,13 @@ async function loadFrame(f) {
   curFrame = Math.max(0, Math.min(meta.total_frames - 1, f));
   scrubber.value = curFrame;
   timeLabel.textContent = `f=${curFrame}/${meta.total_frames - 1} (${fmtTime(curFrame / meta.fps)})`;
-  if (inflight) return;
+  if (inflight) { pendingFrame = curFrame; return; }
   inflight = true;
+  const reqFrame = curFrame;
   try {
     const scale = scaleSel.value;
-    const res = await fetch(`/api/frame/${curFrame}?scale=${scale}`);
+    const res = await fetch(`/api/frame/${reqFrame}?scale=${scale}`);
+    if (!res.ok) return;
     const ms = res.headers.get('X-Framex-Render-Ms') || '--';
     perfPill.textContent = `${ms} ms`;
     const blob = await res.blob();
@@ -437,8 +570,17 @@ async function loadFrame(f) {
     const prev = img.src;
     img.src = url;
     if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-    if (showLayout) await drawLayout(curFrame);
-  } finally { inflight = false; }
+    if (showLayout) await drawLayout(reqFrame);
+  } finally {
+    inflight = false;
+    if (pendingFrame !== null && pendingFrame !== reqFrame) {
+      const next = pendingFrame;
+      pendingFrame = null;
+      loadFrame(next);
+    } else {
+      pendingFrame = null;
+    }
+  }
 }
 
 function setPlaying(on) {
@@ -473,7 +615,10 @@ layoutBtn.addEventListener('click', () => {
 });
 document.getElementById('stopBtn').addEventListener('click', async () => {
   setPlaying(false);
-  await fetch('/api/shutdown', { method: 'POST' }).catch(()=>{});
+  await fetch('/api/shutdown', {
+    method: 'POST',
+    headers: { 'X-Framex-Token': shutdownToken },
+  }).catch(()=>{});
   document.body.innerHTML = '<div style="margin:auto;color:#94a3b8">Preview server stopped. You may close this tab.</div>';
 });
 window.addEventListener('keydown', (e) => {

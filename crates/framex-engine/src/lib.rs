@@ -626,8 +626,18 @@ pub fn render_grid_with_cache(
     }
 
     let tw = tile_width.unwrap_or((scene.width / 2).max(1));
-    let scale = (tw as f64) / (scene.width as f64);
-    let th = tile_height.unwrap_or(((scene.height as f64) * scale).round().max(1.0) as u32);
+    if tw == 0 || tile_height == Some(0) {
+        return Err(EngineError::Other(
+            "grid tile_width and tile_height must be > 0".into(),
+        ));
+    }
+    let scale = match tile_height {
+        Some(th_req) => ((tw as f64) / (scene.width as f64)).min((th_req as f64) / (scene.height as f64)),
+        None => (tw as f64) / (scene.width as f64),
+    };
+    let rendered_w = ((scene.width as f64) * scale).round().max(1.0) as u32;
+    let rendered_h = ((scene.height as f64) * scale).round().max(1.0) as u32;
+    let th = tile_height.unwrap_or(rendered_h);
     let assets = match asset_cache {
         Some(cache) => cache.get_or_load(scene, 256)?,
         None => AssetPool::load(scene, 256)?,
@@ -636,7 +646,7 @@ pub fn render_grid_with_cache(
     if backend != BackendPreference::Cpu {
         let _ = probe_gpu();
     }
-    let (tiles, actual_backend): (Vec<(u32, Vec<u8>)>, String) = if backend == BackendPreference::Gpu {
+    let (mut tiles, actual_backend): (Vec<(u32, Vec<u8>)>, String) = if backend == BackendPreference::Gpu {
         let mut session = RenderSession::new(scene.width, scene.height, scale, backend, assets)?;
         let mut vpool = VideoDecoderPool::new(&scene.videos);
         let bname = session.active_backend().as_str().to_string();
@@ -682,6 +692,29 @@ pub fn render_grid_with_cache(
             .collect();
         (results?, ActiveBackend::Cpu.as_str().to_string())
     };
+
+    if rendered_w != tw || rendered_h != th {
+        let off_x = ((tw.saturating_sub(rendered_w)) / 2) as usize;
+        let off_y = ((th.saturating_sub(rendered_h)) / 2) as usize;
+        let bg_px = [background.r, background.g, background.b, background.a];
+        let copy_w = (rendered_w as usize).min(tw as usize);
+        let copy_h = (rendered_h as usize).min(th as usize);
+        for (_, rgba) in &mut tiles {
+            let mut padded = vec![0u8; (tw as usize) * (th as usize) * 4];
+            for px in padded.chunks_exact_mut(4) {
+                px.copy_from_slice(&bg_px);
+            }
+            for row in 0..copy_h {
+                let src_start = row * (rendered_w as usize) * 4;
+                let dst_start = ((off_y + row) * (tw as usize) + off_x) * 4;
+                if src_start + copy_w * 4 <= rgba.len() && dst_start + copy_w * 4 <= padded.len() {
+                    padded[dst_start..dst_start + copy_w * 4]
+                        .copy_from_slice(&rgba[src_start..src_start + copy_w * 4]);
+                }
+            }
+            *rgba = padded;
+        }
+    }
 
     let (png, gw, gh) = compose_grid_png(&tiles, tw, th, cols, padding, background)?;
     let out = Path::new(output_path);
@@ -1220,6 +1253,26 @@ impl<'scope, 'env> MultiEncoderSink<'scope, 'env> {
         vec![0u8; len]
     }
 
+    fn collect_worker_error(&mut self) -> MediaError {
+        drop(std::mem::take(&mut self.channels));
+        for h in std::mem::take(&mut self.handles) {
+            match h.join() {
+                Ok(Err(e)) => return e,
+                Ok(Ok(_)) => {}
+                Err(_) => {
+                    return MediaError::Ffmpeg {
+                        context: "multi_encoder worker",
+                        detail: "encoder worker thread panicked".into(),
+                    };
+                }
+            }
+        }
+        MediaError::Ffmpeg {
+            context: "multi_encoder worker",
+            detail: "encoder worker thread terminated early".into(),
+        }
+    }
+
     /// Submits one ordered frame slot and returns a reusable `FrameSlot` back to the producer ring pool.
     fn submit_slot(
         &mut self,
@@ -1249,15 +1302,21 @@ impl<'scope, 'env> MultiEncoderSink<'scope, 'env> {
             FrameSlot::Bytes(buf) => {
                 let len = buf.len();
                 let arc = Arc::new(buf);
+                let mut send_failed = false;
                 for ch in &self.channels {
-                    ch.send(MultiEncMsg::Frame {
-                        pts,
-                        buf: Arc::clone(&arc),
-                    })
-                    .map_err(|_| MediaError::Ffmpeg {
-                        context: "multi_encoder send",
-                        detail: "encoder worker thread terminated early".into(),
-                    })?;
+                    if ch
+                        .send(MultiEncMsg::Frame {
+                            pts,
+                            buf: Arc::clone(&arc),
+                        })
+                        .is_err()
+                    {
+                        send_failed = true;
+                        break;
+                    }
+                }
+                if send_failed {
+                    return Err(self.collect_worker_error());
                 }
                 if self.in_flight_arcs.len() < 24 {
                     self.in_flight_arcs.push(arc);
@@ -1274,11 +1333,15 @@ impl<'scope, 'env> MultiEncoderSink<'scope, 'env> {
         if let Some((enc, _)) = &mut self.single {
             return enc.repeat_last_frame(pts);
         }
+        let mut send_failed = false;
         for ch in &self.channels {
-            ch.send(MultiEncMsg::Repeat { pts }).map_err(|_| MediaError::Ffmpeg {
-                context: "multi_encoder repeat",
-                detail: "encoder worker thread terminated early".into(),
-            })?;
+            if ch.send(MultiEncMsg::Repeat { pts }).is_err() {
+                send_failed = true;
+                break;
+            }
+        }
+        if send_failed {
+            return Err(self.collect_worker_error());
         }
         Ok(())
     }
@@ -3551,5 +3614,184 @@ mod tests {
             !cancelled_mp4.exists() && cancel_res.is_err(),
             "pre-cancelled render must abort before finishing output: {cancel_res:?}"
         );
+    }
+
+    #[test]
+    fn m5a_cjk_pagination_grid_letterbox_preview_range_and_shutdown_token() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. CJK paginate_cues must not count phantom spaces between CJK characters
+        let cjk_cues = parse_captions(
+            None,
+            Some("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n你好世界测试\n"),
+            Some("vtt"),
+            None,
+            Some(6), // exact 6 CJK chars must stay in 1 cue (previously split to 3+3!)
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(cjk_cues.cues.len(), 1, "6 CJK chars with max_chars=6 must stay 1 cue, got {cjk_cues:?}");
+        assert_eq!(cjk_cues.cues[0].text, "你好世界测试");
+
+        // 2. render_grid zero tile dimensions fail cleanly + aspect-preserving letterboxing
+        let grid_scene = SceneDocument {
+            id: "GridLetterbox".into(),
+            width: 64,
+            height: 32,
+            fps: 10.0,
+            total_frames: 2,
+            background: Some(ColorRgba::BLACK),
+            layers: vec![LayerNode {
+                id: "sq".into(),
+                from: 0,
+                duration: 2,
+                kind: LayerKind::Rect {
+                    width: AnimatedNumber::constant(64.0),
+                    height: AnimatedNumber::constant(32.0),
+                    radius: AnimatedNumber::constant(0.0),
+                    corner_radii: None,
+                    fill: Some(PaintFill::Solid {
+                        color: AnimatedColor::solid(ColorRgba::new(255, 80, 40, 255)),
+                    }),
+                    stroke: None,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bad_tw = render_grid(
+            &grid_scene,
+            &[0],
+            1,
+            Some(0),
+            Some(40),
+            0,
+            ColorRgba::BLACK,
+            BackendPreference::Cpu,
+            dir.path().join("bad_tw.png").to_str().unwrap(),
+        );
+        assert!(bad_tw.is_err(), "tile_width=0 must fail cleanly");
+        let bad_th = render_grid(
+            &grid_scene,
+            &[0],
+            1,
+            Some(40),
+            Some(0),
+            0,
+            ColorRgba::BLACK,
+            BackendPreference::Cpu,
+            dir.path().join("bad_th.png").to_str().unwrap(),
+        );
+        assert!(bad_th.is_err(), "tile_height=0 must fail cleanly");
+
+        let letterbox_png = dir.path().join("letterbox_40x40.png");
+        let lres = render_grid(
+            &grid_scene,
+            &[0],
+            1,
+            Some(40),
+            Some(40),
+            0,
+            ColorRgba::new(10, 20, 30, 255),
+            BackendPreference::Cpu,
+            letterbox_png.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lres.width, 40);
+        assert_eq!(lres.height, 40);
+        assert!(lres.bytes > 100);
+
+        // 3. Preview HTTP server: WAV HTTP Range 206 + X-Framex-Token shutdown
+        let wav_prev = dir.path().join("preview_tone.wav");
+        {
+            let sr = 48000u32;
+            let n = sr as usize / 2;
+            let mut buf = Vec::with_capacity(44 + n * 2);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&((36 + n * 2) as u32).to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&sr.to_le_bytes());
+            buf.extend_from_slice(&(sr * 2).to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&((n * 2) as u32).to_le_bytes());
+            for _ in 0..n {
+                buf.extend_from_slice(&1000i16.to_le_bytes());
+            }
+            fs::write(&wav_prev, buf).unwrap();
+        }
+        let prev_scene = SceneDocument {
+            id: "PrevM5A".into(),
+            width: 64,
+            height: 64,
+            fps: 10.0,
+            total_frames: 4,
+            background: Some(ColorRgba::BLACK),
+            audio_tracks: vec![AudioTrack {
+                path: wav_prev.to_string_lossy().into(),
+                start_frame: 0,
+                volume: AnimatedNumber::constant(1.0),
+                pan: AnimatedNumber::constant(0.0),
+                lowpass_hz: None,
+                highpass_hz: None,
+                filter_q: 0.707,
+                trim_start_sec: 0.0,
+                duration_sec: None,
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                playback_rate: 1.0,
+                loop_audio: false,
+            }],
+            layers: vec![],
+            ..Default::default()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::bounded::<PreviewReadyInfo>(1);
+        let prev_thread_scene = prev_scene.clone();
+        let stop_srv = Arc::clone(&stop);
+        let srv_handle = std::thread::spawn(move || {
+            run_preview_server(&prev_thread_scene, "127.0.0.1", 0, 1.0, BackendPreference::Cpu, None, stop_srv, |info| {
+                let _ = tx.send(info.clone());
+            })
+        });
+        let ready = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(!ready.shutdown_token.is_empty(), "shutdown_token must be non-empty");
+        let addr = format!("{}:{}", ready.host, ready.port);
+        // Range request on /api/audio
+        let mut s_range = std::net::TcpStream::connect(&addr).unwrap();
+        std::io::Write::write_all(
+            &mut s_range,
+            b"GET /api/audio HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-43\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp_buf = Vec::new();
+        std::io::Read::read_to_end(&mut s_range, &mut resp_buf).unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(resp_str.contains("206 Partial Content"), "expected 206 Range response, got:\n{resp_str}");
+        assert!(resp_buf.windows(4).any(|w| w == b"RIFF"), "expected RIFF header inside byte range 0-43");
+
+        // Wrong shutdown token must return 403
+        let mut s_bad_tok = std::net::TcpStream::connect(&addr).unwrap();
+        std::io::Write::write_all(
+            &mut s_bad_tok,
+            b"POST /api/shutdown HTTP/1.1\r\nHost: localhost\r\nX-Framex-Token: wrong\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut bad_buf = String::new();
+        std::io::Read::read_to_string(&mut s_bad_tok, &mut bad_buf).unwrap();
+        assert!(bad_buf.contains("403"), "mismatched shutdown token must fail 403: {bad_buf}");
+
+        // Matching token shuts down cleanly
+        let mut s_ok = std::net::TcpStream::connect(&addr).unwrap();
+        let req_ok = format!(
+            "POST /api/shutdown HTTP/1.1\r\nHost: localhost\r\nX-Framex-Token: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ready.shutdown_token
+        );
+        std::io::Write::write_all(&mut s_ok, req_ok.as_bytes()).unwrap();
+        srv_handle.join().unwrap().unwrap();
     }
 }

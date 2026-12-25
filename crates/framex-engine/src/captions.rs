@@ -374,9 +374,15 @@ fn paginate_cues(
         }
         let mut bucket: Vec<CaptionWord> = Vec::new();
         let mut char_len = 0usize;
+        let mut prev_cjk = false;
         for w in cue.words {
             let w_chars = w.text.chars().count();
-            let extra_space = if bucket.is_empty() { 0 } else { 1 };
+            let first_cjk = w.text.chars().next().is_some_and(is_cjk_char);
+            let extra_space = if !bucket.is_empty() && !(prev_cjk && first_cjk) {
+                1
+            } else {
+                0
+            };
             if !bucket.is_empty() && (bucket.len() >= max_w || char_len + extra_space + w_chars > max_c)
             {
                 let start_sec = bucket.first().unwrap().start_sec;
@@ -390,11 +396,15 @@ fn paginate_cues(
                     words: std::mem::take(&mut bucket),
                 });
                 char_len = 0;
+                prev_cjk = false;
             }
-            if !bucket.is_empty() {
-                char_len += 1;
-            }
-            char_len += w_chars;
+            let next_extra = if !bucket.is_empty() && !(prev_cjk && first_cjk) {
+                1
+            } else {
+                0
+            };
+            char_len += next_extra + w_chars;
+            prev_cjk = w.text.chars().last().is_some_and(|c| is_cjk_char(c) || is_cjk_punct(c));
             bucket.push(w);
         }
         if !bucket.is_empty() {
