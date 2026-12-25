@@ -33,6 +33,7 @@ pub fn init_ffmpeg_logging() {
 mod tests {
     use super::*;
     use framex_ir::*;
+    use std::ffi::CString;
     use std::fs;
     use std::process::Command;
     use tempfile::tempdir;
@@ -1088,6 +1089,243 @@ mod tests {
             !caps.available_hardware_encoders.iter().any(|e| e.ends_with("_vaapi")),
             "unimplemented VAAPI encoders must not be advertised: {:?}",
             caps.available_hardware_encoders
+        );
+    }
+
+    #[test]
+    fn m5a_sliced_loop_audio_no_oom_global_fade_soft_limiter_gif_timing_vfr_and_rotation() {
+        let dir = tempdir().unwrap();
+
+        // 1. Late-slice looping audio at t=3600s (~172M samples offset) must wrap without OOM & keep tone
+        let wav_loop = dir.path().join("short_loop_late.wav");
+        {
+            let sr = 44100u32;
+            let n = (sr as f64 * 0.5) as usize;
+            let mut buf = Vec::with_capacity(44 + n * 2);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&((36 + n * 2) as u32).to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&sr.to_le_bytes());
+            buf.extend_from_slice(&(sr * 2).to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&((n * 2) as u32).to_le_bytes());
+            for i in 0..n {
+                let s = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / (sr as f64)).sin() * 16000.0) as i16;
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            fs::write(&wav_loop, buf).unwrap();
+        }
+        let late_looped = mix_audio_tracks(
+            &[AudioTrack {
+                path: wav_loop.to_string_lossy().into(),
+                start_frame: 0,
+                volume: AnimatedNumber::constant(1.0),
+                pan: AnimatedNumber::constant(0.0),
+                lowpass_hz: None,
+                highpass_hz: None,
+                filter_q: 0.707,
+                trim_start_sec: 0.0,
+                duration_sec: Some(4000.0),
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                playback_rate: 1.0,
+                loop_audio: true,
+            }],
+            30.0,
+            3600 * 30, // t = 3600s!
+            30,
+            48000,
+        )
+        .unwrap()
+        .unwrap();
+        let late_rms: f64 = (late_looped
+            .interleaved_f32
+            .iter()
+            .step_by(2)
+            .map(|&v| (v as f64) * (v as f64))
+            .sum::<f64>()
+            / (late_looped.total_samples as f64))
+            .sqrt();
+        assert!(late_rms > 0.2, "late-slice looped audio must have full signal, got rms={late_rms}");
+
+        // 2. Global fade_in/fade_out across mid-track slice must stay full-gain (not re-fade inside slice!)
+        let wav_long = dir.path().join("long_fade.wav");
+        {
+            let sr = 48000u32;
+            let n = sr as usize * 3;
+            let mut buf = Vec::with_capacity(44 + n * 2);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&((36 + n * 2) as u32).to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&sr.to_le_bytes());
+            buf.extend_from_slice(&(sr * 2).to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&((n * 2) as u32).to_le_bytes());
+            for _ in 0..n {
+                buf.extend_from_slice(&16384i16.to_le_bytes()); // constant +0.5 DC for crisp gain check
+            }
+            fs::write(&wav_long, buf).unwrap();
+        }
+        let mid_slice = mix_audio_tracks(
+            &[AudioTrack {
+                path: wav_long.to_string_lossy().into(),
+                start_frame: 0,
+                volume: AnimatedNumber::constant(1.0),
+                pan: AnimatedNumber::constant(0.0),
+                lowpass_hz: None,
+                highpass_hz: None,
+                filter_q: 0.707,
+                trim_start_sec: 0.0,
+                duration_sec: Some(3.0),
+                fade_in_sec: 0.5,
+                fade_out_sec: 0.5,
+                playback_rate: 1.0,
+                loop_audio: false,
+            }],
+            30.0,
+            30, // [1.0s .. 2.0s], safely between fade_in [0..0.5s] and fade_out [2.5..3.0s]
+            30,
+            48000,
+        )
+        .unwrap()
+        .unwrap();
+        let edge_start = mid_slice.interleaved_f32[10].abs();
+        let edge_end = mid_slice.interleaved_f32[(mid_slice.total_samples - 10) * 2].abs();
+        assert!(
+            edge_start > 0.35 && edge_end > 0.35,
+            "mid-track slice must NOT re-apply slice-local fade_in/fade_out: start={edge_start}, end={edge_end}"
+        );
+
+        // 3. Soft-knee limiter preserves signals <= 0.89125 bit-exact and compresses peaks smoothly <= 1.0
+        let mut lim = vec![0.5_f32, -0.89, 0.95, 1.2];
+        audio::soft_limit_stereo_in_place(&mut lim);
+        assert_eq!(lim[0], 0.5);
+        assert_eq!(lim[1], -0.89);
+        assert!(lim[2] > 0.90 && lim[2] < lim[3] && lim[3] < 1.0, "soft limiter invalid: {lim:?}");
+
+        // 4. 30fps GIF cumulative timing: 30 frames must sum to exact 100 centiseconds (1.00s), not 90cs (+11%)
+        let gif30_path = dir.path().join("cumul_30fps.gif");
+        let gif_spec = OutputSpec {
+            output_path: gif30_path.to_string_lossy().into(),
+            codec: VideoCodec::Gif,
+            encoder: EncoderPreference::Auto,
+            alpha: false,
+            width: None,
+            height: None,
+            crop: None,
+            bitrate: None,
+            crf: None,
+            gop: None,
+            preset: None,
+            audio_bitrate: None,
+            audio_sample_rate: None,
+        };
+        let mut genc = VideoStreamEncoder::open(&gif_spec, 16, 16, 30.0, 0, false, false, false).unwrap();
+        let frame_px = solid_rgba(16, 16, 40, 120, 220, 255);
+        for f in 0..30u32 {
+            genc.encode_rgba(f as i64, &frame_px, 16, 16, false).unwrap();
+        }
+        genc.finish(None).unwrap();
+        let mut gopts = gif::DecodeOptions::new();
+        gopts.set_color_output(gif::ColorOutput::RGBA);
+        let mut gdec = gopts.read_info(std::io::Cursor::new(fs::read(&gif30_path).unwrap())).unwrap();
+        let mut total_cs: u32 = 0;
+        while let Some(gf) = gdec.read_next_frame().unwrap() {
+            total_cs += gf.delay as u32;
+        }
+        assert_eq!(total_cs, 100, "30 frames at 30fps must sum to 100cs (1.00s), got {total_cs}cs");
+
+        // 5. RGBA 90-deg CW rotation swaps dims (4x2 -> 2x4) and maps column 0 (red) to top row
+        let mut src = vec![0u8; 4 * 2 * 4];
+        for y in 0..2u32 {
+            for x in 0..4u32 {
+                let idx = ((y * 4 + x) * 4) as usize;
+                if x == 0 {
+                    src[idx..idx + 4].copy_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    src[idx..idx + 4].copy_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        let (rw, rh, rpx) = decoder::rotate_rgba_cw(&src, 4, 2, 90);
+        assert_eq!((rw, rh), (2, 4));
+        assert_eq!(&rpx[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&rpx[(3 * 2 * 4)..(3 * 2 * 4 + 4)], &[0, 0, 255, 255]);
+
+        // 6. VFR active-frame hold: create 2 frames at 0.0s (RED) and 1.0s (BLUE), query 0.5s -> must hold RED!
+        let vfr_mp4 = dir.path().join("vfr_hold.mp4");
+        {
+            let cpath = CString::new(vfr_mp4.to_string_lossy().as_ref()).unwrap();
+            let mut octx = rsmpeg::avformat::AVFormatContextOutput::create(&cpath).unwrap();
+            let enc = rsmpeg::avcodec::AVCodec::find_encoder(rsmpeg::ffi::AV_CODEC_ID_H264).unwrap();
+            let mut ctx = rsmpeg::avcodec::AVCodecContext::new(&enc);
+            ctx.set_width(32);
+            ctx.set_height(32);
+            ctx.set_pix_fmt(rsmpeg::ffi::AV_PIX_FMT_YUV420P);
+            ctx.set_time_base(rsmpeg::avutil::AVRational { num: 1, den: 1000 });
+            ctx.set_framerate(rsmpeg::avutil::AVRational { num: 1, den: 1 });
+            ctx.open(None).unwrap();
+            {
+                let mut st = octx.new_stream();
+                st.set_codecpar(ctx.extract_codecpar());
+                st.set_time_base(rsmpeg::avutil::AVRational { num: 1, den: 1000 });
+            }
+            octx.write_header(&mut None).unwrap();
+            let out_tb = octx.streams()[0].time_base;
+
+            for (pts_ms, rgb) in [(0i64, [240u8, 20, 20, 255]), (1000i64, [20u8, 20, 240, 255])] {
+                let mut f = rsmpeg::avutil::AVFrame::new();
+                f.set_width(32);
+                f.set_height(32);
+                f.set_format(rsmpeg::ffi::AV_PIX_FMT_YUV420P);
+                f.alloc_buffer().unwrap();
+                let px = solid_rgba(32, 32, rgb[0], rgb[1], rgb[2], rgb[3]);
+                let mut conv = convert::FrameConverter::new(32, 32, rsmpeg::ffi::AV_PIX_FMT_YUV420P, None);
+                conv.convert_into(&px, 32, 32, &mut f).unwrap();
+                f.set_pts(unsafe {
+                    rsmpeg::ffi::av_rescale_q(
+                        pts_ms,
+                        rsmpeg::avutil::AVRational { num: 1, den: 1000 },
+                        rsmpeg::avutil::AVRational { num: 1, den: 1000 },
+                    )
+                });
+                ctx.send_frame(Some(&f)).unwrap();
+                while let Ok(mut pkt) = ctx.receive_packet() {
+                    pkt.rescale_ts(ctx.time_base, out_tb);
+                    pkt.set_stream_index(0);
+                    let _ = octx.interleaved_write_frame(&mut pkt);
+                }
+            }
+            ctx.send_frame(None).unwrap();
+            while let Ok(mut pkt) = ctx.receive_packet() {
+                pkt.rescale_ts(ctx.time_base, out_tb);
+                pkt.set_stream_index(0);
+                let _ = octx.interleaved_write_frame(&mut pkt);
+            }
+            octx.write_trailer().unwrap();
+        }
+        let mut vpool = VideoDecoderPool::new_with_hw(
+            &[VideoAsset {
+                id: "vfr".into(),
+                path: vfr_mp4.to_string_lossy().into(),
+            }],
+            false,
+        );
+        let held = vpool.fetch_frame("vfr", 0.5, VideoOverflow::Hold).unwrap().unwrap();
+        assert!(
+            held.rgba[0] > 170 && held.rgba[2] < 80,
+            "VFR at t=0.5s (between 0.0s red and 1.0s blue) must hold red frame, got {:?}",
+            &held.rgba[..4]
         );
     }
 }

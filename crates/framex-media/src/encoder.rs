@@ -63,7 +63,9 @@ struct GifEncoderState {
     height: u32,
     alpha: bool,
     has_crop: bool,
-    delay_cs: u16,
+    fps: f64,
+    frame_idx: u64,
+    emitted_cs: u64,
     speed: i32,
     encoder: gif::Encoder<BufWriter<File>>,
     pending_frame: Option<gif::Frame<'static>>,
@@ -93,7 +95,6 @@ impl GifEncoderState {
                 detail: e.to_string(),
             })?;
 
-        let delay_cs = (100.0 / fps.max(0.1)).round().clamp(1.0, 65535.0) as u16;
         let speed = match spec.crf {
             Some(c) if c <= 12 => 5,
             Some(c) if c >= 30 => 20,
@@ -105,7 +106,9 @@ impl GifEncoderState {
             height: target_h,
             alpha: spec.alpha,
             has_crop: spec.crop.is_some(),
-            delay_cs,
+            fps: fps.max(0.1),
+            frame_idx: 0,
+            emitted_cs: 0,
             speed,
             encoder,
             pending_frame: None,
@@ -113,6 +116,14 @@ impl GifEncoderState {
             rgba_frame: None,
             scratch_rgba: vec![0u8; (target_w as usize) * (target_h as usize) * 4],
         })
+    }
+
+    fn next_delay_cs(&mut self) -> u16 {
+        self.frame_idx += 1;
+        let target_cs = ((self.frame_idx as f64) * 100.0 / self.fps).round() as u64;
+        let delta = target_cs.saturating_sub(self.emitted_cs).clamp(1, 65_535);
+        self.emitted_cs += delta;
+        delta as u16
     }
 
     fn flush_pending(&mut self) -> Result<(), MediaError> {
@@ -150,13 +161,14 @@ impl GifEncoderState {
 
         normalize_rgba_alpha(&mut self.scratch_rgba, self.alpha, rgba_is_straight);
 
+        let delay_cs = self.next_delay_cs();
         let mut gframe = gif::Frame::from_rgba_speed(
             self.width as u16,
             self.height as u16,
             &mut self.scratch_rgba,
             self.speed,
         );
-        gframe.delay = self.delay_cs;
+        gframe.delay = delay_cs;
         gframe.dispose = if self.alpha {
             gif::DisposalMethod::Background
         } else {
@@ -167,25 +179,26 @@ impl GifEncoderState {
     }
 
     fn repeat_last_frame(&mut self) -> Result<(), MediaError> {
-        let Some(pending) = &mut self.pending_frame else {
+        if self.pending_frame.is_none() {
             return Err(MediaError::Ffmpeg {
                 context: "gif repeat_last_frame",
                 detail: "no preceding frame available to repeat".into(),
             });
-        };
-        if pending.delay.saturating_add(self.delay_cs) <= 60_000 {
-            pending.delay += self.delay_cs;
+        }
+        let step_cs = self.next_delay_cs();
+        let pending = self.pending_frame.as_mut().expect("checked pending_frame");
+        if pending.delay.saturating_add(step_cs) <= 60_000 {
+            pending.delay += step_cs;
             return Ok(());
         }
         // Delay approaching u16 limit: emit current frame and start a fresh hold interval
-        let next_delay = self.delay_cs;
         self.encoder
             .write_frame(pending)
             .map_err(|e| MediaError::Ffmpeg {
                 context: "gif::Encoder::write_frame (repeat)",
                 detail: e.to_string(),
             })?;
-        pending.delay = next_delay;
+        pending.delay = step_cs;
         Ok(())
     }
 

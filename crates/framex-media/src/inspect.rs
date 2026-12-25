@@ -63,7 +63,7 @@ fn rational_to_f64(r: ffi::AVRational) -> Option<f64> {
     }
 }
 
-fn extract_stream_rotation(codecpar: *const ffi::AVCodecParameters) -> i32 {
+pub(crate) fn extract_stream_rotation(codecpar: *const ffi::AVCodecParameters) -> i32 {
     if codecpar.is_null() {
         return 0;
     }
