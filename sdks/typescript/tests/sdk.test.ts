@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import * as sdk from '../src/index.js';
 import {
@@ -1394,6 +1395,186 @@ test('m5a: fail-closed env path, parseColor clamp, AbortSignal/timeoutMs recover
     const metaResp = await fetch(`${prev.url}/api/meta`);
     assert.equal(metaResp.status, 200);
     await prev.close();
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('m5b: sceneSchema, fromSceneDocument layerSeq safety, validate(throwOnError=false), stillBytes, compareImages, doctor, and templates', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'framex-ts-m5b-'));
+  const session = new FramexSession();
+  try {
+    // 1. Live sceneSchema matches committed schema file
+    const liveSchema = await sdk.sceneSchema({ session });
+    assert.equal(liveSchema.title, 'SceneDocument');
+    assert.ok(typeof liveSchema.$schema === 'string');
+    const schemaFile = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../../../schemas/scene-document.schema.json',
+    );
+    const committed = JSON.parse(fs.readFileSync(schemaFile, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(liveSchema, committed);
+
+    // 2. doctor() reports healthy toolchain
+    const docReport = await sdk.doctor({ session });
+    assert.equal(docReport.ok, true);
+    assert.equal(docReport.engine_version, '0.3.0');
+    assert.equal(docReport.ffmpeg_ok, true);
+    assert.ok(docReport.binary_path && fs.existsSync(docReport.binary_path));
+    assert.ok(docReport.checks.some((c) => c.name === 'native_binary' && c.ok));
+
+    // 3. Composition.fromSceneDocument clones & avoids layer_<n> ID collisions across nested trees
+    const rawDoc = new Composition({
+      id: 'RawSeed',
+      width: 320,
+      height: 180,
+      fps: 30,
+      totalFrames: 30,
+      background: '#0F172A',
+    })
+      .sequence(0, 30, (s) => {
+        s.group({}, (g) => {
+          g.rect({ id: 'layer_12', width: 80, height: 40, fill: '#38BDF8' });
+        });
+      })
+      .toSceneDocument();
+
+    const imported = Composition.fromSceneDocument(rawDoc, { session });
+    imported.sequence(0, 30, (s) => {
+      s.circle({ x: 100, y: 80, radius: 20, fill: '#A855F7' });
+    });
+    const importedDoc = imported.toSceneDocument();
+    assert.equal(rawDoc.layers.length, 1);
+    assert.equal(importedDoc.layers.length, 2);
+    assert.equal(importedDoc.layers[1]!.id, 'layer_13');
+
+    // 4. validate({ throwOnError: false }) returns structured diagnostics instead of throwing
+    const badComp = new Composition({
+      id: 'InvalidComp',
+      width: 320,
+      height: 180,
+      fps: 30,
+      totalFrames: 10,
+      session,
+    }).sequence(0, 10, (s) => {
+      s.image({ assetId: 'missing_asset', width: 50, height: 50 });
+    });
+    await assert.rejects(
+      badComp.validate(),
+      (err: unknown) => err instanceof FramexError && err.code === 'VALIDATION_FAILED',
+    );
+    const valReport = await badComp.validate({ throwOnError: false });
+    assert.equal(valReport.valid, false);
+    assert.ok(valReport.diagnostics.length > 0);
+
+    // 5. stillBytes + compareImages (identical and diff with heatmap)
+    const compA = new Composition({
+      id: 'DiffA',
+      width: 320,
+      height: 180,
+      fps: 30,
+      totalFrames: 10,
+      background: '#0F172A',
+      session,
+    }).sequence(0, 10, (s) => {
+      s.rect({ x: 40, y: 40, width: 120, height: 80, radius: 12, fill: '#38BDF8' });
+    });
+    const compB = new Composition({
+      id: 'DiffB',
+      width: 320,
+      height: 180,
+      fps: 30,
+      totalFrames: 10,
+      background: '#0F172A',
+      session,
+    }).sequence(0, 10, (s) => {
+      s.rect({ x: 40, y: 40, width: 120, height: 80, radius: 12, fill: '#F43F5E' });
+    });
+
+    const bytesRes = await compA.stillBytes({ frame: 0, scale: 1, backend: 'cpu' });
+    assert.equal(bytesRes.width, 320);
+    assert.equal(bytesRes.height, 180);
+    assert.ok(bytesRes.bytes > 100);
+    assert.deepEqual(
+      Array.from(bytesRes.png.subarray(0, 8)),
+      [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+    );
+
+    const pngA = path.join(tmp, 'a.png');
+    const pngB = path.join(tmp, 'b.png');
+    const diffPng = path.join(tmp, 'diff.png');
+    await compA.still(pngA, { frame: 0, backend: 'cpu' });
+    await compB.still(pngB, { frame: 0, backend: 'cpu' });
+
+    const sameReport = await sdk.compareImages(pngA, pngA, { session });
+    assert.equal(sameReport.identical, true);
+    assert.ok(sameReport.ssim >= 0.9999);
+    assert.equal(sameReport.psnr_db, null);
+
+    const diffReport = await sdk.compareImages(pngA, pngB, { diffOutputPath: diffPng, session });
+    assert.equal(diffReport.identical, false);
+    assert.ok(diffReport.ssim < 0.99);
+    assert.ok(typeof diffReport.psnr_db === 'number' && Number.isFinite(diffReport.psnr_db));
+    assert.ok(diffReport.diff_pixel_ratio > 0);
+    assert.equal(diffReport.diff_output_path, path.resolve(diffPng));
+    assert.ok(fs.existsSync(diffPng));
+
+    // 6. All 5 templates list, validate, and render stillBytes
+    const catalog = sdk.listTemplates();
+    assert.equal(catalog.length, 5);
+
+    const builtTemplates = await Promise.all([
+      sdk.buildTemplate('explainer_slide', {
+        title: 'Framex M5-B',
+        kicker: 'RELEASE',
+        subtitle: 'Agent-native rendering SDK',
+        bullets: ['Live Schema', 'In-Memory PNG', 'MCP Server'],
+        footer: 'framex 0.3.0',
+        session,
+      }),
+      sdk.buildTemplate('code_walkthrough', {
+        code: 'const comp = sdk.explainerSlide({ title: "Hi" });',
+        language: 'ts',
+        title: 'Quickstart',
+        highlightLines: [1],
+        session,
+      }),
+      sdk.buildTemplate('metrics_dashboard', {
+        title: 'Render KPIs',
+        kpis: [
+          { label: 'FPS', value: '142', delta: '+18%' },
+          { label: 'SSIM', value: '0.999', delta: 'Exact' },
+        ],
+        chart: {
+          type: 'bar',
+          data: [
+            { label: 'CPU', value: 42 },
+            { label: 'GPU', value: 142 },
+          ],
+        },
+        session,
+      }),
+      sdk.buildTemplate('vertical_karaoke', {
+        title: 'Framex Captions',
+        captionsText: '1\n00:00:00,000 --> 00:00:02,000\nRender faster in Rust.\n',
+        captionsFormat: 'srt',
+        session,
+      }),
+      sdk.buildTemplate('lower_third_overlay', {
+        name: 'Framex Studio',
+        role: 'Rust + Skia Engine',
+        badge: 'v0.3.0',
+        session,
+      }),
+    ]);
+
+    for (const tplComp of builtTemplates) {
+      const vr = await tplComp.validate();
+      assert.equal(vr.valid, true);
+      const sb = await tplComp.stillBytes({ frame: 10, scale: 0.25, backend: 'cpu' });
+      assert.ok(sb.png.length > 100);
+    }
   } finally {
     await session.close();
     fs.rmSync(tmp, { recursive: true, force: true });

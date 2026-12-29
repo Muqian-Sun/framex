@@ -104,6 +104,14 @@ jobs:
           npm run build
           npm test
 
+      - name: Run MCP Server tests & build
+        working-directory: sdks/mcp-server
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
+
       - name: Setup Python & test Python SDK
         uses: actions/setup-python@v7
         with:

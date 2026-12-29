@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 BlendMode = Literal[
     "src_over",
@@ -341,3 +341,229 @@ class PreviewInfo(TypedDict):
     total_frames: int
     backend: str
     has_audio: bool
+
+
+class StillBytesResult(TypedDict):
+    frame: int
+    width: int
+    height: int
+    bytes: int
+    png_base64: str
+    png: bytes
+    backend: str
+    fallback_reason: str | None
+    elapsed_ms: float
+
+
+class ImageDiffReport(TypedDict):
+    width: int
+    height: int
+    identical: bool
+    ssim: float
+    psnr_db: float | None
+    max_channel_diff: int
+    mean_abs_diff: float
+    diff_pixel_ratio: float
+    diff_output_path: str | None
+
+
+class DoctorCheckItem(TypedDict):
+    name: str
+    ok: bool
+    detail: str
+
+
+class DoctorReport(TypedDict):
+    ok: bool
+    sdk_name: str
+    python_version: str
+    platform: str
+    arch: str
+    binary_path: str | None
+    engine_version: str | None
+    protocol_version: int | None
+    gpu_available: bool | None
+    gpu_backend: str | None
+    gpu_device: str | None
+    ffmpeg_ok: bool
+    checks: list[DoctorCheckItem]
+
+
+class TemplateSummary(TypedDict):
+    name: str
+    description: str
+    default_width: int
+    default_height: int
+    default_fps: int
+    default_duration_frames: int
+    is_async: bool
+
+
+class SpringConfig(TypedDict, total=False):
+    damping: float
+    stiffness: float
+    mass: float
+    overshoot_clamping: bool
+
+
+class EasingSpec(TypedDict, total=False):
+    type: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+
+class AnimatedNumber(TypedDict, total=False):
+    kind: Literal["constant", "interpolate", "spring", "samples"]
+    value: float
+    input_range: list[float]
+    output_range: list[float]
+    easing: EasingSpec
+    extrapolate_left: Extrapolation
+    extrapolate_right: Extrapolation
+    from_: float
+    to: float
+    delay: float
+    config: SpringConfig | None
+    values: list[float]
+
+
+class AnimatedColor(TypedDict, total=False):
+    kind: Literal["solid", "keyframes"]
+    color: ColorRgba
+    frames: list[float]
+    colors: list[ColorRgba]
+    easing: EasingSpec
+
+
+class AnimatedPoint2(TypedDict):
+    x: AnimatedNumber
+    y: AnimatedNumber
+
+
+class AnimatedPoint3(TypedDict):
+    x: AnimatedNumber
+    y: AnimatedNumber
+    z: AnimatedNumber
+
+
+class AnimatedString(TypedDict, total=False):
+    kind: Literal["static", "samples"]
+    value: str
+    values: list[str]
+
+
+class TransformSpec(TypedDict, total=False):
+    x: AnimatedNumber
+    y: AnimatedNumber
+    z: AnimatedNumber
+    scale_x: AnimatedNumber
+    scale_y: AnimatedNumber
+    skew_x: AnimatedNumber
+    skew_y: AnimatedNumber
+    rotation_deg: AnimatedNumber
+    rotate_x_deg: AnimatedNumber
+    rotate_y_deg: AnimatedNumber
+    perspective: AnimatedNumber
+    anchor_x: AnimatedNumber
+    anchor_y: AnimatedNumber
+    anchor_z: AnimatedNumber
+    opacity: AnimatedNumber
+    backface_culling: bool
+    corner_pin: dict[str, Any] | None
+    motion_path: dict[str, Any] | None
+
+
+class PaintFill(TypedDict, total=False):
+    kind: Literal["solid", "linear_gradient", "radial_gradient", "sweep_gradient", "image_pattern", "sksl"]
+    color: AnimatedColor
+    x0: AnimatedNumber
+    y0: AnimatedNumber
+    x1: AnimatedNumber
+    y1: AnimatedNumber
+    cx: AnimatedNumber
+    cy: AnimatedNumber
+    radius: AnimatedNumber
+    stops: list[dict[str, Any]]
+    asset_id: str
+
+
+class StrokeSpec(TypedDict, total=False):
+    color: AnimatedColor
+    fill: PaintFill | None
+    width: AnimatedNumber
+    cap: StrokeCap
+    join: StrokeJoin
+    dash: list[float]
+    dash_offset: AnimatedNumber
+
+
+class DropShadowSpec(TypedDict):
+    offset_x: AnimatedNumber
+    offset_y: AnimatedNumber
+    blur: AnimatedNumber
+    color: AnimatedColor
+
+
+class _LayerNodeBase(TypedDict):
+    id: str
+    from_: int
+    duration: int
+    transform: TransformSpec
+    kind: dict[str, Any]
+
+
+class LayerNode(_LayerNodeBase, total=False):
+    visible: bool
+    cache_key: str | None
+    blend_mode: BlendMode
+    filter: dict[str, Any] | None
+    clip: dict[str, Any] | None
+    matte: dict[str, Any] | None
+    motion_blur: dict[str, Any] | None
+    receive_light: bool
+    layout: dict[str, Any] | None
+
+
+class _AudioTrackRequired(TypedDict):
+    path: str
+
+
+class AudioTrackSpec(_AudioTrackRequired, total=False):
+    start_frame: int
+    volume: AnimatedNumber
+    pan: AnimatedNumber
+    lowpass_hz: AnimatedNumber | None
+    highpass_hz: AnimatedNumber | None
+    filter_q: float
+    trim_start_sec: float
+    duration_sec: float | None
+    fade_in_sec: float
+    fade_out_sec: float
+    playback_rate: float
+    loop_audio: bool
+
+
+class _SceneDocumentRequired(TypedDict):
+    id: str
+    width: int
+    height: int
+    fps: float
+    total_frames: int
+    background: ColorRgba | None
+    fonts: list[dict[str, str]]
+    images: list[dict[str, str]]
+    image_sequences: list[dict[str, Any]]
+    videos: list[dict[str, str]]
+    lotties: list[dict[str, str]]
+    audio_tracks: list[AudioTrackSpec]
+    frame_keys: list[str | None] | None
+    layers: list[dict[str, Any]]
+
+
+class SceneDocument(_SceneDocumentRequired, total=False):
+    camera: dict[str, Any] | None
+    preserve_3d: bool
+    light_25d: dict[str, Any] | None
+    motion_blur: dict[str, Any] | None

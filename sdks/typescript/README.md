@@ -118,11 +118,11 @@ console.log('Studio:', studio.url);
 | --- | --- |
 | **Session & Composition** | `FramexSession`, `Composition`, `SequenceBuilder`, `PreviewHandle` |
 | **Layers & Auto-Layout** | `s.rect`, `s.circle`, `s.polygon`, `s.path`, `s.text`, `s.image`, `s.imageSequence`, `s.video`, `s.meshWarp`, `s.lottie`, `s.group`, `s.flex`, `s.grid`, `s.subSequence` |
-| **Timeline & Transitions** | `comp.sequence`, `comp.series`, `comp.transitionSeries`, `Transition` (`none`, `fade`, `slide`, `wipe`, `flip`, `clockWipe`, `zoom`) |
-| **Agent Presets & Math** | `s.captions`, `s.codeBlock`, `s.chart`, `s.audioVisualizer`, `heckbertNiceTicks`, `monotoneCubicSvgPath` |
-| **Inspection & Output** | `probe`, `inspectMedia`, `analyzeAudio`, `parseCaptions`, `highlightCode`, `measureText`, `fitText`, `comp.validate`, `comp.inspectLayout`, `comp.still`, `comp.grid`, `comp.render`, `comp.preview` |
+| **Timeline & Transitions** | `comp.sequence`, `comp.series`, `comp.transitionSeries`, `Composition.fromSceneDocument`, `Transition` (`none`, `fade`, `slide`, `wipe`, `flip`, `clockWipe`, `zoom`) |
+| **Templates & Presets** | `explainerSlide`, `codeWalkthrough`, `metricsDashboard`, `verticalKaraoke`, `lowerThirdOverlay`, `listTemplates`, `buildTemplate`, `s.captions`, `s.codeBlock`, `s.chart`, `s.audioVisualizer`, `heckbertNiceTicks`, `monotoneCubicSvgPath` |
+| **Inspection & Output** | `doctor`, `probe`, `sceneSchema`, `compareImages`, `inspectMedia`, `analyzeAudio`, `parseCaptions`, `highlightCode`, `measureText`, `fitText`, `comp.validate({ throwOnError })`, `comp.inspectLayout`, `comp.still`, `comp.stillBytes`, `comp.grid`, `comp.render`, `comp.preview` |
 | **Animation & Color** | `anim` (`constant`, `interpolate`, `spring`, `samples`, `colorKeyframes`, `stringSamples`), `Easing` (`linear`, `quadIn`, `quadOut`, `quadInOut`, `cubicIn`, `cubicOut`, `cubicInOut`, `expoOut`, `backOut`, `cubicBezier`), `parseColor` |
-| **Errors & Types** | `FramexError`, `Diagnostic`, `RenderResult`, `HostProbeReport`, `MediaInfo`, `AudioAnalysisReport`, `ParsedCaptions`, `HighlightedCode`, `LayoutInspectResult`, `TextMetrics`, `FitTextResult`, `PreviewReadyInfo` |
+| **Errors & Types** | `FramexError`, `Diagnostic`, `SceneDocument`, `RenderResult`, `HostProbeReport`, `DoctorReport`, `StillBytesResult`, `ImageDiffReport`, `MediaInfo`, `AudioAnalysisReport`, `ParsedCaptions`, `HighlightedCode`, `LayoutInspectResult`, `TextMetrics`, `FitTextResult`, `TemplateSummary`, `PreviewReadyInfo` |
 
 ---
 

@@ -52,13 +52,10 @@
   - 跨平台 ThorVG Lottie（`lottie`，带帧级 LRU 缓存）、SVG 路径修剪（`trimStart` / `trimEnd` / `trimOffset`）与虚线相位动画、Sprite Sheet、流式 LRU `imageSequence`，以及动图 GIF / Animated WebP 原生输入解码。
   - 快门角度运动模糊（2–32 子采样）、嵌套视频画中画，以及 48 kHz 多轨立体声混音（动态音量包络、立体声 `pan` 与实时 `biquad` 低通/高通滤波器）。
 
-- **AI Agent 工具链与零打包交互 Studio**
-  - `inspectMedia`：进程内探测视频、音频、静态图、SVG 与动图 GIF/WebP 元信息。
-  - `analyzeAudio`：基于 SIMD `realfft` 计算逐帧 RMS、峰值、dBFS、对数频带能量、Spectral Flux 节拍与 BPM。
-  - `parseCaptions` 与 `s.captions`：原生 `subtp` 解析 SRT、WebVTT（含行内卡拉 OK 词级时间戳）及 Whisper JSON，支持卡拉 OK、高亮胶囊、打字机和常规字幕样式。
-  - `highlightCode` 与 `s.codeBlock`：纯 Rust `syntect` + `two-face` 语法高亮（100+ 语言与 30+ 主题），带窗口标题栏、聚焦行高亮与逐行/打字机动画。
-  - `s.chart` 与 `s.audioVisualizer`：内置柱状/条形/折线/面积/环形/饼图（Heckbert 刻度 + Fritsch-Carlson 单调三次样条），以及频谱柱、镜像柱、波形和环形音频可视化。
-  - `comp.preview()`：零打包本地交互 Studio，内存直出 PNG 帧流与同步混合 WAV 试听，并实时叠加 `inspectLayout` 边界框与溢出告警。
+- **AI Agent 工具链、MCP 服务与零打包 Studio**
+  - **官方 MCP Server（`@framex/mcp-server`）与 Agent 技能（[`skills/framex/SKILL.md`](./skills/framex/SKILL.md)）**：暴露 13 个工具（`framex_doctor`、`framex_scene_schema`、`framex_list_templates`、`framex_build_template`、`framex_validate_scene`、`framex_inspect_layout`、内存直出并附带原生 `image/png` 块的 `framex_render_still`、计算 SSIM/PSNR 与差异热图 PNG 的 `framex_compare_images`、`framex_render_video` 等）。
+  - **实时 Scene JSON Schema（[`schemas/scene-document.schema.json`](./schemas/scene-document.schema.json)）与 5 套高完成度模板**：直接由 Rust `framex-ir` 派生（`sceneSchema` / `scene_schema`），内置 `explainer_slide`、`code_walkthrough`、`metrics_dashboard`、`vertical_karaoke`、`lower_third_overlay`（`buildTemplate` / `build_template`），新增 `stillBytes` / `still_bytes`、`compareImages` / `compare_images`、`doctor`、`Composition.fromSceneDocument`、非抛错 `validate` 与 Python 原生异步封装 `AsyncFramexSession` / `AsyncComposition`。
+  - 内置 `inspectMedia`、`analyzeAudio`（SIMD `realfft` / BPM）、`parseCaptions` 与 `s.captions`、`highlightCode` 与 `s.codeBlock`、`s.chart` 与 `s.audioVisualizer` 以及零打包本地交互 `comp.preview()`。
 
 - **双轨 GPU/CPU 加速与单遍多路输出**
   - **GPU 路径**：macOS Metal、Linux Vulkan → Headless EGL（零 X11/Wayland，自动发现容器内 NVIDIA GLVND）与 Windows Vulkan（自动过滤 `llvmpipe` 等软光栅），支持三缓冲异步 YUV420 着色器回读、VRAM 内 `RGBAF16` 运动模糊累加及硬件编解码。
@@ -399,8 +396,11 @@ flowchart LR
 | [`crates/framex-media`](./crates/framex-media) | 进程内 FFmpeg 8（`rsmpeg`）编解码与封装、硬件编解码能力探测、SIMD RGBA→YUV（`yuvutils-rs`）、纯 Rust `gif` 与 `webp-lossy` 编码、48 kHz 混音与 `biquad` DSP、`inspectMedia`、SIMD `realfft` `analyzeAudio` |
 | [`crates/framex-engine`](./crates/framex-engine) | 四阶段重叠流水线、`frameKeys` 帧去重、CPU 分片无损拼接、常驻 `SessionAssetCache`、`still`/`grid`、`parseCaptions`（`subtp`）、`highlightCode`（`syntect` + `two-face`）、`tiny_http` 本地 Studio `preview()` |
 | [`crates/framex-runtime`](./crates/framex-runtime) | 私有原生引擎入口（`--sdk-ipc` / `--sdk-session`，`mimalloc` 分配器），打包封装于 SDK 内部 |
-| [`sdks/python`](./sdks/python) | 官方 Python SDK（`framex`） |
+| [`sdks/python`](./sdks/python) | 官方 Python SDK（`framex`，支持同步与 `AsyncFramexSession` / `AsyncComposition`） |
 | [`sdks/typescript`](./sdks/typescript) | 官方 TypeScript SDK（`@framex/sdk`） |
+| [`sdks/mcp-server`](./sdks/mcp-server) | 官方 Model Context Protocol 服务端（`@framex/mcp-server`） |
+| [`schemas`](./schemas/scene-document.schema.json) | 由 Rust `framex-ir` 实时生成的 JSON Schema Draft 2020-12 |
+| [`skills/framex`](./skills/framex/SKILL.md) | 面向 MCP、Python 与 TypeScript 的 AI Agent `SKILL.md` 指南 |
 | [`scripts`](./scripts) | CI 冒烟基准、全画质基准矩阵与 wheel/产物验证脚本 |
 
 ---
@@ -458,8 +458,11 @@ flowchart LR
 cargo test --workspace
 cargo build --release -p framex-runtime
 
-# 2. TypeScript SDK (sdks/typescript)
+# 2. TypeScript SDK 与 MCP Server (sdks/typescript, sdks/mcp-server)
 cd sdks/typescript
+npm ci && npm run typecheck && npm run build && npm test
+
+cd ../mcp-server
 npm ci && npm run typecheck && npm run build && npm test
 
 # 3. Python SDK (sdks/python)

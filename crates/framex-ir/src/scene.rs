@@ -1,5 +1,6 @@
 //! Scene IR data model shared across Rust engine and TS/Python SDKs via MessagePack/JSON.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::motion::{Easing, Extrapolation, SpringConfig};
@@ -7,7 +8,7 @@ use crate::motion::{Easing, Extrapolation, SpringConfig};
 pub const PROTOCOL_MAGIC: &[u8; 4] = b"FRMX";
 pub const PROTOCOL_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct ColorRgba {
     pub r: u8,
     pub g: u8,
@@ -45,7 +46,7 @@ impl ColorRgba {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnimatedNumber {
     Constant { value: f64 },
@@ -89,7 +90,7 @@ impl Default for AnimatedNumber {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnimatedColor {
     Solid { color: ColorRgba },
@@ -108,7 +109,7 @@ impl AnimatedColor {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnimatedString {
     Static { value: String },
@@ -121,19 +122,19 @@ impl AnimatedString {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FontAsset {
     pub family: String,
     pub path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ImageAsset {
     pub id: String,
     pub path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ImageSequenceAsset {
     pub id: String,
     /// Explicit ordered frame paths (takes precedence when non-empty).
@@ -219,19 +220,19 @@ pub fn format_sequence_template(tpl: &str, num: u32) -> Option<String> {
     None
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct VideoAsset {
     pub id: String,
     pub path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LottieAsset {
     pub id: String,
     pub path: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Point3 {
     pub x: f32,
     pub y: f32,
@@ -254,7 +255,7 @@ impl Default for Point3 {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AnimatedPoint3 {
     #[serde(default = "anim_zero")]
     pub x: AnimatedNumber,
@@ -284,7 +285,7 @@ fn default_filter_q() -> f64 {
     std::f64::consts::FRAC_1_SQRT_2
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AudioTrack {
     pub path: String,
     #[serde(default)]
@@ -325,7 +326,7 @@ fn default_max_dof_blur() -> f32 {
     32.0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CameraSpec {
     /// World X coordinate centered in viewport (0.0 = default scene center).
     #[serde(default = "anim_zero")]
@@ -412,7 +413,7 @@ fn anim_light25d_shininess() -> AnimatedNumber {
     AnimatedNumber::constant(24.0)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Light25dSpec {
     #[serde(default = "default_light25d_dir")]
     pub direction: AnimatedPoint3,
@@ -451,7 +452,7 @@ fn default_shutter_phase() -> f64 {
     -90.0
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MotionBlurSpec {
     /// Number of temporal sub-frame samples per output frame (2..=32, default 8).
     #[serde(default = "default_mb_samples")]
@@ -474,7 +475,7 @@ impl Default for MotionBlurSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AnimatedPoint2 {
     #[serde(default = "anim_zero")]
     pub x: AnimatedNumber,
@@ -491,7 +492,7 @@ impl AnimatedPoint2 {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CornerPinSpec {
     /// Optional source quad corners (TL, TR, BR, BL) in layer-local coordinates.
     /// Defaults to [(0, 0), (w, 0), (w, h), (0, h)] derived from layer intrinsic bounds.
@@ -501,7 +502,7 @@ pub struct CornerPinSpec {
     pub dst: [AnimatedPoint2; 4],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MotionPathSpec {
     /// SVG path string along which the layer travels (evaluated via Skia `PathMeasure::pos_tan`).
     pub d: AnimatedString,
@@ -516,7 +517,7 @@ pub struct MotionPathSpec {
     pub rotation_offset_deg: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CornerRadiiSpec {
     #[serde(default = "anim_zero")]
     pub top_left: AnimatedNumber,
@@ -528,7 +529,7 @@ pub struct CornerRadiiSpec {
     pub bottom_left: AnimatedNumber,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TransformSpec {
     #[serde(default = "anim_zero")]
     pub x: AnimatedNumber,
@@ -604,7 +605,7 @@ impl Default for TransformSpec {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendMode {
     #[default]
@@ -635,7 +636,7 @@ pub enum BlendMode {
     Modulate,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DropShadowSpec {
     #[serde(default = "anim_zero")]
     pub offset_x: AnimatedNumber,
@@ -646,7 +647,7 @@ pub struct DropShadowSpec {
     pub color: AnimatedColor,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ColorAdjustSpec {
     /// Additive brightness offset in [-1.0, 1.0] (0.0 = unchanged).
     #[serde(default = "anim_zero")]
@@ -681,7 +682,7 @@ impl Default for ColorAdjustSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OutlineFilterSpec {
     /// Morphological dilate radius in logical px (e.g. 2.0 for crisp white die-cut paper edge).
     pub width: AnimatedNumber,
@@ -691,7 +692,7 @@ pub struct OutlineFilterSpec {
     pub blur: AnimatedNumber,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ShaderUniformValue {
     Float { value: AnimatedNumber },
@@ -706,7 +707,7 @@ fn default_shader_child() -> String {
     "image".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SkslShaderSpec {
     /// SkSL source code compiled via Skia RuntimeEffect (cross-platform GPU + CPU).
     pub sksl: String,
@@ -723,7 +724,7 @@ pub struct SkslShaderSpec {
     pub image_uniforms: std::collections::HashMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LayerFilter {
     #[serde(default = "anim_zero")]
     pub blur_sigma: AnimatedNumber,
@@ -740,7 +741,7 @@ pub struct LayerFilter {
     pub shader: Option<SkslShaderSpec>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClipSpec {
     Rect {
@@ -773,7 +774,7 @@ pub enum ClipSpec {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MatteMode {
     #[default]
@@ -783,7 +784,7 @@ pub enum MatteMode {
     LumaInverted,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MatteSpec {
     #[serde(default)]
     pub mode: MatteMode,
@@ -791,7 +792,7 @@ pub struct MatteSpec {
     pub layer: Box<LayerNode>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageTileMode {
     #[default]
@@ -801,13 +802,13 @@ pub enum ImageTileMode {
     Decal,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GradientStop {
     pub offset: AnimatedNumber,
     pub color: AnimatedColor,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PaintFill {
     Solid { color: AnimatedColor },
@@ -849,7 +850,7 @@ pub enum PaintFill {
     Sksl(SkslShaderSpec),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StrokeCap {
     Butt,
@@ -858,7 +859,7 @@ pub enum StrokeCap {
     Square,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StrokeJoin {
     Miter,
@@ -867,7 +868,7 @@ pub enum StrokeJoin {
     Bevel,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct StrokeSpec {
     #[serde(default = "default_white_color")]
     pub color: AnimatedColor,
@@ -885,7 +886,7 @@ pub struct StrokeSpec {
     pub dash_offset: AnimatedNumber,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TextAlign {
     #[default]
@@ -894,7 +895,7 @@ pub enum TextAlign {
     Right,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TextDecoration {
     #[default]
@@ -904,7 +905,7 @@ pub enum TextDecoration {
     Overline,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TextRunSpec {
     pub text: AnimatedString,
     pub font_family: String,
@@ -927,7 +928,7 @@ fn default_weight() -> i32 {
     400
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FitMode {
     #[default]
@@ -936,7 +937,7 @@ pub enum FitMode {
     Fill,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoOverflow {
     #[default]
@@ -945,13 +946,13 @@ pub enum VideoOverflow {
     Transparent,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Point2 {
     pub x: f32,
     pub y: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SourceRectSpec {
     #[serde(default = "anim_zero")]
     pub x: AnimatedNumber,
@@ -961,7 +962,7 @@ pub struct SourceRectSpec {
     pub height: AnimatedNumber,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SpriteSheetSpec {
     pub cols: u32,
     pub rows: u32,
@@ -969,7 +970,7 @@ pub struct SpriteSheetSpec {
     pub cell_index: AnimatedNumber,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum MeshWarpMode {
     /// Skia Coons Patch defined by 12 cubic control points clockwise from top-left:
@@ -998,7 +999,7 @@ fn default_mesh_blend() -> BlendMode {
     BlendMode::Modulate
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutDisplay {
     #[default]
@@ -1006,7 +1007,7 @@ pub enum LayoutDisplay {
     Grid,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FlexDirection {
     #[default]
@@ -1016,7 +1017,7 @@ pub enum FlexDirection {
     ColumnReverse,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FlexWrap {
     #[default]
@@ -1025,7 +1026,7 @@ pub enum FlexWrap {
     WrapReverse,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutAlignItems {
     #[default]
@@ -1039,7 +1040,7 @@ pub enum LayoutAlignItems {
     Stretch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutAlignContent {
     #[default]
@@ -1055,7 +1056,7 @@ pub enum LayoutAlignContent {
     SpaceAround,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutPosition {
     #[default]
@@ -1063,7 +1064,7 @@ pub enum LayoutPosition {
     Absolute,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "unit", rename_all = "snake_case")]
 pub enum LayoutLength {
     #[default]
@@ -1087,7 +1088,7 @@ impl LayoutLength {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LayoutEdges {
     #[serde(default)]
     pub top: LayoutLength,
@@ -1119,7 +1120,7 @@ impl LayoutEdges {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "unit", rename_all = "snake_case")]
 pub enum LayoutTrackMin {
     Auto,
@@ -1129,7 +1130,7 @@ pub enum LayoutTrackMin {
     Percent { value: f32 },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "unit", rename_all = "snake_case")]
 pub enum LayoutTrackMax {
     Auto,
@@ -1140,7 +1141,7 @@ pub enum LayoutTrackMax {
     Fr { value: f32 },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "unit", rename_all = "snake_case")]
 pub enum LayoutTrack {
     Auto,
@@ -1152,7 +1153,7 @@ pub enum LayoutTrack {
     MinMax { min: LayoutTrackMin, max: LayoutTrackMax },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GridPlacementSpec {
     #[default]
@@ -1161,7 +1162,7 @@ pub enum GridPlacementSpec {
     Span { count: u16 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct GridLineSpec {
     #[serde(default)]
     pub start: GridPlacementSpec,
@@ -1178,7 +1179,7 @@ fn default_zero_edges() -> LayoutEdges {
 }
 
 /// Optional CSS Flexbox / Grid item layout properties attached to any `LayerNode` inside a `Layout` container.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LayoutItemSpec {
     #[serde(default)]
     pub width: LayoutLength,
@@ -1240,7 +1241,7 @@ impl Default for LayoutItemSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LayerKind {
     Group {
@@ -1488,7 +1489,7 @@ fn default_white_color() -> AnimatedColor {
     AnimatedColor::solid(ColorRgba::WHITE)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LayerNode {
     pub id: String,
     #[serde(default)]
@@ -1546,7 +1547,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SceneDocument {
     pub id: String,
     pub width: u32,
@@ -1610,7 +1611,7 @@ impl Default for SceneDocument {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoCodec {
     #[default]
@@ -1622,7 +1623,7 @@ pub enum VideoCodec {
     Webp,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum EncoderPreference {
     #[default]
@@ -1632,7 +1633,7 @@ pub enum EncoderPreference {
     Named { name: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendPreference {
     #[default]
@@ -1641,7 +1642,7 @@ pub enum BackendPreference {
     Cpu,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CropSpec {
     pub x: u32,
     pub y: u32,
@@ -1649,7 +1650,7 @@ pub struct CropSpec {
     pub height: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OutputSpec {
     pub output_path: String,
     #[serde(default)]
@@ -1669,7 +1670,7 @@ pub struct OutputSpec {
     pub audio_sample_rate: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RenderOptions {
     #[serde(default = "default_one")]
     pub scale: f64,
@@ -1685,7 +1686,7 @@ pub struct RenderOptions {
     pub outputs: Vec<OutputSpec>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TextMetrics {
     /// Rendered longest line width in logical pixels (constrained by `max_width` if given).
     pub width: f32,
@@ -1701,14 +1702,14 @@ pub struct TextMetrics {
     pub did_exceed_max_lines: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FitTextResult {
     pub font_size: f32,
     pub metrics: TextMetrics,
     pub fits: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LayoutNodeRect {
     pub id: String,
     pub kind: String,
@@ -1719,7 +1720,7 @@ pub struct LayoutNodeRect {
     pub clipped: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LayoutWarning {
     pub layer_id: String,
     pub code: String,
@@ -1728,14 +1729,14 @@ pub struct LayoutWarning {
     pub rect: [f32; 4],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FrameLayoutReport {
     pub frame: u32,
     pub nodes: Vec<LayoutNodeRect>,
     pub warnings: Vec<LayoutWarning>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LayoutInspectResult {
     pub frames: Vec<FrameLayoutReport>,
 }
@@ -1747,7 +1748,7 @@ fn default_max_font_size() -> f32 {
     256.0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RuntimeCommand {
     Probe,
@@ -1895,6 +1896,23 @@ pub enum RuntimeCommand {
         #[serde(default)]
         backend: BackendPreference,
     },
+    Schema,
+    StillBytes {
+        scene: SceneDocument,
+        frame: u32,
+        #[serde(default = "default_one")]
+        scale: f64,
+        #[serde(default)]
+        backend: BackendPreference,
+    },
+    CompareImages {
+        path_a: String,
+        path_b: String,
+        #[serde(default)]
+        diff_output_path: Option<String>,
+        #[serde(default)]
+        channel_threshold: u8,
+    },
 }
 
 fn default_cols() -> u32 {
@@ -1946,7 +1964,7 @@ fn default_preview_host() -> String {
     "127.0.0.1".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ProtocolRequest {
     pub magic: String,
     pub version: u32,

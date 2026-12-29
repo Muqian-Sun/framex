@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import copy
 import math
+import platform
 import re
+import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -15,20 +19,36 @@ from ._presets import (
     heckbert_nice_ticks,
     monotone_cubic_svg_path,
 )
-from ._runtime import FramexSession, PreviewHandle, _invoke_engine, _start_preview
+from ._runtime import (
+    FramexError,
+    FramexSession,
+    PreviewHandle,
+    _invoke_engine,
+    _resolve_engine_binary,
+    _start_preview,
+)
 from .types import (
+    AnimatedColor,
+    AnimatedNumber,
+    AnimatedString,
     AudioAnalysisReport,
     BackendPreference,
+    DoctorCheckItem,
+    DoctorReport,
+    EasingSpec,
     FitTextResult,
     GridResult,
     HighlightedCode,
     HostProbeReport,
+    ImageDiffReport,
     LayoutInspectResult,
     MediaInfo,
     OutputInput,
     ParsedCaptions,
     ProgressEvent,
     RenderResult,
+    SceneDocument,
+    StillBytesResult,
     StillResult,
     TextMetrics,
     ValidateResult,
@@ -40,24 +60,24 @@ StringOrAnim = str | dict[str, Any] | Callable[[int], str]
 
 
 class Easing:
-    linear: dict[str, Any] = {"type": "linear"}
-    quad_in: dict[str, Any] = {"type": "quad_in"}
-    quad_out: dict[str, Any] = {"type": "quad_out"}
-    quad_in_out: dict[str, Any] = {"type": "quad_in_out"}
-    cubic_in: dict[str, Any] = {"type": "cubic_in"}
-    cubic_out: dict[str, Any] = {"type": "cubic_out"}
-    cubic_in_out: dict[str, Any] = {"type": "cubic_in_out"}
-    expo_out: dict[str, Any] = {"type": "expo_out"}
-    back_out: dict[str, Any] = {"type": "back_out"}
+    linear: EasingSpec = {"type": "linear"}
+    quad_in: EasingSpec = {"type": "quad_in"}
+    quad_out: EasingSpec = {"type": "quad_out"}
+    quad_in_out: EasingSpec = {"type": "quad_in_out"}
+    cubic_in: EasingSpec = {"type": "cubic_in"}
+    cubic_out: EasingSpec = {"type": "cubic_out"}
+    cubic_in_out: EasingSpec = {"type": "cubic_in_out"}
+    expo_out: EasingSpec = {"type": "expo_out"}
+    back_out: EasingSpec = {"type": "back_out"}
 
     @staticmethod
-    def cubic_bezier(x1: float, y1: float, x2: float, y2: float) -> dict[str, Any]:
+    def cubic_bezier(x1: float, y1: float, x2: float, y2: float) -> EasingSpec:
         return {"type": "cubic_bezier", "x1": x1, "y1": y1, "x2": x2, "y2": y2}
 
 
 class anim:
     @staticmethod
-    def constant(value: float) -> dict[str, Any]:
+    def constant(value: float) -> AnimatedNumber:
         return {"kind": "constant", "value": float(value)}
 
     @staticmethod
@@ -65,7 +85,7 @@ class anim:
         input_range: Sequence[float],
         output_range: Sequence[float],
         *,
-        easing: dict[str, Any] | None = None,
+        easing: EasingSpec | None = None,
         extrapolate_left: str = "clamp",
         extrapolate_right: str = "clamp",
     ) -> dict[str, Any]:
@@ -103,7 +123,7 @@ class anim:
         }
 
     @staticmethod
-    def samples(values: Sequence[float]) -> dict[str, Any]:
+    def samples(values: Sequence[float]) -> AnimatedNumber:
         return {"kind": "samples", "values": [float(v) for v in values]}
 
     @staticmethod
@@ -111,8 +131,8 @@ class anim:
         frames: Sequence[float],
         colors: Sequence[ColorInput],
         *,
-        easing: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        easing: EasingSpec | None = None,
+    ) -> AnimatedColor:
         return {
             "kind": "keyframes",
             "frames": [float(f) for f in frames],
@@ -121,7 +141,7 @@ class anim:
         }
 
     @staticmethod
-    def string_samples(values: Sequence[str]) -> dict[str, Any]:
+    def string_samples(values: Sequence[str]) -> AnimatedString:
         return {"kind": "samples", "values": [str(v) for v in values]}
 
 
@@ -1553,6 +1573,49 @@ class Composition:
             "layers": [],
         }
 
+    @classmethod
+    def from_scene_document(
+        cls,
+        doc: SceneDocument | dict[str, Any],
+        *,
+        session: FramexSession | None = None,
+    ) -> Composition:
+        """Creates a mutable Composition from a raw SceneDocument dict without ID collisions."""
+        cloned = copy.deepcopy(dict(doc))
+        for key in ("fonts", "images", "image_sequences", "videos", "lotties", "audio_tracks", "layers"):
+            if cloned.get(key) is None:
+                cloned[key] = []
+
+        def _max_layer_seq(nodes: Sequence[dict[str, Any]]) -> int:
+            best = 0
+            for node in nodes:
+                raw_id = node.get("id")
+                if isinstance(raw_id, str):
+                    m = re.match(r"^layer_(\d+)$", raw_id)
+                    if m:
+                        best = max(best, int(m.group(1)))
+                matte = node.get("matte")
+                if isinstance(matte, dict) and isinstance(matte.get("layer"), dict):
+                    best = max(best, _max_layer_seq([matte["layer"]]))
+                kind = node.get("kind")
+                if isinstance(kind, dict) and kind.get("type") in ("group", "layout"):
+                    children = kind.get("children")
+                    if isinstance(children, list):
+                        best = max(best, _max_layer_seq(children))
+            return best
+
+        comp = cls(
+            id=str(cloned["id"]),
+            width=int(cloned["width"]),
+            height=int(cloned["height"]),
+            fps=float(cloned["fps"]),
+            total_frames=int(cloned["total_frames"]),
+            session=session,
+        )
+        comp._doc = cloned
+        comp._layer_seq = _max_layer_seq(cloned["layers"])
+        return comp
+
     def background(self, color: ColorInput | None) -> Composition:
         self._doc["background"] = parse_color(color) if color is not None else None
         return self
@@ -1968,24 +2031,36 @@ class Composition:
             cursor = from_f + dur
         return self
 
-    def to_scene_document(self) -> dict[str, Any]:
-        return self._doc
+    def to_scene_document(self) -> SceneDocument:
+        return self._doc  # type: ignore[return-value]
 
     def validate(
         self,
         *,
+        raise_on_error: bool = True,
         session: FramexSession | None = None,
         timeout: float | None = None,
         cancel_event: Any = None,
         on_stderr: Callable[[str], None] | None = None,
     ) -> ValidateResult:
-        return _invoke_engine(  # type: ignore[return-value]
-            {"op": "validate", "scene": self._doc},
-            session=session or self._session,
-            timeout=timeout,
-            cancel_event=cancel_event,
-            on_stderr=on_stderr,
-        )
+        try:
+            return _invoke_engine(  # type: ignore[return-value]
+                {"op": "validate", "scene": self._doc},
+                session=session or self._session,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                on_stderr=on_stderr,
+            )
+        except FramexError as exc:
+            if not raise_on_error and exc.code == "VALIDATION_FAILED":
+                return {
+                    "valid": False,
+                    "diagnostics": [
+                        {"path": d.path, "code": d.code, "message": d.message}
+                        for d in exc.diagnostics
+                    ],
+                }
+            raise
 
     def measure_text(
         self,
@@ -2116,6 +2191,34 @@ class Composition:
             cancel_event=cancel_event,
             on_stderr=on_stderr,
         )
+
+    def still_bytes(
+        self,
+        *,
+        frame: int = 0,
+        scale: float = 1.0,
+        backend: BackendPreference = "auto",
+        session: FramexSession | None = None,
+        timeout: float | None = None,
+        cancel_event: Any = None,
+        on_stderr: Callable[[str], None] | None = None,
+    ) -> StillBytesResult:
+        """Renders a single frame directly to in-memory PNG bytes."""
+        res = _invoke_engine(
+            {
+                "op": "still_bytes",
+                "scene": self._doc,
+                "frame": int(frame),
+                "scale": float(scale),
+                "backend": backend,
+            },
+            session=session or self._session,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            on_stderr=on_stderr,
+        )
+        res["png"] = base64.b64decode(res["png_base64"])
+        return res  # type: ignore[return-value]
 
     def grid(
         self,
@@ -2471,3 +2574,125 @@ def highlight_code(
         cancel_event=cancel_event,
         on_stderr=on_stderr,
     )
+
+
+def scene_schema(
+    *,
+    session: FramexSession | None = None,
+    timeout: float | None = None,
+    cancel_event: Any = None,
+    on_stderr: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Returns the live JSON Schema Draft 2020-12 generated from Rust IR definitions."""
+    return _invoke_engine(
+        {"op": "schema"},
+        session=session,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_stderr=on_stderr,
+    )
+
+
+def compare_images(
+    path_a: str | Path,
+    path_b: str | Path,
+    *,
+    diff_output_path: str | Path | None = None,
+    channel_threshold: int = 1,
+    session: FramexSession | None = None,
+    timeout: float | None = None,
+    cancel_event: Any = None,
+    on_stderr: Callable[[str], None] | None = None,
+) -> ImageDiffReport:
+    """Compares two images using IQA SSIM/PSNR and optional per-pixel difference heatmap output."""
+    return _invoke_engine(  # type: ignore[return-value]
+        {
+            "op": "compare_images",
+            "path_a": str(Path(path_a).resolve()),
+            "path_b": str(Path(path_b).resolve()),
+            "diff_output_path": str(Path(diff_output_path).resolve()) if diff_output_path is not None else None,
+            "channel_threshold": int(channel_threshold),
+        },
+        session=session,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_stderr=on_stderr,
+    )
+
+
+def doctor(
+    *,
+    session: FramexSession | None = None,
+    timeout: float | None = None,
+    cancel_event: Any = None,
+    on_stderr: Callable[[str], None] | None = None,
+) -> DoctorReport:
+    """Inspects native engine binary resolution, runtime probe, FFmpeg encoders, and GPU availability."""
+    checks: list[DoctorCheckItem] = []
+    binary_path: str | None = None
+    try:
+        binary_path = str(_resolve_engine_binary())
+        checks.append({"name": "native_binary", "ok": True, "detail": binary_path})
+    except FramexError as exc:
+        checks.append({"name": "native_binary", "ok": False, "detail": str(exc)})
+
+    report: HostProbeReport | None = None
+    if binary_path is not None:
+        try:
+            report = probe(
+                session=session,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                on_stderr=on_stderr,
+            )
+            checks.append(
+                {
+                    "name": "engine_probe",
+                    "ok": True,
+                    "detail": (
+                        f"engine={report['engine_version']}, "
+                        f"protocol={report['protocol_version']}, "
+                        f"backend={report['gpu_backend']}"
+                    ),
+                }
+            )
+        except Exception as exc:
+            checks.append({"name": "engine_probe", "ok": False, "detail": str(exc)})
+    else:
+        checks.append({"name": "engine_probe", "ok": False, "detail": "skipped (missing native binary)"})
+
+    video_encoders = report["media"]["available_video_encoders"] if report is not None else []
+    ffmpeg_ok = len(video_encoders) > 0
+    checks.append(
+        {
+            "name": "ffmpeg_media",
+            "ok": ffmpeg_ok,
+            "detail": f"encoders={','.join(video_encoders[:6])}" if ffmpeg_ok else "no available video encoders reported",
+        }
+    )
+
+    if report is not None:
+        gpu_dev = report["gpu_device"]
+        checks.append(
+            {
+                "name": "gpu",
+                "ok": bool(report["gpu_available"]),
+                "detail": f"{report['gpu_backend']} ({gpu_dev})" if gpu_dev else str(report["gpu_backend"]),
+            }
+        )
+
+    return {
+        "ok": binary_path is not None and report is not None and ffmpeg_ok,
+        "sdk_name": "framex",
+        "python_version": platform.python_version(),
+        "platform": sys.platform,
+        "arch": platform.machine(),
+        "binary_path": binary_path,
+        "engine_version": report["engine_version"] if report is not None else None,
+        "protocol_version": report["protocol_version"] if report is not None else None,
+        "gpu_available": report["gpu_available"] if report is not None else None,
+        "gpu_backend": report["gpu_backend"] if report is not None else None,
+        "gpu_device": report["gpu_device"] if report is not None else None,
+        "ffmpeg_ok": ffmpeg_ok,
+        "checks": checks,
+    }

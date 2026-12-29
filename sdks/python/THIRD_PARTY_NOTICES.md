@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This distribution of **framex** (`framex` for Python and `@framex/sdk` for Node.js/TypeScript) bundles the compiled native `framex-runtime` engine alongside dynamically linked media libraries.
+This distribution of **framex** (`framex` for Python, `@framex/sdk` for Node.js/TypeScript, and `@framex/mcp-server` for MCP Agents) bundles or connects to the compiled native `framex-runtime` engine alongside dynamically linked media libraries.
 
 **framex** itself is licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)** — see `LICENSE`.
 
@@ -45,4 +45,8 @@ Corresponding source archives and exact build scripts/configurations (`.github/w
 - **gif** — MIT / Apache-2.0 Licenses
 - **webp-lossy** — MIT / Apache-2.0 Licenses
 - **mimalloc** — MIT License
+- **schemars** — MIT License (JSON Schema Draft 2020-12 generation)
+- **iqa** — MIT / Apache-2.0 Licenses (SSIM / PSNR perceptual comparison)
+- **base64** — MIT / Apache-2.0 Licenses
 - **tiny_http / crossbeam / rayon / serde / rmp-serde** — MIT / Apache-2.0 Licenses
+- **@modelcontextprotocol/sdk** & **zod** (in `@framex/mcp-server`) — MIT License

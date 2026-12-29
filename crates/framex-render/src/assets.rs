@@ -313,6 +313,11 @@ fn decode_raster_file(path: &str, id: &str) -> Result<SharedRgbaImage, RenderErr
     decode_raster_bytes(&bytes, path, id)
 }
 
+/// Decodes a local raster image (PNG/JPEG/WebP/GIF/BMP/ICO) into oriented premultiplied sRGB RGBA8888 pixels.
+pub fn decode_image_file_rgba(path: &str) -> Result<SharedRgbaImage, RenderError> {
+    decode_raster_file(path, path)
+}
+
 fn open_skia_codec(data: Data) -> Option<Codec<'static>> {
     use skia_safe::codec::{
         bmp_decoder, gif_decoder, ico_decoder, jpeg_decoder, png_decoder, webp_decoder,
